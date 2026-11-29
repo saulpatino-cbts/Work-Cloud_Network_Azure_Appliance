@@ -37,10 +37,10 @@ on:
         default: ""
         type: string
       # NOTE: previous_migrator_image is exposed on workflow_call only (below),
-      # a choice made when GitHub's 10-input cap on workflow_dispatch was full;
-      # a human rollback from the dialog leaves the previous_*_image fields
-      # empty and resolve_rollback_target.py recovers all three images —
-      # including the migrator — from the release catalog archive.
+      # a choice made when GitHub's 10-input cap on workflow_dispatch was full.
+      # A rollback started from the dialog takes the migrator from the
+      # release-catalog record that deployed previous_api_image; workflow_call
+      # callers may pass previous_migrator_image explicitly.
       deploy_mode:
         description: Deployment mode
         required: true
