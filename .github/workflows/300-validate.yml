@@ -57,6 +57,15 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      - name: Check the database probe script parses
+        # scripts/ci/probe_db_reachable.js is the only JavaScript here and there is
+        # no package.json, so nothing else in CI would ever load it. Without this a
+        # syntax error ships silently: `node` would exit before printing, and the
+        # probe's non-blocking classifier would call that "indeterminate" — the same
+        # silent failure Azure ARCH-06 was opened for. `node` is preinstalled on
+        # ubuntu-latest, so this adds no action and no pin. The regression suite
+        # below additionally executes the script against a local listener.
+        run: node --check scripts/ci/probe_db_reachable.js
       - name: Workflow failure-path regression tests
         run: |
           pip install "pyyaml==6.0.3"
