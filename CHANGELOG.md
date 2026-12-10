@@ -89,7 +89,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did not enforce GitHub's 39-character login limit; both now match AWS. `scripts/ci/verify_image_signature.sh`
   verifies images against whatever `IMAGE_SIGNING_IDENTITY` is configured, so a deployment that named another
   branch passed `210`/`220` before and now stops at `230`. The Azure `100` preflight and
-  `validate_client_config.sh` still accept any `@refs/heads/<branch>` (AWS `TODO.md` → T-117).
+  `validate_client_config.sh` have since been brought to the same rule — see the next entry.
+- **The `100` preflight enforces the signing identity `230` actually requires** (AWS `TODO.md` → T-117,
+  issue #26). `100-validate-prereqs` only checked that `IMAGE_SIGNING_IDENTITY` was set, so a client
+  configuration naming another branch, another workflow file or another repository passed the preflight
+  and then failed at `230 · Image Update` — a preflight that passes where the real gate fails moves the
+  failure later and tells the operator the configuration is good. `100` now also reads `CORE_OWNER` and
+  `CORE_REPO`, validates both, and requires `IMAGE_SIGNING_IDENTITY` to equal
+  `https://github.com/<CORE_OWNER>/<CORE_REPO>/.github/workflows/200-build-images.yml@refs/heads/main`
+  exactly — the same three assertions, in the same order, as `230` and as the AWS sibling's `100`.
+  `scripts/ci/validate_client_config.sh` no longer accepts an arbitrary `@refs/heads/<branch>`: it
+  recovers the owner and repository from the supplied identity, re-renders the identity from them and
+  rejects anything that does not round-trip, and when `CORE_OWNER` / `CORE_REPO` are supplied it refuses
+  an identity that disagrees with them. Only the workflow file and the branch are fixed by the core ↔
+  appliance contract; the owner and repository stay configuration, resolved at runtime. New
+  `scripts/ci/test_signing_identity_preflight.py` (run by `300-validate`) pins the agreement itself
+  rather than restating the rule: it reads the expected-identity template out of `230`, feeds one case
+  table to `230`'s guard, `100`'s variable check and `validate_client_config.sh`, and asserts that a
+  configuration `100` accepts can never fail `230`. `230` is unchanged.
 - **Project guard narrowed after re-review.** Both apply guards protect exact indexed/historical Foundry project addresses through optional `PROTECTED_RESOURCE_ADDRESSES`, retaining existing type guards and project `prevent_destroy` without blocking unrelated AzAPI flow-log deletion. Synthetic regression tests run in `300`.
 - **Re-review project/portal guards (local).** Existing Foundry projects must match discovered name and resource identity; project lifecycle and both apply plan guards refuse destruction/replacement (including removal from configuration). `320` now selects a protected client environment, serializes with deploy/drift and uses scoped journaled storage cleanup without suppressed errors. Live API/propagation/cancellation behavior and the separate portal image/authentication path remain unverified.
 - **Independent-review corrections (local).** Existing Foundry deployments require explicit names before planning rather than silently deriving a replacement; greenfield derivation remains. Runner firewall windows use durable IP tags, verified/retried cleanup with visible failure, and reconciliation on subsequent deploy/drift runs; hard-stop expiry/alerting still requires client acceptance. The coordinator reports Core's reader now exists locally; publication and signed-image/runtime enforcement remain unverified.

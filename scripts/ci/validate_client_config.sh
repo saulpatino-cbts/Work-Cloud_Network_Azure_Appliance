@@ -17,6 +17,18 @@ required() {
     fail "$name contains an unfilled placeholder."
   fi
 }
+# Core ↔ appliance contract item 5. The core signs every published digest under
+# its own build workflow's OIDC identity. Only the workflow file and the branch
+# are fixed by the contract; the owner and repository are client configuration
+# (CORE_OWNER / CORE_REPO) and are resolved at runtime, never baked in here.
+CORE_SIGNING_WORKFLOW_FILE=200-build-images.yml
+CORE_SIGNING_REF=refs/heads/main
+CORE_OWNER_PATTERN='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$'
+CORE_REPO_PATTERN='^[A-Za-z0-9_.-]+$'
+core_signing_identity() {
+  printf 'https://github.com/%s/%s/.github/workflows/%s@%s' \
+    "$1" "$2" "$CORE_SIGNING_WORKFLOW_FILE" "$CORE_SIGNING_REF"
+}
 uuid() {
   required "$1"
   [[ "${!1}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
@@ -48,7 +60,28 @@ if [[ "$MODE" == refresh || "$MODE" == deploy ]]; then
   [[ "$DOCKERHUB_NAMESPACE" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "DOCKERHUB_NAMESPACE has an invalid shape."
   required DOCKERHUB_TOKEN true
   required IMAGE_SIGNING_IDENTITY
-  [[ "$IMAGE_SIGNING_IDENTITY" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/200-build-images\.yml@refs/heads/[A-Za-z0-9_./-]+$ ]] || fail "IMAGE_SIGNING_IDENTITY must identify the actual upstream signing workflow."
+  # T-117: the identity must be the exact core build-workflow ref that
+  # 230 · Image Update derives, not merely something of that shape on some
+  # branch. Owner and repository are recovered from the supplied identity and
+  # the identity is re-rendered from them: only a value this appliance could
+  # also have built from a valid CORE_OWNER / CORE_REPO pair survives.
+  signing_rest="${IMAGE_SIGNING_IDENTITY#https://github.com/}"
+  signing_pair="${signing_rest%%/.github/*}"
+  signing_owner="${signing_pair%%/*}"
+  signing_repo="${signing_pair#*/}"
+  [[ "$signing_owner" =~ $CORE_OWNER_PATTERN && "$signing_repo" =~ $CORE_REPO_PATTERN &&
+     "$signing_repo" != . && "$signing_repo" != .. &&
+     "$IMAGE_SIGNING_IDENTITY" == "$(core_signing_identity "$signing_owner" "$signing_repo")" ]] ||
+    fail "IMAGE_SIGNING_IDENTITY must be the upstream core's ${CORE_SIGNING_WORKFLOW_FILE} workflow on ${CORE_SIGNING_REF}, and nothing else."
+  # The identity and the repository coordinates must not disagree. Only the
+  # workflows that supply CORE_OWNER / CORE_REPO can be held to this; the rest
+  # are already pinned to the exact form above.
+  if [[ -n "${CORE_OWNER:-}" || -n "${CORE_REPO:-}" ]]; then
+    required CORE_OWNER
+    required CORE_REPO
+    [[ "$IMAGE_SIGNING_IDENTITY" == "$(core_signing_identity "$CORE_OWNER" "$CORE_REPO")" ]] ||
+      fail "IMAGE_SIGNING_IDENTITY does not name the CORE_OWNER/CORE_REPO upstream producer."
+  fi
 fi
 if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
   printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -se '

@@ -43,6 +43,10 @@ expect_failure "plaintext break glass" env LOCAL_ADMIN_PASSWORD=not-a-hash bash 
 expect_failure "bad encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY=invalid bash "$GUARD" deploy
 expect_failure "invalid blob container" env TFSTATE_CONTAINER=a bash "$GUARD" deploy
 expect_failure "single-label domain" env CNA_NEXTAUTH_URL=https://internal bash "$GUARD" deploy
+expect_failure "signing identity on another branch" env IMAGE_SIGNING_IDENTITY=https://github.com/upstream/core/.github/workflows/200-build-images.yml@refs/heads/dev bash "$GUARD" refresh
+expect_failure "signing identity from another workflow" env IMAGE_SIGNING_IDENTITY=https://github.com/upstream/core/.github/workflows/999-build-images.yml@refs/heads/main bash "$GUARD" refresh
+expect_failure "signing identity disagrees with the core coordinates" env CORE_OWNER=upstream CORE_REPO=other-core bash "$GUARD" refresh
+env CORE_OWNER=upstream CORE_REPO=core bash "$GUARD" refresh
 expect_failure "unknown environment" env ENVIRONMENT=../prod bash "$GUARD" teardown
 expect_failure "prod feature branch" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate GITHUB_REF=refs/heads/feature bash "$GUARD" refresh
 env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
