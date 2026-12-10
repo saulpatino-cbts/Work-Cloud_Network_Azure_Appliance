@@ -70,13 +70,20 @@ module "identity" {
 }
 
 module "compute" {
-  source                               = "../../../modules/compute"
-  resource_group_name                  = data.azurerm_resource_group.this.name
-  location                             = data.azurerm_resource_group.this.location
-  name_prefix                          = local.name_prefix
-  api_image                            = var.api_image
-  web_image                            = var.web_image
-  container_apps_internal_only         = false
+  source              = "../../../modules/compute"
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
+  name_prefix         = local.name_prefix
+  api_image           = var.api_image
+  web_image           = var.web_image
+  # Internal virtual IP: the environment has no internet-facing endpoint, so the only
+  # route to cna-web is the Front Door Private Link origin, behind the WAF. Microsoft
+  # permits only public network access "Disabled" on an Internal virtual IP and does not
+  # allow that setting to be changed to accept internet traffic, so the pair below is a
+  # property of the resource rather than a flag someone can flip. Both values are stated
+  # here as well as defaulted in the compute module, and the guard
+  # scripts/ci/test_container_apps_private_origin.py fails the build if either drifts.
+  container_apps_internal_only         = true
   container_apps_public_network_access = "Disabled"
   container_app_environment_workload_profiles = [{
     name                  = "Consumption"

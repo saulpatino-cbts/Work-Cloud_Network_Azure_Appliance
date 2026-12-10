@@ -12,6 +12,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Container Apps private-origin guard** (`AZURE ARCH-11`, issue #54).
+  `scripts/ci/test_container_apps_private_origin.py` fails the build when a workload root stops
+  passing `container_apps_internal_only = true` or
+  `container_apps_public_network_access = "Disabled"`, when the roots disagree on either, when
+  the compute module's defaults for them stop being the safe values, when the module drops the
+  validations that refuse the pairs Azure rejects, when
+  `azurerm_container_app_environment` stops consuming the two variables, when a root drops
+  `frontdoor_private_link_enabled = true` (an internal environment with no Private Link origin is
+  unreachable, not secure) or `frontdoor_waf_mode = "Prevention"` (in `Detection` the WAF
+  observes without blocking, leaving the sole route to the origin unenforced), when the web
+  Container App drops `external_enabled = true` (the Private Link origin answers 404 without it),
+  or when any workflow curls a host derived from the container app's own `ingress.fqdn`, which an
+  Internal virtual IP makes unreachable from a hosted runner.
+
+  Workload roots are **discovered** (`environments/*/workload/main.tf`), not listed, so a third
+  environment cannot be added fully exposed without the guard seeing it; and every assertion is
+  anchored to its enclosing HCL block with heredoc bodies discarded first, so neither moving a
+  literal into `locals` nor leaving a reassuring literal inside a `description` heredoc satisfies
+  the guard. Standard library only. Run by `300-validate`'s repository-guardrails job beside its
+  siblings.
 - **Workflow regression tests for duplicate keys and unscoped GitHub App tokens** (mirror of AWS
   `TODO.md` → T-116). `scripts/ci/test_workflow_regressions.py` now fails when any workflow file repeats
   a mapping key (GitHub rejects the whole file; this invalidated the AWS `100-validate-prereqs`
@@ -19,6 +39,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the current workflows. `300-validate` installs `pyyaml==6.0.3` for the suite.
 
 ### Changed
+- **The Container Apps environment now uses an Internal virtual IP** (`AZURE ARCH-11`, issue #54).
+  Both workload roots set `container_apps_internal_only = true`, and the compute module's
+  `container_apps_internal_only` default moves from `false` to `true` so the safe value is the
+  default rather than the override; its `container_apps_public_network_access` default moves from
+  `"Enabled"` to `"Disabled"` to match, because `"Disabled"` is the only value Azure supports
+  alongside an Internal virtual IP. Both variable descriptions are rewritten — the old
+  `internal_only` text read as though `false` were normal. Why: with an **External** virtual IP the
+  environment *has* an internet-facing endpoint, and only the mutable
+  `container_apps_public_network_access` property keeps traffic off it. Flipping that one value to
+  `"Enabled"` — in Terraform, in the portal, or by a policy remediation — would publish the web
+  Container App with **no WAF in front of it**, because the Front Door WAF policy is attached to the
+  Front Door profile, not to the Container App, and `web_ingress_ip_security_restrictions` defaults
+  to `[]`. With an **Internal** virtual IP that transition is not available at all: Microsoft
+  documents that an Internal virtual IP supports only public network access `Disabled` and that
+  "You can't change the setting for public network access to accept traffic from the internet"
+  ([Container Apps networking](https://learn.microsoft.com/azure/container-apps/networking#public-network-access)),
+  so the control stops being a setting and becomes a property of the resource. The appliance was not
+  exposed before this change — Front Door already reached the origin over Private Link and both
+  roots already set public network access to `Disabled`; this removes the single mutable property
+  that stood between the configuration and an unprotected origin. The Front Door Private Link origin
+  and the web Container App's environment-edge ingress are unchanged and remain supported under an
+  Internal virtual IP; Microsoft's Front Door Premium + custom VNet + Private Link walkthrough
+  specifies **Virtual IP: Internal**. The comment on the web app's `external_enabled = true` is
+  corrected: it means environment-edge, not internet-facing. `README.md` gains a
+  "How the appliance is reached" section recording that a direct request to the
+  `*.azurecontainerapps.io` FQDN is expected to fail and is the intended behaviour, not a fault.
+
+  The compute module also gains two validations, so the invalid combinations are refused at plan
+  time rather than by the Azure API during apply: `container_apps_public_network_access` may not
+  be `"Enabled"` while `container_apps_internal_only` is true, and `container_apps_internal_only`
+  may not be true without an `infrastructure_subnet_id` (azurerm documents
+  `internal_load_balancer_enabled` as settable to true only when `infrastructure_subnet_id` is
+  specified, and that variable defaults to `null`). Both workload roots already state both values
+  and supply the subnet, so neither validation changes the deployed configuration. Variable
+  validations are evaluated at plan time, not by `terraform validate`, so `300-validate` is
+  unaffected; what changes is that a caller who asks for one of the two combinations Azure
+  refuses is now stopped by the plan instead of by the Azure API part-way through an apply.
+- **`220-fast-redeploy` verifies a release through Front Door, not the container app FQDN.**
+  Its post-update health check resolved the web app's `properties.configuration.ingress.fqdn` and
+  curled `https://<fqdn>/api/health` from a GitHub-hosted public runner, failing the run on
+  anything but `200` — *after* both images had already been updated. With public network access
+  `Disabled` that probe could not succeed even before this change, so this is a pre-existing
+  break rather than a regression; but leaving it would have put a workflow that fails a
+  deployment when the FQDN is unreachable next to a README that documents the FQDN being
+  unreachable as correct. The step now resolves the Front Door endpoint
+  (`az afd endpoint show`) and polls `https://<afd-host>/` with the same accept-set and retry
+  budget `210-deploy` already uses after an apply. The guard above keeps any workflow from
+  going back to the container app FQDN. Not verified against Azure: no workflow run and no
+  deployed environment.
+
+  **DESTRUCTIVE — this recreates the Container Apps environment.** The provider documents
+  `internal_load_balancer_enabled` with "Changing this forces a new resource to be created", so this
+  is **not** an in-place update: `azurerm_container_app_environment` is destroyed and rebuilt, and
+  every Container App inside it goes with it. No Azure environment has been deployed from this
+  repository yet, so today this costs nothing. Once an environment exists, applying this change is
+  an **outage that requires a maintenance window** — review the plan's replace and destroy lines
+  before approving it. Not verified by a plan: no `terraform plan` was run and no Azure resource
+  exists.
 - **Backlog items follow the core's W12 workflow.** `CLAUDE.md` names the loop every change goes through (spec → specialist implementation → independent adversarial verification → the checks listed there → docs → draft PR, humans merge) and this repository's definition of done; the workflow itself lives in the core's `.claude/orchestration/workflows.md`.
 - **Images are deployed by digest** (core `TODO.md` → T-701; v1.0 review findings RELEASE-001 / IMG-012). `230-image-update` now requires the core manifest's `digests{}` and composes the pinned reference `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<digest>` for the api, worker, web and migrator images — the tag stays for people and for the web tier's image-update check, the digest is what the platform pulls — and passes all four to `210` (new `migrator_image` input). A manifest without `digests{}` fails the update with a message to rebuild the core first. `210-deploy` refuses empty, floating (`*-latest`), and tag-only references, drops the `migrator-latest` default and the never-working "resolve from the appliance's own build manifest" step, validates every image input with one shared `validate_image_ref` function, and records the pinned references in the release catalog. Rollback takes `previous_migrator_image` through `workflow_call`; a dispatch rollback resolves the migrator from the catalog record that matches `previous_api_image` (GitHub caps `workflow_dispatch` at ten inputs). `220-fast-redeploy` applies the same validation; `350`/`360` no longer fall back to floating tags when the catalog has no image (they fail instead); `100-validate-prereqs` checks Docker Hub pull access with an authenticated tags listing rather than by pulling `*-latest`. Terraform image variables lose their `example-namespace/*-latest` module defaults and document the pinned form. Shared change — `230`, `resolve_rollback_target.py`, `validate_image_ref` and the `update-available` issue template are byte-identical in the sibling appliance.
 
