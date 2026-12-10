@@ -71,7 +71,7 @@ def main() -> int:
             print(
                 f"::error::{label}: {address} ({rtype}) would be {kind}. "
                 "This plan is refused — it would delete data a release must never delete. "
-                "Fix the state (terraform state rm / import — see TODO.md) or knowingly lift the guard for one run.",
+                "Fix the state (terraform state rm / import) or knowingly lift the guard for one run.",
                 file=sys.stderr,
             )
         return 1

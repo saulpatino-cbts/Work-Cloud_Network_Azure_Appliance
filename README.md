@@ -45,14 +45,13 @@ the same file in both repositories.
 
 ## Documentation map
 
-Four documents plus `CLAUDE.md`; everything long-form is in the core's Wiki.
+Three documents plus the board; everything long-form is in the core's Wiki.
 
 | Document | Contains |
 |---|---|
 | `README.md` (this file) | What this appliance is, how to operate it, configuration, conventions |
 | [`CHANGELOG.md`](CHANGELOG.md) | Completed work in this repository, by release |
-| [`REVIEW.md`](REVIEW.md) | Blockers that require a human decision, approval, or access grant |
-| [`TODO.md`](TODO.md) | The engineering work queue for this appliance |
+| [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1) | The backlog and the human decisions for all three repositories |
 | [`CLAUDE.md`](CLAUDE.md) | Rules for AI coding agents — above all: app code lives in the core, and every structural change is mirrored to the sibling |
 
 ---
@@ -360,7 +359,7 @@ operator process rather than purging, changing state, or broadening identities t
    image it rolls. An image the core did not build and sign is refused, whatever its tag says.
 
 Flipping `ai_mode` on a live environment destroys or creates the cloud AI resources — record the
-decision in `REVIEW.md` first.
+decision in a board issue first.
 
 ### Staying current
 
@@ -415,7 +414,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_AI_ENGINE_DEFAULT` | Tie-break engine when both BYO keys exist (`anthropic` \| `openai`); ignored in `saas` |
 | Variable | `CNA_BYO_AI_PROVIDERS`, `FOUNDRY_LOCATION`, `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` | Approved public BYO providers or client Foundry region/names; see client checklist |
 | Secret | `LOCAL_ADMIN_PASSWORD` | Optional, owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
-| Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's `REVIEW.md` R-012 decides which kind; until then `380` is inert |
+| Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |
 
@@ -425,8 +424,8 @@ The core's `.env.example` is the complete inventory of every runtime variable th
 
 ## Repository conventions
 
-- **Four documents plus `CLAUDE.md`, one wiki.** `scripts/validate_documentation_model.py`
-  enforces it in `300`. Long-form documentation lives in the core's Wiki.
+- **Three documents, one wiki, one board.** `scripts/validate_documentation_model.py`
+  enforces it in `300`. Long-form documentation lives in the core's Wiki; the backlog lives on the CNA Total Workboard.
 - **Mirror the sibling.** Any change outside the cloud-specific table above is made in
   [`Work-Cloud_Network_AWS_Appliance`](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance) in the same change set.
   Never introduce AWS content here.

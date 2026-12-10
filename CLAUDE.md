@@ -26,15 +26,15 @@ a doc-structure change, a finding fix) **MUST notify the AWS appliance AND the
 core** — the AWS engineer must learn of it, and the core owns the contract.
 Notification is not optional and not implied:
 
-1. Write a handover note to the AWS appliance's `.reports/change-reports/`
-   (and the core's, if the change affects the contract) describing the change,
-   why it matters there, and the exact action needed (numbered steps). Whoever
-   works the AWS appliance does the same back toward this repo and the core.
-2. Surface the item on the shared board, **CNA Total Workboard**
-   (`https://github.com/users/saulpatino-cbts/projects/1`), and record it in the
-   cross-repo register `Work-Cloud_Network_Core/.reports/FINDINGS-REGISTER.md`.
-3. Then do the mirror itself (link the sibling PR) or add a `TODO.md` item naming
-   the sibling and the exact change.
+1. Open (or update) a GitHub issue in the AWS appliance repository (and in the
+   core, if the change affects the contract) describing the change, why it
+   matters there, and the exact action needed (numbered steps). Whoever works
+   the AWS appliance does the same back toward this repo and the core.
+2. Put every such issue on the shared board, **CNA Total Workboard**
+   (`https://github.com/users/saulpatino-cbts/projects/1`), and link the sibling
+   issues to each other.
+3. Then do the mirror itself (link the sibling PR) or leave the linked issue
+   open, naming the sibling and the exact change.
 
 Cloud-specific edits (Terraform module bodies, OIDC login, state backend, Key
 Vault, fast-redeploy command, Azure OpenAI wiring, blob publish) stay inside
@@ -44,6 +44,7 @@ is shared-surface and the notification above is required.
 > Board write note: the board is owned by the `saulpatino-cbts` *user* account.
 > The `cna-workboard-bot` GitHub App can create issues but **cannot** write a
 > user-owned Projects v2 board; board writes use the owner's own token.
+> The backlog lives on this board; `TODO.md` and `REVIEW.md` no longer exist.
 
 ## The two appliances are identical — mirror every change
 
@@ -54,7 +55,7 @@ means:
 1. **Any structural change is made in both repositories in the same change
    set**: a workflow edit, a new input, a script, a catalog-schema change, a
    document, a convention. Open the sibling pull request alongside this one and
-   link them, or — if you genuinely cannot — add a `TODO.md` item here that
+   link them, or — if you genuinely cannot — leave a linked board issue here that
    names the sibling and the exact change. Never leave the mirror implied.
 2. **Workflow numbers, names and inputs are shared** with the core and the
    sibling. Never renumber, rename or change an input's contract unilaterally.
@@ -93,7 +94,7 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   catalog. `230-image-update` passes the recorded mode through unchanged — an
   image update must never flip it. Flipping a live environment between `saas`
   and `byo-api` destroys or creates the cloud AI resources: it needs a
-  `REVIEW.md` entry and a human decision first.
+  board issue and a human decision first.
 - **The BYO AI API keys are entered only on the app's AI Engine page.** Never
   accept an AI key (or any secret) through a `workflow_dispatch` input, a
   Terraform variable value, a repository variable, or a file in this repository.
@@ -111,21 +112,24 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
 
 ## Repository conventions
 
-- **Documents:** `README.md`, `CHANGELOG.md`, `REVIEW.md`, `TODO.md` and this
-  `CLAUDE.md` are the only markdown files (plus `.github/ISSUE_TEMPLATE/`).
+- **Documents:** `README.md`, `CHANGELOG.md` and this `CLAUDE.md` are the only
+  markdown files (plus `.github/ISSUE_TEMPLATE/`).
   `scripts/validate_documentation_model.py` enforces this in `300-validate`.
-  Long-form documentation goes to the core's Wiki.
+  Long-form documentation goes to the core's Wiki. The backlog and every human
+  decision live on the CNA Total Workboard, not in files; a bare `T-###` /
+  `R-###` in a code comment or the CHANGELOG is an id from this repository's
+  retired `TODO.md` / `REVIEW.md`, and the matching board issue title starts
+  with `AZURE T-###` / `AZURE R-###`.
 - **Never hardcode a value at a call site.** Declare it as a Terraform variable
   and resolve at runtime. Variables a human must supply take no default.
 - **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails the
   build on any finding not in `.secrets.baseline`; the baseline holds only
   hand-audited false positives (this repository does not enable the inline
   pragma filter — a pragma comment does nothing).
-- Start with `TODO.md` when picking up work; check `REVIEW.md` when blocked on a
-  human decision.
-- **Working a backlog item** (this `TODO.md`, or the appliance half of a core
-  `T-7xx`) follows the core's `.claude/orchestration/workflows.md` → W12 from a
-  session holding both appliance checkouts: spec → a specialist implements → a
+- Start with the CNA Total Workboard when picking up work; an item whose
+  **Waiting on** is `Human decision` needs a human before work starts.
+- **Working a backlog item** (a board issue, or the appliance half of a core
+  issue), from a session holding both appliance checkouts: spec → a specialist implements → a
   *different* agent verifies → findings folded → checks → docs → draft PR;
   humans merge. Shared files are edited once and copied byte-identically; the
   delivery step diffs the sibling's hunks. Definition of done here, on the
