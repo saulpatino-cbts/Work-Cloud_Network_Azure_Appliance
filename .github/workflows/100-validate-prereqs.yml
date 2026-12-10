@@ -359,13 +359,13 @@ jobs:
           # Microsoft.Authorization (role_assignment) are registered on every
           # subscription and cannot be unregistered, so asserting them is noise.
           #
-          # Microsoft.AlertsManagement is deliberately absent. core R-007 (https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/blob/623be8b0768456de659c56e693448857416530ee/REVIEW.md#r-007--azure-subscription-resource-provider-registration) asked
+          # Microsoft.AlertsManagement is deliberately absent. A review item asked
           # the subscription owner to register it for Application Insights
           # smart-detection alerts, but the split refactor removed alerting entirely:
           # there is no application_insights, no monitor_smart_detector_alert_rule,
           # no monitor_metric_alert, and no monitor_action_group anywhere in infra/.
           # The only monitor resource left is monitor_diagnostic_setting, which is
-          # Microsoft.Insights. Verified 2026-08-18; core R-007 closed on that basis.
+          # Microsoft.Insights. Verified 2026-08-18.
           REQUIRED_PROVIDERS=(
             Microsoft.App
             Microsoft.Network
