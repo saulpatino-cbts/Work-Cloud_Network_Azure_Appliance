@@ -129,8 +129,9 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
 - Start with the CNA Total Workboard when picking up work; an item whose
   **Waiting on** is `Human decision` needs a human before work starts.
 - **Working a backlog item** (a board issue, or the appliance half of a core
-  issue), from a session holding both appliance checkouts: spec → a specialist implements → a
-  *different* agent verifies → findings folded → checks → docs → draft PR;
+  issue), from a session holding both appliance checkouts: spec → a specialist
+  implements → a *different* agent verifies → findings folded → checks → docs →
+  draft PR;
   humans merge. Shared files are edited once and copied byte-identically; the
   delivery step diffs the sibling's hunks. Definition of done here, on the
   final tree — the gates `300-validate` runs: `pre-commit run detect-secrets

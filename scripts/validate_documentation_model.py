@@ -1,21 +1,21 @@
 """CI script: enforce the documentation model.
 
-Closes T-603 (retired TODO.md): nothing prevented documentation sprawl from returning.
-Hardened by T-605 – T-608. Runs in CI (repository-guardrails job) and can be
-run locally.
+Closes retired-backlog item T-603: nothing prevented documentation sprawl from
+returning. Hardened by T-605 – T-608. Runs in CI (repository-guardrails job) and
+can be run locally.
 
 The model (README.md → "Repository conventions"): the repository keeps exactly
 two required documents — README.md and CHANGELOG.md — and long-form
-documentation lives in the GitHub Wiki. CLAUDE.md, the agent-instruction file
+documentation lives in the GitHub Wiki. The backlog and every human decision
+live on the CNA Total Workboard, so TODO.md and REVIEW.md are not allowed and a
+tracked copy fails this check. CLAUDE.md, the agent-instruction file
 that states the rules an AI coding agent must not infer wrongly (the core ↔
 appliance contract above all), is allowed alongside them but not required, so
-a repository without agent instructions still conforms. The backlog and human decisions live on the CNA
-Total Workboard, so TODO.md and REVIEW.md are not documents of this repository
-and a tracked copy fails the guard. Vendored agent
+a repository without agent instructions still conforms. Vendored agent
 configuration (.claude/, .agents/, .codex/, .kiro/) is excluded. Platform-required
 documents under .github/ are permitted.
 
-"Exactly two" is enforced in both directions: a missing required document is a
+"Exactly these" is enforced in both directions: a missing required document is a
 violation, not just an extra one (T-605).
 
 Candidates come from `git ls-files`, not a filesystem walk, because the rule is
@@ -75,7 +75,7 @@ DOCUMENT_SUFFIXES = {
 }
 
 # Vendored agent configuration and tooling directories — not project
-# documentation, out of scope for the model (TODO.md T-604). Tracked files live
+# documentation, out of scope for the model (retired-backlog item T-604). Tracked files live
 # under the first four, so the exclusion is still required even though
 # candidates now come from git. `.kiro/` holds the Kiro spec workspace
 # (requirements/design/tasks of a spec run), which is agent tooling on the
@@ -177,11 +177,11 @@ def validate() -> bool:
         if missing:
             print(file=sys.stderr)
         print(
-            "Documentation model violation — the repository keeps README.md and",
+            "Documentation model violation — the repository keeps only",
             file=sys.stderr,
         )
         print(
-            "CHANGELOG.md, plus CLAUDE.md, and nothing else.",
+            "markdown documents README.md, CHANGELOG.md and CLAUDE.md (the backlog lives on the CNA Total Workboard).",
             file=sys.stderr,
         )
         print("Long-form documentation belongs in the GitHub Wiki.", file=sys.stderr)

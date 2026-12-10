@@ -70,7 +70,7 @@ Three documents plus the board; everything long-form is in the core's Wiki.
 ├── 330-teardown.yml            Destroy an environment (typed confirmation required)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
 ├── 360-drift-prod.yml          Drift detection for prod (manual until prod exists)
-└── 380-project-board.yml       Adds new issues and PRs to the shared project board (inert until core R-012)
+└── 380-project-board.yml       Adds new issues and PRs to the shared project board (inert until core R-012; see the `PROJECT_BOARD_TOKEN` row under Secrets)
 .github/ISSUE_TEMPLATE/update-available.md   The prod update request 230 opens
 .deployment-catalog/{dev,prod}/              Release catalog: latest.json + one archive per run
 infra/terraform/
