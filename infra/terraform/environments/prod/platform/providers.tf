@@ -21,7 +21,7 @@ terraform {
 
 provider "azurerm" {
   # The deploy identity is RG-scoped least-privilege and cannot perform
-  # subscription-level provider registration (core R-007, https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/blob/623be8b0768456de659c56e693448857416530ee/REVIEW.md#r-007--azure-subscription-resource-provider-registration). Registration is
+  # subscription-level provider registration. Registration is
   # asserted read-only by workflow 100; azurerm must not attempt it itself.
   resource_provider_registrations = "none"
 
