@@ -1411,7 +1411,15 @@ jobs:
           RG="${RESOURCE_GROUP_NAME}"
           CAE_ID="${CONTAINER_APP_ENVIRONMENT_ID}"
           CAE="${CAE_ID##*/}"
-          DB_HOST=$(echo "$DB_URL" | sed 's|.*@||' | cut -d: -f1)
+          # The probe's endpoint comes from Terraform's own non-sensitive outputs, so
+          # nothing is parsed out of the (secret-bearing) connection string and no port
+          # literal is written here. The port is declared exactly once, in
+          # infra/terraform/modules/database/locals.tf, and the same local builds the
+          # connection string — so the two can never disagree. An output that is
+          # missing leaves the value empty and the probe is skipped below.
+          DB_PROBE_TIMEOUT_MS=5000
+          DB_HOST=$(terraform output -raw database_server_fqdn 2>/dev/null || true)
+          DB_PORT=$(terraform output -raw database_server_port 2>/dev/null || true)
           MIGRATOR_IMAGE="${MIGRATOR_IMAGE_OUT}"
 
           echo "Migrator image: $MIGRATOR_IMAGE"
@@ -1427,56 +1435,131 @@ jobs:
           # built line-by-line (not a heredoc) so the workflow's run-block indentation
           # never leaks into the generated file's top-level YAML keys.
           PROBE_JOB="job-probe-${{ github.run_id }}"
-          PROBE_YAML="$(mktemp)"
-          {
-            echo "properties:"
-            echo "  environmentId: \"${CAE_ID}\""
-            echo "  configuration:"
-            echo "    triggerType: Manual"
-            echo "    replicaTimeout: 30"
-            echo "    replicaRetryLimit: 0"
-            echo "    manualTriggerConfig:"
-            echo "      replicaCompletionCount: 1"
-            echo "      parallelism: 1"
-            echo "    registries:"
-            echo "    - server: docker.io"
-            echo "      username: \"${DOCKERHUB_USERNAME}\""
-            echo "      passwordSecretRef: dockerhub-password"
-            echo "    secrets:"
-            echo "    - name: dockerhub-password"
-            echo "      value: \"${DOCKERHUB_PASSWORD}\""
-            echo "  template:"
-            echo "    containers:"
-            echo "    - image: \"${MIGRATOR_IMAGE}\""
-            echo "      name: \"${PROBE_JOB}\""
-            echo "      command:"
-            echo "      - /bin/sh"
-            echo "      args:"
-            echo "      - -c"
-            # Probe the DB port without depending on nc/nslookup, which are absent
-            # from minimal (Alpine/distroless) migrator images. Use Python (present
-            # in the migrator image, which runs Alembic) to open a TCP socket — no
-            # external probe tools required. Best-effort/informational; the migrate
-            # job itself is the real gate, so this never blocks the deploy.
-            echo "      - 'python3 -c \"import socket,sys; s=socket.socket(); s.settimeout(5); sys.exit(s.connect_ex((\\\"${DB_HOST}\\\",5432)))\" && echo DB_REACHABLE || echo DB_UNREACHABLE'"
-            echo "      resources:"
-            echo "        cpu: 0.25"
-            echo "        memory: 0.5Gi"
-          } > "$PROBE_YAML"
-          az containerapp job create --name "$PROBE_JOB" --resource-group "$RG" --yaml "$PROBE_YAML" 2>/dev/null || true
-          rm -f "$PROBE_YAML"
-          az containerapp job start --name "$PROBE_JOB" --resource-group "$RG" 2>/dev/null || true
-          sleep 40
-          LAW_ID=$(az monitor log-analytics workspace list -g "$RG" --query '[0].customerId' -o tsv 2>/dev/null || echo "")
-          if [ -n "$LAW_ID" ]; then
-            PROBE_LOG=$(az monitor log-analytics query -w "$LAW_ID" \
-              --analytics-query "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(3m) | where ContainerAppName_s startswith 'job-probe' | order by TimeGenerated desc | take 20 | project Log_s" \
-              -o tsv 2>/dev/null || echo "probe-log-unavailable")
+          PROBE_SRC="$GITHUB_WORKSPACE/scripts/ci/probe_db_reachable.js"
+          PROBE_B64=""
+          PROBE_SKIP=""
+          # This step runs under `bash -e`, so anything the probe needs and does not
+          # have has to become a skip here. A best-effort, non-blocking probe must
+          # never be able to abort the step before the real migration job below is
+          # created.
+          if [ ! -r "$PROBE_SRC" ]; then
+            PROBE_SKIP="the probe source $PROBE_SRC is missing or unreadable"
+          elif [ -z "$DB_HOST" ] || [ -z "$DB_PORT" ]; then
+            PROBE_SKIP="Terraform reported no database_server_fqdn/database_server_port"
           else
-            PROBE_LOG="log-analytics-workspace-not-found"
+            PROBE_B64=$(base64 -w0 "$PROBE_SRC")
           fi
-          echo "Probe output: $PROBE_LOG"
-          az containerapp job delete --name "$PROBE_JOB" --resource-group "$RG" --yes 2>/dev/null || true
+
+          if [ -n "$PROBE_SKIP" ]; then
+            echo "::notice::Database reachability probe skipped — ${PROBE_SKIP}. This says nothing about whether the database is reachable; the migration job below is the gate."
+          else
+            PROBE_YAML="$(mktemp)"
+            {
+              echo "properties:"
+              echo "  environmentId: \"${CAE_ID}\""
+              echo "  configuration:"
+              echo "    triggerType: Manual"
+              echo "    replicaTimeout: 30"
+              echo "    replicaRetryLimit: 0"
+              echo "    manualTriggerConfig:"
+              echo "      replicaCompletionCount: 1"
+              echo "      parallelism: 1"
+              echo "    registries:"
+              echo "    - server: docker.io"
+              echo "      username: \"${DOCKERHUB_USERNAME}\""
+              echo "      passwordSecretRef: dockerhub-password"
+              echo "    secrets:"
+              echo "    - name: dockerhub-password"
+              echo "      value: \"${DOCKERHUB_PASSWORD}\""
+              echo "  template:"
+              echo "    containers:"
+              echo "    - image: \"${MIGRATOR_IMAGE}\""
+              echo "      name: \"${PROBE_JOB}\""
+              echo "      command:"
+              echo "      - /bin/sh"
+              echo "      args:"
+              echo "      - -c"
+              # Probe the DB port without depending on nc/nslookup, which busybox's
+              # default applets do not include. The migrator image is the core's
+              # apps/cna-web/Dockerfile `migrator` stage — node:<version>-alpine, with
+              # libc6-compat as its only added package, running `prisma migrate deploy`
+              # — so Node is the one interpreter it has. (It has no Python: an earlier
+              # revision of this probe called python3 and therefore never produced a
+              # verdict, printing its failure branch on every run.) The probe script is
+              # piped in on stdin, the same way probe_foundry_path.py is piped into the
+              # api image below. Best-effort/informational: it prints one verdict line
+              # and exits 0, and the migrate job itself is the real gate.
+              echo "      - 'echo \"\$PROBE_B64\" | base64 -d | node'"
+              echo "      env:"
+              echo "      - name: PROBE_B64"
+              echo "        value: \"${PROBE_B64}\""
+              echo "      - name: CNA_DB_PROBE_HOST"
+              echo "        value: \"${DB_HOST}\""
+              echo "      - name: CNA_DB_PROBE_PORT"
+              echo "        value: \"${DB_PORT}\""
+              echo "      - name: CNA_DB_PROBE_TIMEOUT_MS"
+              echo "        value: \"${DB_PROBE_TIMEOUT_MS}\""
+              echo "      resources:"
+              echo "        cpu: 0.25"
+              echo "        memory: 0.5Gi"
+            } > "$PROBE_YAML"
+            if ! az containerapp job create --name "$PROBE_JOB" --resource-group "$RG" --yaml "$PROBE_YAML" --only-show-errors > /dev/null; then
+              echo "::warning::Could not create the probe job $PROBE_JOB — the manifest was rejected (error above). Skipping the reachability probe; the migration job below is the gate."
+              rm -f "$PROBE_YAML"
+            else
+              rm -f "$PROBE_YAML"
+              az containerapp job start --name "$PROBE_JOB" --resource-group "$RG" --only-show-errors > /dev/null || true
+              # The execution status is the primary signal, read the same way the
+              # Foundry path probe below reads it. probe_db_reachable.js always exits
+              # 0, so `Succeeded` already means "node ran and printed a verdict" and
+              # Failed/Stopped means "the probe itself never ran" — neither needs Log
+              # Analytics. Polling for up to 240s replaces a single 40s sleep, which a
+              # cold image pull alone could outlast, making "indeterminate" the usual
+              # outcome and hiding a genuinely broken probe.
+              PROBE_STATUS="Running"
+              for i in $(seq 1 24); do
+                PROBE_STATUS=$(az containerapp job execution list --name "$PROBE_JOB" --resource-group "$RG" \
+                  --query "[-1].properties.status" -o tsv 2>/dev/null || echo "Running")
+                case "$PROBE_STATUS" in Succeeded|Failed|Stopped) break ;; esac
+                sleep 10
+              done
+              echo "Probe job status: ${PROBE_STATUS:-unknown}"
+              if [ "$PROBE_STATUS" = "Succeeded" ]; then
+                # The probe ran. Log Analytics is read only to learn which of the three
+                # verdicts it printed; ingestion lags, so retry instead of sleeping once.
+                # The query is pinned to this run's job name — `startswith 'job-probe'`
+                # could read a cancelled or retried run's verdict back as this one's.
+                PROBE_LOG=""
+                LAW_ID=$(az monitor log-analytics workspace list -g "$RG" --query '[0].customerId' -o tsv 2>/dev/null || echo "")
+                if [ -n "$LAW_ID" ]; then
+                  for i in $(seq 1 12); do
+                    PROBE_LOG=$(az monitor log-analytics query -w "$LAW_ID" \
+                      --analytics-query "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(15m) | where ContainerAppName_s == '${PROBE_JOB}' | order by TimeGenerated desc | take 20 | project Log_s" \
+                      -o tsv 2>/dev/null || echo "")
+                    case "$PROBE_LOG" in *DB_UNREACHABLE*|*DB_REACHABLE*|*DB_PROBE_INDETERMINATE*) break ;; esac
+                    sleep 15
+                  done
+                fi
+                echo "--- probe output ---"
+                echo "$PROBE_LOG"
+                echo "--- end of probe output ---"
+                # Report what the probe actually established. An absent verdict line is
+                # not evidence of a failure — here it means only that Log Analytics did
+                # not surface the line the job is known to have printed.
+                case "$PROBE_LOG" in
+                  *DB_UNREACHABLE*)
+                    echo "::warning::Probe verdict: unreachable — ${DB_HOST}:${DB_PORT} refused or did not answer a TCP connection from inside the VNet. The migration job below is the gate and will report the authoritative result." ;;
+                  *DB_REACHABLE*)
+                    echo "Probe verdict: reachable — ${DB_HOST}:${DB_PORT} accepted a TCP connection from inside the VNet." ;;
+                  *)
+                    echo "::notice::Probe verdict: indeterminate — the probe job succeeded, so it ran and printed a verdict, but Log Analytics did not return that line within ~3 minutes. This says nothing about whether ${DB_HOST}:${DB_PORT} is reachable." ;;
+                esac
+              else
+                echo "::warning::The database reachability probe did not run (job status: ${PROBE_STATUS:-unknown}); the image could not be pulled or the replica never started. This is a defect in the probe or its manifest, not evidence about ${DB_HOST}:${DB_PORT}. The migration job below is the gate."
+              fi
+            fi
+            az containerapp job delete --name "$PROBE_JOB" --resource-group "$RG" --yes --only-show-errors > /dev/null 2>&1 || true
+          fi
 
           JOB="job-migrate-${{ github.run_id }}"
           echo "Creating migration job $JOB with image $MIGRATOR_IMAGE..."

@@ -18,6 +18,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflow on 2026-11-04) and when a `create-github-app-token` step has no `repositories:`. Both pass
   on the current workflows. `300-validate` installs `pyyaml==6.0.3` for the suite.
 
+### Fixed
+- **The database reachability probe in `210-deploy` now runs** (Azure ARCH-06, issue #49). The probe
+  called `python3` inside the migrator image, under a comment claiming that image "runs Alembic". It
+  does not: the migrator is the core's `apps/cna-web/Dockerfile` stage `migrator`, built `FROM
+  node:<version>-alpine` with `libc6-compat` as its only added package, and it runs `prisma migrate
+  deploy` (`prisma/migrate.sh`). `node:*-alpine` ships no Python interpreter, so the probe could never
+  execute: `python3 … && echo DB_REACHABLE || echo DB_UNREACHABLE` always took the `||` branch and
+  printed `DB_UNREACHABLE` regardless of real connectivity — a confident wrong signal emitted exactly
+  when someone is debugging a failed migration. The probe is kept rather than dropped (it is the only
+  in-VNet reachability check that runs *before* the 300s migration job) and rewritten in the one
+  interpreter the image has: new `scripts/ci/probe_db_reachable.js` uses Node's own `node:net`, is
+  base64-piped into `node` on stdin exactly as `probe_foundry_path.py` is piped into the api image's
+  `python3`, and adds nothing to the image — which is built in the core repository and is not this
+  repository's to change. It now fails honestly, printing one of `DB_REACHABLE`,
+  `DB_UNREACHABLE <code>` (only for socket codes that are evidence of unreachability) or
+  `DB_PROBE_INDETERMINATE <reason>`, and the step classifies the log the same way: no verdict line
+  read back is reported as indeterminate, never as unreachable. The probe stays non-blocking — the
+  migration job itself is the gate — and it can no longer block the deploy either: a missing probe
+  script or a missing Terraform output now skips the probe with a notice instead of aborting the
+  step under `bash -e` before the migration job is created, and a rejected probe manifest is
+  reported rather than swallowed by `|| true`.
+  - **The port literal is gone, not duplicated.** `modules/database` declares `local.server_port`
+    once; the connection string interpolates it, a new non-sensitive `server_port` output exposes it,
+    and both workload roots re-export it as `database_server_port`. The step reads
+    `terraform output -raw database_server_fqdn` and `… database_server_port` instead of parsing the
+    secret-bearing connection string, which also removes the `*.*` host guard that disabled the probe
+    for IPv6 literals, single-label names and `localhost`. Only `CNA_DB_PROBE_TIMEOUT_MS` is still
+    declared in the step; it is a probe-local knob with no other home.
+  - **The job's own execution status is the primary signal.** The step used to `sleep 40` and read
+    one Log Analytics query, so a cold image pull or ordinary ingestion lag made "indeterminate" the
+    usual answer and an honestly broken probe indistinguishable from a slow one. It now polls
+    `az containerapp job execution list --query "[-1].properties.status"` for up to 240s, the same
+    way the Foundry path probe in this workflow does. Because the script always exits 0, `Succeeded`
+    means the probe ran and printed a verdict and `Failed`/`Stopped` means it did not — the latter is
+    reported as a defect in the probe, needing no Log Analytics at all. Log Analytics is read only to
+    pick which verdict was printed, with retries, and the query is pinned to this run's job name
+    (`== '$PROBE_JOB'`, not `startswith 'job-probe'`, which could read a cancelled or retried run's
+    verdict back as this one's).
+  - **CI now checks and executes the script.** `probe_db_reachable.js` is the only JavaScript in the
+    repository and nothing in CI loaded it, so a later syntax error or renamed variable would have
+    shipped silently and shown up only as "indeterminate". `300-validate`'s Repository Guardrails job
+    runs `node --check` on it, and `DatabaseProbeExecutionTests` in
+    `scripts/ci/test_workflow_regressions.py` runs the script the way the generated manifest does
+    (`base64 -d | node`) against a local listener, a closed port and unusable inputs, asserting each
+    verdict and exit 0.
+  - **Regression coverage.** `ContainerProbeInterpreterTests` reconstructs and parses every Container
+    Apps job manifest the workflow writes line-by-line, resolves the programs each container invokes
+    at a command position, and fails when one is an interpreter the referenced image does not
+    provide. A probe job on an image variable the table does not describe now fails the suite instead
+    of being skipped. Self-tests prove both: the detector flags `python3` on the migrator image, and
+    an unknown `${SOME_IMAGE}` fails rather than passing unnoticed. The resolver's documented limits
+    are an interpreter nested one `sh -c` deeper and one reached through `env`.
+
+  Azure-only so far: the AWS appliance's `210-deploy.yml` has no equivalent probe, so there is
+  nothing to mirror there.
+
 ### Changed
 - **Backlog items follow the core's W12 workflow.** `CLAUDE.md` names the loop every change goes through (spec → specialist implementation → independent adversarial verification → the checks listed there → docs → draft PR, humans merge) and this repository's definition of done; the workflow itself lives in the core's `.claude/orchestration/workflows.md`.
 - **Images are deployed by digest** (core `TODO.md` → T-701; v1.0 review findings RELEASE-001 / IMG-012). `230-image-update` now requires the core manifest's `digests{}` and composes the pinned reference `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<digest>` for the api, worker, web and migrator images — the tag stays for people and for the web tier's image-update check, the digest is what the platform pulls — and passes all four to `210` (new `migrator_image` input). A manifest without `digests{}` fails the update with a message to rebuild the core first. `210-deploy` refuses empty, floating (`*-latest`), and tag-only references, drops the `migrator-latest` default and the never-working "resolve from the appliance's own build manifest" step, validates every image input with one shared `validate_image_ref` function, and records the pinned references in the release catalog. Rollback takes `previous_migrator_image` through `workflow_call`; a dispatch rollback resolves the migrator from the catalog record that matches `previous_api_image` (GitHub caps `workflow_dispatch` at ten inputs). `220-fast-redeploy` applies the same validation; `350`/`360` no longer fall back to floating tags when the catalog has no image (they fail instead); `100-validate-prereqs` checks Docker Hub pull access with an authenticated tags listing rather than by pulling `*-latest`. Terraform image variables lose their `example-namespace/*-latest` module defaults and document the pinned form. Shared change — `230`, `resolve_rollback_target.py`, `validate_image_ref` and the `update-available` issue template are byte-identical in the sibling appliance.
