@@ -41,7 +41,7 @@ jobs:
       - name: Add the item to the shared project board
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::PROJECT_BOARD_TOKEN is not set (core REVIEW.md R-012 is open); not adding $ITEM_URL to the board."
+            echo "::notice::PROJECT_BOARD_TOKEN is not set (CNA Total Workboard, issue CORE R-012 is open); not adding $ITEM_URL to the board."
             exit 0
           fi
           # https://github.com/users/<owner>/projects/<n>  or  https://github.com/orgs/<org>/projects/<n>

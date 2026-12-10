@@ -365,7 +365,7 @@ jobs:
           fi
           printf -v BODY '%s\n\n- **Workflow:** %s\n- **First failure seen:** %s\n- **Run:** %s\n\n%s\n' \
             "$SUMMARY" "$WORKFLOW_NAME" "$NOW" "$RUN_URL" \
-            "Every further failure of this check adds a comment here until the issue is closed; close it once the check is green again. Do not resolve this by muting the check (\`TODO.md\` → T-105)."
+            "Every further failure of this check adds a comment here until the issue is closed; close it once the check is green again. Do not resolve this by muting the check."
           if ! gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY" --assignee "$OWNER"; then
             # An organization cannot be an assignee: open the issue unassigned rather than not at all.
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
