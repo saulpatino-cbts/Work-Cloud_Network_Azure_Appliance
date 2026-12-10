@@ -102,6 +102,8 @@ jobs:
           AZURE_REGION_SHORT:        ${{ vars.AZURE_REGION_SHORT }}
           DOCKERHUB_NAMESPACE:       ${{ vars.DOCKERHUB_NAMESPACE }}
           IMAGE_SIGNING_IDENTITY:    ${{ vars.IMAGE_SIGNING_IDENTITY }}
+          CORE_OWNER:                ${{ vars.CORE_OWNER }}
+          CORE_REPO:                 ${{ vars.CORE_REPO }}
           CNA_ENTRA_CLIENT_ID:       ${{ vars.CNA_ENTRA_CLIENT_ID }}
           AZURE_SUBSCRIPTION_ID:         ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           APPLICATION_INSIGHTS_NAME: ${{ vars.APPLICATION_INSIGHTS_NAME }}
@@ -164,8 +166,35 @@ jobs:
           check_var "DOCKERHUB_NAMESPACE"     "$DOCKERHUB_NAMESPACE"
           # T-703: the core workflow identity 210/220 verify every image signature against.
           check_var "IMAGE_SIGNING_IDENTITY" "$IMAGE_SIGNING_IDENTITY"
+          # T-117: the upstream producer's coordinates. 230 derives the expected
+          # signing identity from these two, so a preflight that only checked
+          # IMAGE_SIGNING_IDENTITY was present passed configurations 230 rejects.
+          check_var "CORE_OWNER"             "$CORE_OWNER"
+          check_var "CORE_REPO"              "$CORE_REPO"
           check_var "CNA_ENTRA_CLIENT_ID"     "$CNA_ENTRA_CLIENT_ID"
           check_secret "AZURE_SUBSCRIPTION_ID" "$AZURE_SUBSCRIPTION_ID"
+
+          # T-117: enforce exactly what 230 · Image Update enforces, so a
+          # configuration that passes this preflight cannot fail there. The
+          # identity is built from CORE_OWNER/CORE_REPO at runtime — only the
+          # core ↔ appliance contract's own constants (the 200-build-images
+          # workflow file and its default branch) are fixed. Any other branch,
+          # workflow file, owner or repository is wrong: renaming the core
+          # repository, that workflow file or its default branch changes the
+          # Sigstore identity and silently breaks verification everywhere.
+          # [[ =~ ]] matches the whole value; grep would match one line of a
+          # multi-line value.
+          if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ||
+                ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ||
+                "$CORE_REPO" == "." || "$CORE_REPO" == ".." ]]; then
+            echo "::error::Set CORE_OWNER/CORE_REPO to the actual upstream producer, not the client deployment repository."
+            FAILED=1
+          fi
+          EXPECTED_IDENTITY="https://github.com/${CORE_OWNER}/${CORE_REPO}/.github/workflows/200-build-images.yml@refs/heads/main"
+          if [[ "$IMAGE_SIGNING_IDENTITY" != "$EXPECTED_IDENTITY" ]]; then
+            echo "::error::IMAGE_SIGNING_IDENTITY must be the trusted signing workflow of the upstream producer: ${EXPECTED_IDENTITY}"
+            FAILED=1
+          fi
 
           # AI/MCP variables are optional and fall back to Terraform defaults at deploy time.
 
