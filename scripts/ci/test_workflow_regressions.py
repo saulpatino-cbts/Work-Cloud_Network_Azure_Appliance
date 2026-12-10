@@ -335,8 +335,7 @@ def _bash_runs():
     """True when `bash` on PATH can actually execute a script.
 
     On a Windows checkout `bash` usually resolves to the WSL stub, which is on
-    PATH but cannot run anything (`execvpe(/bin/bash) failed`). The tests below
-    need a real shell; everywhere CI runs them, they get one.
+    PATH but cannot run anything (`execvpe(/bin/bash) failed`).
     """
     if not shutil.which("bash"):
         return False
@@ -347,18 +346,30 @@ def _bash_runs():
 
 
 BASH_RUNS = _bash_runs()
+BOARD_URL = "https://github.com/users/synthetic-owner/projects/1"
+BOARD_ITEM_URL = "https://github.com/synthetic-owner/synthetic-repo/issues/1"
+# Not a credential: the step only checks this is non-empty before calling the
+# mocked `gh`, which never authenticates.
+BOARD_TOKEN = "synthetic-value-not-a-real-credential"
 
 
-@unittest.skipUnless(BASH_RUNS, "no usable bash on PATH (GitHub-hosted runners have one)")
-class ProjectBoardTests(unittest.TestCase):
+class ProjectBoardShellTests(unittest.TestCase):
     """380 files new items on the shared board; it must never gate one.
 
     The board is user-owned, and the App installation token behind it cannot
-    write a user-owned Project (core issue #162). Before these tests, the add
+    write a user-owned Project (board issue #162). Before these tests the add
     step let `gh`'s non-zero exit propagate, so every newly opened issue and
-    pull request in both appliances got a red `380 · Project Board` run that
-    said nothing about the issue itself.
+    pull request got a red `380 - Project Board` run that said nothing about
+    the item: every run that reached the add has failed, in both appliances.
     """
+
+    def setUp(self):
+        # Skipping is a developer convenience on a machine without a usable
+        # shell. In CI it would delete the only guard this fix has.
+        if not BASH_RUNS:
+            if os.environ.get("CI"):
+                self.fail("CI is set but `bash` cannot execute: these guards would skip silently.")
+            self.skipTest("no usable bash on PATH (this is an error under CI)")
 
     def add_step(self):
         workflow = yaml.safe_load((WORKFLOWS / "380-project-board.yml").read_text(encoding="utf-8"))
@@ -367,34 +378,48 @@ class ProjectBoardTests(unittest.TestCase):
         self.assertNotIn("${{", script)
         return script
 
-    def run_add(self, *, gh_status=0, gh_stderr="", board_url="https://github.com/users/synthetic-owner/projects/1", token="synthetic-token-not-a-real-credential"):
+    def run_add(self, *, gh_status=0, gh_stderr="", board_url=BOARD_URL, token=BOARD_TOKEN):
         script = self.add_step()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            gh = path / "gh"
-            gh.write_text(
-                "#!/usr/bin/env bash\n"
-                'printf "%s" "$MOCK_GH_STDERR" >&2\n'
-                '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$4"\n'
-                'exit "$MOCK_GH_STATUS"\n',
-                encoding="utf-8",
-            )
-            gh.chmod(0o755)
-            return subprocess.run(
-                ["bash", "-e", "-c", script],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env={
-                    **os.environ,
-                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
-                    "PROJECT_BOARD_URL": board_url,
-                    "GH_TOKEN": token,
-                    "ITEM_URL": "https://github.com/synthetic-owner/synthetic-repo/issues/1",
-                    "MOCK_GH_STATUS": str(gh_status),
-                    "MOCK_GH_STDERR": gh_stderr,
-                },
-            )
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = Path(directory)
+        gh = path / "gh"
+        # Records the argv it was given, so a test can assert what the step
+        # asked for rather than a string this mock invented, and renders the
+        # success line the way `gh` would: it is `gh` that applies --jq, so the
+        # mock supplies the one field real item-add output would have.
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" > "$MOCK_GH_ARGV"\n'
+            'printf "%s" "$MOCK_GH_STDERR" >&2\n'
+            '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$MOCK_ITEM_URL"\n'
+            'exit "$MOCK_GH_STATUS"\n',
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        self.argv_file = path / "argv"
+        result = subprocess.run(
+            ["bash", "-e", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                **os.environ,
+                "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                "PROJECT_BOARD_URL": board_url,
+                "GH_TOKEN": token,
+                "ITEM_URL": BOARD_ITEM_URL,
+                "MOCK_GH_STATUS": str(gh_status),
+                "MOCK_GH_STDERR": gh_stderr,
+                "MOCK_GH_ARGV": str(self.argv_file),
+                "MOCK_ITEM_URL": BOARD_ITEM_URL,
+            },
+        )
+        return result
+
+    def gh_argv(self):
+        """What the step actually invoked `gh` with, or "" if it never did."""
+        return self.argv_file.read_text(encoding="utf-8") if self.argv_file.exists() else ""
 
     def test_a_board_that_rejects_the_token_is_a_warning_not_a_failure(self):
         # The regression itself: this is the live state of both appliances.
@@ -403,16 +428,48 @@ class ProjectBoardTests(unittest.TestCase):
         self.assertIn("::warning::", result.stdout)
         self.assertIn("unknown owner type", result.stdout)
 
-    def test_a_successful_add_is_reported_without_a_warning(self):
+    def test_a_failure_that_is_not_the_known_gap_is_not_blamed_on_it(self):
+        result = self.run_add(gh_status=1, gh_stderr="HTTP 401: Bad credentials\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Bad credentials", result.stdout)
+        self.assertIn("NOT the known entitlement gap", result.stdout)
+
+    def test_a_multi_line_gh_failure_produces_exactly_one_annotation(self):
+        # A newline inside an annotation starts a second one, which would let
+        # gh's output forge a line of its own.
+        result = self.run_add(
+            gh_status=1, gh_stderr="unknown owner type\n::error::forged\nthird line\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        annotations = [line for line in result.stdout.splitlines() if line.startswith("::")]
+        self.assertEqual(len(annotations), 1, result.stdout)
+        self.assertIn("third line", annotations[0])
+
+    def test_a_successful_add_reports_the_item_url_the_step_asked_gh_for(self):
         result = self.run_add()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Added", result.stdout)
         self.assertNotIn("::warning::", result.stdout)
+        # Not a literal the mock invented: the mock echoes the url it was told
+        # to render, so an expression that dropped it would show up here.
+        self.assertEqual(result.stdout.strip(), f"Added {BOARD_ITEM_URL} as item PVTI_synthetic")
+        self.assertIn(f"--url {BOARD_ITEM_URL}", self.gh_argv())
+
+    def test_the_jq_expression_reads_only_fields_item_add_emits(self):
+        # `gh project item-add --format json` exports {id, title, body, type,
+        # url}. `.content` is item-list's shape; reading it here is not an
+        # error -- jq returns null and "Added " + null is "Added " -- so the
+        # success line silently loses the item URL, which is the one fact it
+        # exists to report. Both appliances shipped exactly that.
+        expression = self.add_step().split("--jq '", 1)[1].split("'", 1)[0]
+        self.assertNotIn(".content", expression)
+        self.assertIn(".url", expression)
+        self.assertIn(".id", expression)
 
     def test_a_missing_token_is_a_notice_and_gh_is_never_called(self):
         result = self.run_add(token="", gh_status=99)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("::notice::", result.stdout)
+        self.assertEqual(self.gh_argv(), "")
 
     def test_a_malformed_board_url_still_fails_the_run(self):
         # A variable the owner set wrong is a real misconfiguration, not a
@@ -420,6 +477,19 @@ class ProjectBoardTests(unittest.TestCase):
         result = self.run_add(board_url="https://example.invalid/not-a-project")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("::error::", result.stdout)
+        self.assertEqual(self.gh_argv(), "")
+
+    def test_a_credential_in_the_board_url_is_not_echoed_back(self):
+        # A repository variable is never masked the way a secret is, so a value
+        # pasted into the wrong settings field would reach the run log.
+        secret = "ghp-synthetic-value-not-a-real-credential"
+        result = self.run_add(
+            board_url=f"https://user:{secret}@github.com/users/synthetic-owner/projects/1"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(secret, result.stdout)
+        self.assertNotIn(secret, result.stderr)
+        self.assertIn("<redacted>", result.stdout)
 
 
 if __name__ == "__main__":

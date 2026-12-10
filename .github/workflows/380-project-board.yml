@@ -3,7 +3,7 @@ name: "380 · Project Board"
 # GitHub Project (v2) shared with the core and the sibling appliance, so the
 # update-available issues 230 opens land where the work is planned.
 #
-# Inert until the repository owner resolves the core's REVIEW.md → R-012: a
+# Inert until the repository owner resolves board issue #162: a
 # user-owned Project is not reachable with the GitHub App installation token
 # that backs 230, so this needs either a fine-grained PAT with `project` scope
 # or the repositories under an organization. Whichever is chosen ends up as
@@ -48,22 +48,42 @@ jobs:
       - name: Add the item to the shared project board
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::PROJECT_BOARD_TOKEN is not set (CNA Total Workboard, issue CORE R-012 is open); not adding $ITEM_URL to the board."
+            echo "::notice::PROJECT_BOARD_TOKEN is not set (board issue #162 is open); not adding $ITEM_URL to the board."
             exit 0
           fi
           # https://github.com/users/<owner>/projects/<n>  or  https://github.com/orgs/<org>/projects/<n>
           if [[ ! "$PROJECT_BOARD_URL" =~ ^https://github\.com/(users|orgs)/([^/]+)/projects/([0-9]+)/?$ ]]; then
-            echo "::error::PROJECT_BOARD_URL must look like https://github.com/users/<owner>/projects/<n> or https://github.com/orgs/<org>/projects/<n>; got '$PROJECT_BOARD_URL'."
+            # A repository variable is never masked in a log the way a secret
+            # is, so strip any basic-auth credential before echoing it back.
+            SAFE_URL="$PROJECT_BOARD_URL"
+            case "$SAFE_URL" in
+              *://*@*) SAFE_URL="${SAFE_URL%%://*}://<redacted>@${SAFE_URL#*@}" ;;
+            esac
+            echo "::error::PROJECT_BOARD_URL must look like https://github.com/users/<owner>/projects/<n> or https://github.com/orgs/<org>/projects/<n>; got '$SAFE_URL'."
             exit 1
           fi
           OWNER="${BASH_REMATCH[2]}"
           NUMBER="${BASH_REMATCH[3]}"
           # Bookkeeping, never a gate: failing to file an item on the board must
           # not fail the issue or pull request that triggered this. The warning
-          # keeps the gap visible on the run and in the checks list instead of
-          # turning every new issue red.
-          if ADDED=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ITEM_URL" --format json --jq '"Added " + .content.url + " as item " + .id' 2>&1); then
+          # is the whole signal, and for an `issues` event there is no checks
+          # list to carry it, so it repeats gh's own message rather than turning
+          # every new item red.
+          #
+          # item-add exports {id, title, body, type, url}; `.content` belongs to
+          # item-list's shape, and reading it here would silently render an
+          # empty URL. The tests assert the expression against that field set.
+          if ADDED=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ITEM_URL" --format json --jq '"Added " + (.url // "(no url)") + " as item " + .id' 2>&1); then
             echo "$ADDED"
           else
-            echo "::warning::Could not add $ITEM_URL to the shared project board, so it is not tracked there; see core issue #162. gh said: ${ADDED//$'\n'/ }"
+            # One annotation, whatever gh wrote: a newline would start a second.
+            MESSAGE="${ADDED//$'\n'/ }"
+            case "$MESSAGE" in
+              *"unknown owner type"*)
+                echo "::warning::The board will not accept $ITEM_URL: this token cannot write a user-owned Projects v2 board. That is the known open gap, board issue #162. gh said: $MESSAGE"
+                ;;
+              *)
+                echo "::warning::Could not add $ITEM_URL to the board, so it is not tracked there. This is NOT the known entitlement gap: check the token, the board and GitHub status. gh said: $MESSAGE"
+                ;;
+            esac
           fi
