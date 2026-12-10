@@ -59,6 +59,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step) for records with and without `worker_image`; and `test_refuse_destructive_plan.py` cases
   showing a `forget` of a protected type and the worker's own destroys both pass the guard.
 
+### Fixed
+- **`380 · Project Board` no longer fails an issue or a pull request** (core issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item itself — 37 of the last 100 runs
+  here, and the same on `main`. 380 is bookkeeping and gates nothing, so a board that will not
+  accept the item is now a `::warning::` carrying `gh`'s own message and the run succeeds. The
+  entitlement gap is unchanged and issue #162 stays open; this stops it reporting as a build
+  failure. A malformed `PROJECT_BOARD_URL` still fails the run — that is a variable the owner
+  set wrong, not a missing entitlement. Four cases in
+  `scripts/ci/test_workflow_regressions.py` (`ProjectBoardTests`) run the step's own shell body
+  against a mocked `gh`; reverting the step makes the first of them fail. Mirrored byte-identical
+  in the Azure appliance and the core, which gains its own copy of 380.
+
 ### Security
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now

@@ -331,5 +331,96 @@ class RetiredWorkerTests(unittest.TestCase):
                 self.assertEqual(hits, [])
 
 
+def _bash_runs():
+    """True when `bash` on PATH can actually execute a script.
+
+    On a Windows checkout `bash` usually resolves to the WSL stub, which is on
+    PATH but cannot run anything (`execvpe(/bin/bash) failed`). The tests below
+    need a real shell; everywhere CI runs them, they get one.
+    """
+    if not shutil.which("bash"):
+        return False
+    try:
+        return subprocess.run(["bash", "-c", "exit 0"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+BASH_RUNS = _bash_runs()
+
+
+@unittest.skipUnless(BASH_RUNS, "no usable bash on PATH (GitHub-hosted runners have one)")
+class ProjectBoardTests(unittest.TestCase):
+    """380 files new items on the shared board; it must never gate one.
+
+    The board is user-owned, and the App installation token behind it cannot
+    write a user-owned Project (core issue #162). Before these tests, the add
+    step let `gh`'s non-zero exit propagate, so every newly opened issue and
+    pull request in both appliances got a red `380 · Project Board` run that
+    said nothing about the issue itself.
+    """
+
+    def add_step(self):
+        workflow = yaml.safe_load((WORKFLOWS / "380-project-board.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["add-to-board"]["steps"][0]["run"]
+        # The body must read its inputs from env, so it is testable as written.
+        self.assertNotIn("${{", script)
+        return script
+
+    def run_add(self, *, gh_status=0, gh_stderr="", board_url="https://github.com/users/synthetic-owner/projects/1", token="synthetic-token-not-a-real-credential"):
+        script = self.add_step()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            gh = path / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s" "$MOCK_GH_STDERR" >&2\n'
+                '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$4"\n'
+                'exit "$MOCK_GH_STATUS"\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            return subprocess.run(
+                ["bash", "-e", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "PROJECT_BOARD_URL": board_url,
+                    "GH_TOKEN": token,
+                    "ITEM_URL": "https://github.com/synthetic-owner/synthetic-repo/issues/1",
+                    "MOCK_GH_STATUS": str(gh_status),
+                    "MOCK_GH_STDERR": gh_stderr,
+                },
+            )
+
+    def test_a_board_that_rejects_the_token_is_a_warning_not_a_failure(self):
+        # The regression itself: this is the live state of both appliances.
+        result = self.run_add(gh_status=1, gh_stderr="unknown owner type\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::", result.stdout)
+        self.assertIn("unknown owner type", result.stdout)
+
+    def test_a_successful_add_is_reported_without_a_warning(self):
+        result = self.run_add()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Added", result.stdout)
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_a_missing_token_is_a_notice_and_gh_is_never_called(self):
+        result = self.run_add(token="", gh_status=99)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::notice::", result.stdout)
+
+    def test_a_malformed_board_url_still_fails_the_run(self):
+        # A variable the owner set wrong is a real misconfiguration, not a
+        # missing entitlement: it must stay loud rather than warn and pass.
+        result = self.run_add(board_url="https://example.invalid/not-a-project")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

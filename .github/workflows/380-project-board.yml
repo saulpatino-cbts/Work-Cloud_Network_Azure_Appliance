@@ -11,6 +11,13 @@ name: "380 · Project Board"
 # variable. While either is missing the job is skipped or exits with a notice —
 # it never fails an issue or a pull request over a missing board.
 #
+# The same holds once the token exists but still cannot reach the board, which
+# is the state this repository is actually in: an App installation token fails
+# `gh project item-add` with "unknown owner type". That is the open gap above,
+# not a fault in the item being added, so the add is reported as a warning and
+# the run succeeds. A malformed PROJECT_BOARD_URL is different — the owner set
+# that variable wrong — and still fails the run.
+#
 # Deliberately `gh project item-add`, not a third-party action: nothing to
 # SHA-pin, and the token is the only moving part. Adding an item that is
 # already on the board is a no-op.
@@ -51,4 +58,12 @@ jobs:
           fi
           OWNER="${BASH_REMATCH[2]}"
           NUMBER="${BASH_REMATCH[3]}"
-          gh project item-add "$NUMBER" --owner "$OWNER" --url "$ITEM_URL" --format json --jq '"Added " + .content.url + " as item " + .id'
+          # Bookkeeping, never a gate: failing to file an item on the board must
+          # not fail the issue or pull request that triggered this. The warning
+          # keeps the gap visible on the run and in the checks list instead of
+          # turning every new issue red.
+          if ADDED=$(gh project item-add "$NUMBER" --owner "$OWNER" --url "$ITEM_URL" --format json --jq '"Added " + .content.url + " as item " + .id' 2>&1); then
+            echo "$ADDED"
+          else
+            echo "::warning::Could not add $ITEM_URL to the shared project board, so it is not tracked there; see core issue #162. gh said: ${ADDED//$'\n'/ }"
+          fi
