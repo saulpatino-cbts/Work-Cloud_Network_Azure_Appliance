@@ -482,13 +482,13 @@ class ProjectBoardShellTests(unittest.TestCase):
     def test_a_credential_in_the_board_url_is_not_echoed_back(self):
         # A repository variable is never masked the way a secret is, so a value
         # pasted into the wrong settings field would reach the run log.
-        secret = "ghp-synthetic-value-not-a-real-credential"
+        pasted_value = "synthetic-basic-auth-value-0123"
         result = self.run_add(
-            board_url=f"https://user:{secret}@github.com/users/synthetic-owner/projects/1"
+            board_url=f"https://user:{pasted_value}@github.com/users/synthetic-owner/projects/1"
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn(secret, result.stdout)
-        self.assertNotIn(secret, result.stderr)
+        self.assertNotIn(pasted_value, result.stdout)
+        self.assertNotIn(pasted_value, result.stderr)
         self.assertIn("<redacted>", result.stdout)
 
 
