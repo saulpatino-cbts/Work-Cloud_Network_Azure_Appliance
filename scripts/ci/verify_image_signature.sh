@@ -8,6 +8,10 @@
 #
 #   scripts/ci/verify_image_signature.sh <role> <reference>
 #
+# <role> is one of cli, api, web, migrator, and it is checked against the
+# reference's tag -- see the role binding below for what that does and does
+# not prove.
+#
 # Environment:
 #   IMAGE_SIGNING_IDENTITY  (required) the exact Sigstore certificate identity of
 #                           the signer — the core workflow's OIDC subject,
@@ -60,6 +64,48 @@ elif [[ "$REF" == *@* ]]; then
   exit 1
 else
   echo "::error::${ROLE} image reference '${REF}' is not digest-pinned; supply a reference ending in @sha256:<64 lowercase hex>." >&2
+  exit 1
+fi
+# Bind the role to the reference.
+#
+# The core pushes every image by digest into one repository
+# (`push-by-digest=true` with no `tags:` in 200-build-images), so the role
+# appears nowhere in the material that is signed: the provenance subject is
+# the same `docker.io/<ns>/cna` plus a digest for all four roles. A web
+# digest therefore passes every check above when handed in under role `cli`.
+# The signature, the attestation and the builder are all genuine -- they are
+# simply for a different image than the caller believes. Until this point the
+# role argument was used only in log lines.
+#
+# The tag is what this appliance can check. The core applies it after the
+# push, the callers already require it (CLAUDE.md contract item 1:
+# `cna:{api,web,migrator}-sha-<7>`, and the CLI image `cna:sha-<7>` with no
+# role prefix), and 210 and 220 already refuse a reference whose tag does not
+# match that shape. Checking it here turns a role/reference transposition in a
+# caller into a failure instead of a wrong but perfectly verified deploy.
+#
+# This is a consistency check on the reference, not cryptographic proof of the
+# role: a tag is metadata the registry holds, not something the core signed.
+# Proving the role needs the core to name it in the material it signs.
+case "$ROLE" in
+  cli)               EXPECTED_TAG_PREFIX="sha-" ;;
+  api|web|migrator)  EXPECTED_TAG_PREFIX="${ROLE}-sha-" ;;
+  *)
+    echo "::error::unknown role '${ROLE}': expected one of cli, api, web, migrator." >&2
+    exit 1
+    ;;
+esac
+REF_WITHOUT_DIGEST="${REF%@*}"
+# Only the last path segment may carry the tag, so a registry port
+# (host:5000/ns/cna) is not mistaken for one.
+REF_LAST_SEGMENT="${REF_WITHOUT_DIGEST##*/}"
+if [[ "$REF_LAST_SEGMENT" != *:* ]]; then
+  echo "::error::${ROLE} image reference '${REF}' carries no tag, so the role cannot be checked against it; supply the combined form <image>:<tag>@sha256:<digest>." >&2
+  exit 1
+fi
+REF_TAG="${REF_LAST_SEGMENT##*:}"
+if [ "${REF_TAG#"$EXPECTED_TAG_PREFIX"}" = "$REF_TAG" ]; then
+  echo "::error::role '${ROLE}' does not match reference '${REF}': tag '${REF_TAG}' does not begin with '${EXPECTED_TAG_PREFIX}'. A reference for another role verifies correctly and deploys the wrong image." >&2
   exit 1
 fi
 

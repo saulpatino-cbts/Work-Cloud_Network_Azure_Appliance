@@ -173,4 +173,58 @@ if ! "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
 fi
 grep -Fq "signature and provenance verified" "$WORK/stdout"
 
+# --- the role is bound to the reference (AWS ARCH-23 / AZURE ARCH-16) -------
+# Before this, the role argument reached only log strings: a web digest passed
+# under role cli verified perfectly, because the core signs by digest and the
+# role is in no signed field.
+
+WEB_REF="docker.io/acme/cna:web-sha-1234567@sha256:${DIGEST}"
+CLI_REF="docker.io/acme/cna:sha-1234567@sha256:${DIGEST}"
+PORTED_REF="registry.example.com:5000/acme/cna:api-sha-1234567@sha256:${DIGEST}"
+UNTAGGED_REF="docker.io/acme/cna@sha256:${DIGEST}"
+PORTED_UNTAGGED_REF="registry.example.com:5000/acme/cna@sha256:${DIGEST}"
+
+MOCK_SIGNATURES_JSON="$(jq -cn --arg digest "sha256:${DIGEST}" '[{critical:{image:{"docker-manifest-digest":$digest}}}]')"
+MOCK_ATTESTATIONS_JSON="$(make_envelope "$(make_statement "$DIGEST" "$BUILDER")")"
+MOCK_FAIL_SIGNED_TIMESTAMP=0
+export MOCK_SIGNATURES_JSON MOCK_ATTESTATIONS_JSON MOCK_FAIL_SIGNED_TIMESTAMP
+
+# The defect itself: everything cryptographic about this reference is valid.
+rm -f "$MOCK_COSIGN_MARKER"
+expect_failure "web reference under role cli" "does not begin with 'sha-'" cli "$WEB_REF"
+if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
+  echo "FAIL: cosign ran before the role was checked" >&2
+  exit 1
+fi
+
+expect_failure "api reference under role web" "does not begin with 'web-sha-'" web "$PINNED_REF"
+expect_failure "cli reference under role api" "does not begin with 'api-sha-'" api "$CLI_REF"
+expect_failure "unknown role" "unknown role 'portal'" portal "$PINNED_REF"
+expect_failure "reference with no tag" "carries no tag" api "$UNTAGGED_REF"
+# Without splitting the last path segment off first, the registry port reads
+# as the tag and this is rejected for the wrong reason.
+expect_failure "untagged reference on a registry with a port" "carries no tag" api "$PORTED_UNTAGGED_REF"
+
+# The CLI image is `cna:sha-<7>`, with no role prefix (CLAUDE.md contract
+# item 1). A rule of `<role>-sha-` for every role would reject the real thing.
+if ! "$VERIFIER" cli "$CLI_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: the real CLI reference shape was rejected" >&2
+  cat "$WORK/stderr" >&2
+  exit 1
+fi
+grep -Fq "signature and provenance verified" "$WORK/stdout"
+
+if ! "$VERIFIER" web "$WEB_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: a matching web reference was rejected" >&2
+  cat "$WORK/stderr" >&2
+  exit 1
+fi
+
+# A registry port is not a tag.
+if ! "$VERIFIER" api "$PORTED_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: a reference with a registry port was rejected" >&2
+  cat "$WORK/stderr" >&2
+  exit 1
+fi
+
 echo "Image-signature verifier regression tests passed."
