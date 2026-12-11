@@ -123,6 +123,11 @@ output "database_server_fqdn" {
   value       = module.database.server_fqdn
 }
 
+output "database_server_port" {
+  description = "PostgreSQL Flexible Server TCP port (not sensitive) — read by CI so no port literal is written into a probe command"
+  value       = module.database.server_port
+}
+
 output "database_subnet_prefix" {
   description = "CIDR prefix for the PostgreSQL Flexible Server delegated subnet (used to derive the server's private IP)"
   value       = data.azurerm_subnet.database.address_prefixes[0]

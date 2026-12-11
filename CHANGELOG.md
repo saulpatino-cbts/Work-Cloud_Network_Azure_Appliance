@@ -38,6 +38,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflow on 2026-11-04) and when a `create-github-app-token` step has no `repositories:`. Both pass
   on the current workflows. `300-validate` installs `pyyaml==6.0.3` for the suite.
 
+### Fixed
+- **The database reachability probe in `210-deploy` now runs** (Azure ARCH-06, issue #49). The probe
+  called `python3` inside the migrator image, under a comment claiming that image "runs Alembic". It
+  does not: the migrator is the core's `apps/cna-web/Dockerfile` stage `migrator`, built `FROM
+  node:<version>-alpine` with `libc6-compat` as its only added package, and it runs `prisma migrate
+  deploy` (`prisma/migrate.sh`). `node:*-alpine` ships no Python interpreter, so the probe could never
+  execute: `python3 … && echo DB_REACHABLE || echo DB_UNREACHABLE` always took the `||` branch and
+  printed `DB_UNREACHABLE` regardless of real connectivity — a confident wrong signal emitted exactly
+  when someone is debugging a failed migration. The probe is kept rather than dropped (it is the only
+  in-VNet reachability check that runs *before* the 300s migration job) and rewritten in the one
+  interpreter the image has: new `scripts/ci/probe_db_reachable.js` uses Node's own `node:net`, is
+  base64-piped into `node` on stdin exactly as `probe_foundry_path.py` is piped into the api image's
+  `python3`, and adds nothing to the image — which is built in the core repository and is not this
+  repository's to change. It now fails honestly, printing one of `DB_REACHABLE`,
+  `DB_UNREACHABLE <code>` (only for socket codes that are evidence of unreachability) or
+  `DB_PROBE_INDETERMINATE <reason>`, and the step classifies the log the same way: no verdict line
+  read back is reported as indeterminate, never as unreachable. The probe stays non-blocking — the
+  migration job itself is the gate — and it can no longer block the deploy either: a missing probe
+  script or a missing Terraform output now skips the probe with a notice instead of aborting the
+  step under `bash -e` before the migration job is created, and a rejected probe manifest is
+  reported rather than swallowed by `|| true`.
+  - **The port literal is gone, not duplicated.** `modules/database` declares `local.server_port`
+    once; the connection string interpolates it, a new non-sensitive `server_port` output exposes it,
+    and both workload roots re-export it as `database_server_port`. The step reads
+    `terraform output -raw database_server_fqdn` and `… database_server_port` instead of parsing the
+    secret-bearing connection string, which also removes the `*.*` host guard that disabled the probe
+    for IPv6 literals, single-label names and `localhost`. Only `CNA_DB_PROBE_TIMEOUT_MS` is still
+    declared in the step; it is a probe-local knob with no other home.
+  - **The job's own execution status is the primary signal.** The step used to `sleep 40` and read
+    one Log Analytics query, so a cold image pull or ordinary ingestion lag made "indeterminate" the
+    usual answer and an honestly broken probe indistinguishable from a slow one. It now polls
+    `az containerapp job execution list --query "[-1].properties.status"` for up to 240s, the same
+    way the Foundry path probe in this workflow does. Because the script always exits 0, `Succeeded`
+    means the probe ran and printed a verdict and `Failed`/`Stopped` means it did not — the latter is
+    reported as a defect in the probe, needing no Log Analytics at all. Log Analytics is read only to
+    pick which verdict was printed, with retries, and the query is pinned to this run's job name
+    (`== '$PROBE_JOB'`, not `startswith 'job-probe'`, which could read a cancelled or retried run's
+    verdict back as this one's).
+  - **CI now checks and executes the script.** `probe_db_reachable.js` is the only JavaScript in the
+    repository and nothing in CI loaded it, so a later syntax error or renamed variable would have
+    shipped silently and shown up only as "indeterminate". `300-validate`'s Repository Guardrails job
+    runs `node --check` on it, and `DatabaseProbeExecutionTests` in
+    `scripts/ci/test_workflow_regressions.py` runs the script the way the generated manifest does
+    (`base64 -d | node`) against a local listener, a closed port and unusable inputs, asserting each
+    verdict and exit 0.
+  - **Regression coverage.** `ContainerProbeInterpreterTests` reconstructs and parses every Container
+    Apps job manifest the workflow writes line-by-line, resolves the programs each container invokes
+    at a command position, and fails when one is an interpreter the referenced image does not
+    provide. A probe job on an image variable the table does not describe now fails the suite instead
+    of being skipped. Self-tests prove both: the detector flags `python3` on the migrator image, and
+    an unknown `${SOME_IMAGE}` fails rather than passing unnoticed. The resolver's documented limits
+    are an interpreter nested one `sh -c` deeper and one reached through `env`.
+
+  Azure-only so far: the AWS appliance's `210-deploy.yml` has no equivalent probe, so there is
+  nothing to mirror there.
+
 ### Changed
 - **The Container Apps environment now uses an Internal virtual IP** (`AZURE ARCH-11`, issue #54).
   Both workload roots set `container_apps_internal_only = true`, and the compute module's
@@ -137,6 +193,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step) for records with and without `worker_image`; and `test_refuse_destructive_plan.py` cases
   showing a `forget` of a protected type and the worker's own destroys both pass the guard.
 
+### Fixed
+- **`380 · Project Board` no longer fails an issue or a pull request** (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed: 26 of 26 here, the other 51 skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `scripts/ci/test_workflow_regressions.py` (`ProjectBoardShellTests`) run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. Mirrored byte-identical in the AWS appliance and the core, which gains its own copy of 380.
 ### Security
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now
@@ -150,7 +223,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did not enforce GitHub's 39-character login limit; both now match AWS. `scripts/ci/verify_image_signature.sh`
   verifies images against whatever `IMAGE_SIGNING_IDENTITY` is configured, so a deployment that named another
   branch passed `210`/`220` before and now stops at `230`. The Azure `100` preflight and
-  `validate_client_config.sh` still accept any `@refs/heads/<branch>` (AWS `TODO.md` → T-117).
+  `validate_client_config.sh` have since been brought to the same rule — see the next entry.
+- **The `100` preflight enforces the signing identity `230` actually requires** (AWS `TODO.md` → T-117,
+  issue #26). `100-validate-prereqs` only checked that `IMAGE_SIGNING_IDENTITY` was set, so a client
+  configuration naming another branch, another workflow file or another repository passed the preflight
+  and then failed at `230 · Image Update` — a preflight that passes where the real gate fails moves the
+  failure later and tells the operator the configuration is good. `100` now also reads `CORE_OWNER` and
+  `CORE_REPO`, validates both, and requires `IMAGE_SIGNING_IDENTITY` to equal
+  `https://github.com/<CORE_OWNER>/<CORE_REPO>/.github/workflows/200-build-images.yml@refs/heads/main`
+  exactly — the same three assertions, in the same order, as `230` and as the AWS sibling's `100`.
+  `scripts/ci/validate_client_config.sh` no longer accepts an arbitrary `@refs/heads/<branch>`: it
+  recovers the owner and repository from the supplied identity, re-renders the identity from them and
+  rejects anything that does not round-trip, and when `CORE_OWNER` / `CORE_REPO` are supplied it refuses
+  an identity that disagrees with them. Only the workflow file and the branch are fixed by the core ↔
+  appliance contract; the owner and repository stay configuration, resolved at runtime. New
+  `scripts/ci/test_signing_identity_preflight.py` (run by `300-validate`) pins the agreement itself
+  rather than restating the rule: it reads the expected-identity template out of `230`, feeds one case
+  table to `230`'s guard, `100`'s variable check and `validate_client_config.sh`, and asserts that a
+  configuration `100` accepts can never fail `230`. `230` is unchanged.
 - **Project guard narrowed after re-review.** Both apply guards protect exact indexed/historical Foundry project addresses through optional `PROTECTED_RESOURCE_ADDRESSES`, retaining existing type guards and project `prevent_destroy` without blocking unrelated AzAPI flow-log deletion. Synthetic regression tests run in `300`.
 - **Re-review project/portal guards (local).** Existing Foundry projects must match discovered name and resource identity; project lifecycle and both apply plan guards refuse destruction/replacement (including removal from configuration). `320` now selects a protected client environment, serializes with deploy/drift and uses scoped journaled storage cleanup without suppressed errors. Live API/propagation/cancellation behavior and the separate portal image/authentication path remain unverified.
 - **Independent-review corrections (local).** Existing Foundry deployments require explicit names before planning rather than silently deriving a replacement; greenfield derivation remains. Runner firewall windows use durable IP tags, verified/retried cleanup with visible failure, and reconciliation on subsequent deploy/drift runs; hard-stop expiry/alerting still requires client acceptance. The coordinator reports Core's reader now exists locally; publication and signed-image/runtime enforcement remain unverified.

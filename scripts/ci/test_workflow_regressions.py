@@ -2,10 +2,11 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import textwrap
@@ -233,6 +234,331 @@ class WorkflowRegressionTests(unittest.TestCase):
             self.assertIn("Unexpected mocked operation matched", result.stderr)
 
 
+#: Interpreters each published CNA image actually provides, read from the core
+#: repository's Dockerfiles (saulpatino-cbts/Work-Cloud_Network_Core). The key is
+#: the shell variable 210 interpolates into the job manifest's `image:` field.
+#:
+#: - MIGRATOR_IMAGE: apps/cna-web/Dockerfile stage `migrator` — node:<v>-alpine,
+#:   libc6-compat is the only added apk package, npm/npx/corepack are deleted, and
+#:   the entrypoint is `prisma migrate deploy`. Node and busybox sh; no Python.
+#: - EFFECTIVE_API_IMAGE: apps/cna-api/Dockerfile stage `final` —
+#:   python:<v>-slim-trixie. Python and a Debian sh; no Node.
+IMAGE_INTERPRETERS = {
+    "MIGRATOR_IMAGE": frozenset({"sh", "node"}),
+    "EFFECTIVE_API_IMAGE": frozenset({"sh", "bash", "python3"}),
+}
+
+#: Names that denote a language runtime rather than an ordinary busybox/coreutils
+#: applet. Only these are checked against IMAGE_INTERPRETERS, so the test does not
+#: have to enumerate every utility a probe may use.
+KNOWN_INTERPRETERS = frozenset(
+    {"sh", "ash", "dash", "bash", "node", "nodejs", "python", "python2", "python3", "perl", "ruby", "php"}
+)
+
+#: Shell operators after which the next word is a new command name.
+COMMAND_SEPARATORS = frozenset({"|", "||", "&&", ";", "(", "{", "!"})
+
+_ECHO_LINE = re.compile(r'^\s*echo\s+"(?P<payload>.*)"\s*$')
+_BLOCK_OPEN = re.compile(r"^\s*\{\s*$")
+_BLOCK_CLOSE = re.compile(r'^\s*\}\s*>\s*"?\$\{?(?P<target>\w+)\}?"?\s*$')
+_SHELL_VAR = re.compile(r"\$\{(?P<name>\w+)[^}]*\}|\$(?P<bare>\w+)")
+
+
+def _unescape_double_quoted(payload):
+    """Undo the backslash escaping of a shell double-quoted string."""
+    out = []
+    index = 0
+    while index < len(payload):
+        char = payload[index]
+        if char == "\\" and index + 1 < len(payload) and payload[index + 1] in '"$\\`':
+            out.append(payload[index + 1])
+            index += 2
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def _substitute_variables(text):
+    """Replace shell expansions with a token that still names the variable."""
+    return _SHELL_VAR.sub(lambda m: "__{}__".format(m.group("name") or m.group("bare")), text)
+
+
+def built_yaml_documents(script):
+    """Reconstruct every `{ echo ... } > "$FILE"` YAML document a run block writes.
+
+    Returns (target_variable, parsed_document) pairs. Variable expansions become
+    `__NAME__` tokens so the document parses and the referenced variable is still
+    identifiable.
+    """
+    documents = []
+    lines = script.splitlines()
+    index = 0
+    while index < len(lines):
+        if not _BLOCK_OPEN.match(lines[index]):
+            index += 1
+            continue
+        payloads = []
+        close = None
+        cursor = index + 1
+        while cursor < len(lines):
+            line = lines[cursor]
+            close = _BLOCK_CLOSE.match(line)
+            if close:
+                break
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                echo = _ECHO_LINE.match(line)
+                if echo is None:
+                    payloads = None
+                    break
+                payloads.append(_substitute_variables(_unescape_double_quoted(echo.group("payload"))))
+            cursor += 1
+        if close is not None and payloads:
+            documents.append((close.group("target"), yaml.safe_load("\n".join(payloads))))
+        index = cursor + 1
+    return documents
+
+
+def invoked_command_names(command, args):
+    """Basenames of every program a container's command/args actually invokes."""
+    names = []
+    words = list(command or [])
+    shell_script = None
+    if args:
+        remaining = list(args)
+        if remaining and remaining[0] in ("-c", "-ec", "-eu", "-euc"):
+            shell_script = " ".join(remaining[1:])
+        else:
+            words.extend(remaining)
+    for word in words:
+        names.append(PurePosixPath(word).name)
+    if shell_script is not None:
+        tokens = shlex.split(shell_script, posix=True)
+        expect_command = True
+        for token in tokens:
+            if token in COMMAND_SEPARATORS:
+                expect_command = True
+                continue
+            if expect_command:
+                names.append(PurePosixPath(token).name)
+                expect_command = False
+    return names
+
+
+class ContainerProbeInterpreterTests(unittest.TestCase):
+    """A probe job may only invoke an interpreter its image actually ships.
+
+    The database reachability probe in 210 used to run `python3` inside the
+    migrator image, which is node:<version>-alpine and has no Python. The probe
+    could never execute, so it printed its failure branch — "DB_UNREACHABLE" —
+    on every deploy, regardless of real connectivity, at exactly the moment
+    someone is debugging a failed migration (Azure ARCH-06).
+
+    This asserts the property, not the wording: the manifest each run block
+    writes is reconstructed and parsed, and every program invoked at a command
+    position is checked against the interpreters the image provides.
+    """
+
+    def interpreter_violations(self, documents):
+        """(image_variable, interpreter) pairs invoked on an image that lacks them.
+
+        An image variable this table does not know is a test failure, not a skip:
+        silently ignoring it is how a third probe job would get zero coverage and
+        zero warning.
+
+        Known limits of the resolver, so the next reader does not over-trust it.
+        Neither is likely by accident, and neither is detected:
+          * an interpreter nested one `sh -c` deeper, e.g.
+            `... | node; sh -c "python3 -V"` — the inner script is an argument
+            string here, not re-tokenised as a command position;
+          * an interpreter reached through a wrapper, e.g. `... | env python3 -`
+            — only `env` is read as the command name.
+        """
+        violations = []
+        containers = 0
+        for _, document in documents:
+            if not isinstance(document, dict):
+                continue
+            template = (document.get("properties") or {}).get("template") or {}
+            for container in template.get("containers") or []:
+                image = str(container.get("image", ""))
+                match = re.fullmatch(r"__(\w+)__", image)
+                if match is None:
+                    continue
+                variable = match.group(1)
+                provided = IMAGE_INTERPRETERS.get(variable)
+                if provided is None:
+                    self.fail(
+                        f"{variable} is not in IMAGE_INTERPRETERS — add the interpreters that image provides"
+                    )
+                containers += 1
+                for name in invoked_command_names(container.get("command"), container.get("args")):
+                    if name in KNOWN_INTERPRETERS and name not in provided:
+                        violations.append((variable, name))
+        return containers, violations
+
+    def probe_documents(self, workflow_text):
+        workflow = yaml.safe_load(workflow_text)
+        documents = []
+        for job in (workflow.get("jobs") or {}).values():
+            for step in job.get("steps") or []:
+                script = step.get("run")
+                if isinstance(script, str):
+                    documents.extend(built_yaml_documents(script))
+        return documents
+
+    def test_probe_jobs_invoke_only_interpreters_their_image_provides(self):
+        documents = self.probe_documents((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        containers, violations = self.interpreter_violations(documents)
+        self.assertGreaterEqual(
+            containers,
+            2,
+            "expected to reconstruct the migrator and api probe manifests; the extractor found "
+            f"{containers} — if the manifests moved, this check has stopped covering them",
+        )
+        self.assertEqual(violations, [])
+
+    def test_detector_flags_an_interpreter_the_image_lacks(self):
+        # Non-vacuity: the same extractor, on a manifest that calls python3 inside
+        # the migrator image, must report the violation.
+        script = textwrap.dedent(
+            """\
+            {
+              echo "properties:"
+              echo "  template:"
+              echo "    containers:"
+              echo "    - image: \\"${MIGRATOR_IMAGE}\\""
+              echo "      command:"
+              echo "      - /bin/sh"
+              echo "      args:"
+              echo "      - -c"
+              echo "      - 'python3 -c \\"pass\\" && echo ok'"
+            } > "$PROBE_YAML"
+            """
+        )
+        documents = built_yaml_documents(script)
+        self.assertEqual(len(documents), 1, documents)
+        containers, violations = self.interpreter_violations(documents)
+        self.assertEqual(containers, 1)
+        self.assertEqual(violations, [("MIGRATOR_IMAGE", "python3")])
+
+    def test_detector_fails_on_an_image_variable_it_does_not_know(self):
+        # Non-vacuity for the fail-fast in interpreter_violations. An unknown image
+        # variable used to be skipped, so a third probe job — written as
+        # ${SOME_IMAGE} rather than ${MIGRATOR_IMAGE} — got no coverage and no
+        # warning, and the `containers >= 2` tripwire still saw 2.
+        script = textwrap.dedent(
+            """\
+            {
+              echo "properties:"
+              echo "  template:"
+              echo "    containers:"
+              echo "    - image: \\"${SOME_IMAGE}\\""
+              echo "      command:"
+              echo "      - /bin/sh"
+              echo "      args:"
+              echo "      - -c"
+              echo "      - 'python3 -c \\"pass\\" && echo ok'"
+            } > "$PROBE_YAML"
+            """
+        )
+        documents = built_yaml_documents(script)
+        self.assertEqual(len(documents), 1, documents)
+        with self.assertRaises(self.failureException) as caught:
+            self.interpreter_violations(documents)
+        self.assertIn("SOME_IMAGE is not in IMAGE_INTERPRETERS", str(caught.exception))
+
+    def test_database_probe_cannot_report_unreachable_without_a_verdict(self):
+        # The probe is non-blocking, so its only product is the line it prints. An
+        # absent verdict must read as indeterminate, never as "unreachable".
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        script = next(
+            step["run"]
+            for job in workflow["jobs"].values()
+            for step in job.get("steps") or []
+            if step.get("name") == "Run database migrations"
+        )
+        branches = re.search(r"case \"\$PROBE_LOG\" in\n(?P<body>.*?)\n\s*esac", script, re.DOTALL)
+        self.assertIsNotNone(branches, "the probe output must be classified, not just echoed")
+        # The default branch is the one whose pattern is a bare `*)` at line start.
+        default = re.search(r"\n\s*\*\)(?P<arm>.*)$", branches.group("body"), re.DOTALL)
+        self.assertIsNotNone(default, "the classification needs a default arm")
+        arm = default.group("arm")
+        self.assertNotIn("DB_UNREACHABLE", arm)
+        self.assertIn("indeterminate", arm.lower())
+
+    def test_probe_script_declares_an_indeterminate_verdict(self):
+        source = (ROOT / "scripts" / "ci" / "probe_db_reachable.js").read_text(encoding="utf-8")
+        self.assertIn("DB_PROBE_INDETERMINATE", source)
+        self.assertIn("DB_REACHABLE", source)
+        # Inputs are read from the environment, not written into the probe command.
+        for name in ("CNA_DB_PROBE_HOST", "CNA_DB_PROBE_PORT", "CNA_DB_PROBE_TIMEOUT_MS"):
+            self.assertIn(name, source)
+        self.assertNotRegex(source, r"\b5432\b", "the port must be resolved at runtime, not written here")
+
+
+NODE = shutil.which("node")
+
+
+@unittest.skipIf(NODE is None, "node is not installed here; GitHub's ubuntu-latest runner ships it")
+class DatabaseProbeExecutionTests(unittest.TestCase):
+    """Execute probe_db_reachable.js the way 210 does, and check every verdict.
+
+    probe_db_reachable.js is the only JavaScript in this repository. The string
+    assertions above would all still pass if it stopped parsing or stopped
+    producing a verdict — and because the script is invoked non-blocking and the
+    step classifies an absent verdict as "indeterminate", a broken probe looks
+    exactly like a slow one. So the script is run: `node` reads it on stdin,
+    exactly as the generated job manifest does with `base64 -d | node`.
+    """
+
+    SOURCE = ROOT / "scripts" / "ci" / "probe_db_reachable.js"
+
+    def run_probe(self, host, port, timeout_ms=5000):
+        env = dict(os.environ)
+        env["CNA_DB_PROBE_HOST"] = str(host)
+        env["CNA_DB_PROBE_PORT"] = str(port)
+        env["CNA_DB_PROBE_TIMEOUT_MS"] = str(timeout_ms)
+        result = subprocess.run(
+            [NODE],
+            input=self.SOURCE.read_text(encoding="utf-8"),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        # The probe must always exit 0: a non-zero exit is what the shell's `||`
+        # branch used to turn into a confident, wrong "DB_UNREACHABLE".
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    def test_node_accepts_the_probe_as_a_program(self):
+        result = subprocess.run([NODE, "--check", str(self.SOURCE)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reports_reachable_against_a_listening_socket(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            self.assertEqual(self.run_probe("127.0.0.1", port), "DB_REACHABLE")
+
+    def test_reports_unreachable_against_a_closed_port(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        self.assertEqual(self.run_probe("127.0.0.1", port), "DB_UNREACHABLE ECONNREFUSED")
+
+    def test_reports_indeterminate_for_inputs_it_cannot_use(self):
+        for host, port in (("", 5432), ("127.0.0.1", "not-a-port")):
+            with self.subTest(host=host, port=port):
+                self.assertEqual(
+                    self.run_probe(host, port),
+                    "DB_PROBE_INDETERMINATE missing-or-invalid-probe-inputs",
+                )
+
+
 class RetiredWorkerTests(unittest.TestCase):
     """The cna-worker image is retired (core REVIEW.md R-016); nothing may deploy one again."""
 
@@ -329,6 +655,167 @@ class RetiredWorkerTests(unittest.TestCase):
                     if WORKER.search(line) and not line.strip().startswith("#")
                 ]
                 self.assertEqual(hits, [])
+
+
+def _bash_runs():
+    """True when `bash` on PATH can actually execute a script.
+
+    On a Windows checkout `bash` usually resolves to the WSL stub, which is on
+    PATH but cannot run anything (`execvpe(/bin/bash) failed`).
+    """
+    if not shutil.which("bash"):
+        return False
+    try:
+        return subprocess.run(["bash", "-c", "exit 0"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+BASH_RUNS = _bash_runs()
+BOARD_URL = "https://github.com/users/synthetic-owner/projects/1"
+BOARD_ITEM_URL = "https://github.com/synthetic-owner/synthetic-repo/issues/1"
+# Not a credential: the step only checks this is non-empty before calling the
+# mocked `gh`, which never authenticates.
+BOARD_TOKEN = "synthetic-value-not-a-real-credential"
+
+
+class ProjectBoardShellTests(unittest.TestCase):
+    """380 files new items on the shared board; it must never gate one.
+
+    The board is user-owned, and the App installation token behind it cannot
+    write a user-owned Project (board issue #162). Before these tests the add
+    step let `gh`'s non-zero exit propagate, so every newly opened issue and
+    pull request got a red `380 - Project Board` run that said nothing about
+    the item: every run that reached the add has failed, in both appliances.
+    """
+
+    def setUp(self):
+        # Skipping is a developer convenience on a machine without a usable
+        # shell. In CI it would delete the only guard this fix has.
+        if not BASH_RUNS:
+            if os.environ.get("CI"):
+                self.fail("CI is set but `bash` cannot execute: these guards would skip silently.")
+            self.skipTest("no usable bash on PATH (this is an error under CI)")
+
+    def add_step(self):
+        workflow = yaml.safe_load((WORKFLOWS / "380-project-board.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["add-to-board"]["steps"][0]["run"]
+        # The body must read its inputs from env, so it is testable as written.
+        self.assertNotIn("${{", script)
+        return script
+
+    def run_add(self, *, gh_status=0, gh_stderr="", board_url=BOARD_URL, token=BOARD_TOKEN):
+        script = self.add_step()
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = Path(directory)
+        gh = path / "gh"
+        # Records the argv it was given, so a test can assert what the step
+        # asked for rather than a string this mock invented, and renders the
+        # success line the way `gh` would: it is `gh` that applies --jq, so the
+        # mock supplies the one field real item-add output would have.
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" > "$MOCK_GH_ARGV"\n'
+            'printf "%s" "$MOCK_GH_STDERR" >&2\n'
+            '[ "$MOCK_GH_STATUS" -eq 0 ] && printf "Added %s as item PVTI_synthetic\\n" "$MOCK_ITEM_URL"\n'
+            'exit "$MOCK_GH_STATUS"\n',
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        self.argv_file = path / "argv"
+        result = subprocess.run(
+            ["bash", "-e", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                **os.environ,
+                "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                "PROJECT_BOARD_URL": board_url,
+                "GH_TOKEN": token,
+                "ITEM_URL": BOARD_ITEM_URL,
+                "MOCK_GH_STATUS": str(gh_status),
+                "MOCK_GH_STDERR": gh_stderr,
+                "MOCK_GH_ARGV": str(self.argv_file),
+                "MOCK_ITEM_URL": BOARD_ITEM_URL,
+            },
+        )
+        return result
+
+    def gh_argv(self):
+        """What the step actually invoked `gh` with, or "" if it never did."""
+        return self.argv_file.read_text(encoding="utf-8") if self.argv_file.exists() else ""
+
+    def test_a_board_that_rejects_the_token_is_a_warning_not_a_failure(self):
+        # The regression itself: this is the live state of both appliances.
+        result = self.run_add(gh_status=1, gh_stderr="unknown owner type\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::", result.stdout)
+        self.assertIn("unknown owner type", result.stdout)
+
+    def test_a_failure_that_is_not_the_known_gap_is_not_blamed_on_it(self):
+        result = self.run_add(gh_status=1, gh_stderr="HTTP 401: Bad credentials\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Bad credentials", result.stdout)
+        self.assertIn("NOT the known entitlement gap", result.stdout)
+
+    def test_a_multi_line_gh_failure_produces_exactly_one_annotation(self):
+        # A newline inside an annotation starts a second one, which would let
+        # gh's output forge a line of its own.
+        result = self.run_add(
+            gh_status=1, gh_stderr="unknown owner type\n::error::forged\nthird line\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        annotations = [line for line in result.stdout.splitlines() if line.startswith("::")]
+        self.assertEqual(len(annotations), 1, result.stdout)
+        self.assertIn("third line", annotations[0])
+
+    def test_a_successful_add_reports_the_item_url_the_step_asked_gh_for(self):
+        result = self.run_add()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning::", result.stdout)
+        # Not a literal the mock invented: the mock echoes the url it was told
+        # to render, so an expression that dropped it would show up here.
+        self.assertEqual(result.stdout.strip(), f"Added {BOARD_ITEM_URL} as item PVTI_synthetic")
+        self.assertIn(f"--url {BOARD_ITEM_URL}", self.gh_argv())
+
+    def test_the_jq_expression_reads_only_fields_item_add_emits(self):
+        # `gh project item-add --format json` exports {id, title, body, type,
+        # url}. `.content` is item-list's shape; reading it here is not an
+        # error -- jq returns null and "Added " + null is "Added " -- so the
+        # success line silently loses the item URL, which is the one fact it
+        # exists to report. Both appliances shipped exactly that.
+        expression = self.add_step().split("--jq '", 1)[1].split("'", 1)[0]
+        self.assertNotIn(".content", expression)
+        self.assertIn(".url", expression)
+        self.assertIn(".id", expression)
+
+    def test_a_missing_token_is_a_notice_and_gh_is_never_called(self):
+        result = self.run_add(token="", gh_status=99)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::notice::", result.stdout)
+        self.assertEqual(self.gh_argv(), "")
+
+    def test_a_malformed_board_url_still_fails_the_run(self):
+        # A variable the owner set wrong is a real misconfiguration, not a
+        # missing entitlement: it must stay loud rather than warn and pass.
+        result = self.run_add(board_url="https://example.invalid/not-a-project")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(self.gh_argv(), "")
+
+    def test_a_credential_in_the_board_url_is_not_echoed_back(self):
+        # A repository variable is never masked the way a secret is, so a value
+        # pasted into the wrong settings field would reach the run log.
+        pasted_value = "synthetic-basic-auth-value-0123"
+        result = self.run_add(
+            board_url=f"https://user:{pasted_value}@github.com/users/synthetic-owner/projects/1"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(pasted_value, result.stdout)
+        self.assertNotIn(pasted_value, result.stderr)
+        self.assertIn("<redacted>", result.stdout)
 
 
 if __name__ == "__main__":
