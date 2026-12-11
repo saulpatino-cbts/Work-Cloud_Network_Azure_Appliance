@@ -137,19 +137,65 @@ variable "container_app_secrets" {
 }
 
 variable "container_apps_internal_only" {
-  description = "Whether the Container Apps environment should use an internal load balancer. Set false to allow the web Container App to have external ingress."
+  description = <<-EOT
+    Whether the Container Apps environment uses an internal load balancer (Internal virtual IP).
+    Keep this true: an Internal virtual IP has no internet-facing endpoint at all, so the only
+    route to the web Container App is the Azure Front Door Private Link origin, behind the WAF.
+
+    With an External virtual IP the environment does have an internet-facing endpoint, and only
+    the mutable `container_apps_public_network_access` setting keeps traffic off it — flipping
+    that one property to "Enabled" (in Terraform, in the portal, or by a policy remediation)
+    would publish the web Container App with no WAF in front of it. Microsoft documents that an
+    Internal virtual IP permits only public network access "Disabled" and that the setting
+    cannot be changed to accept traffic from the internet, which turns the control from a
+    setting into a property of the resource.
+    https://learn.microsoft.com/azure/container-apps/networking#public-network-access
+
+    DESTRUCTIVE: `internal_load_balancer_enabled` forces replacement of
+    azurerm_container_app_environment. Changing this value recreates the environment and every
+    Container App inside it, not an in-place update. Requires a maintenance window once an
+    environment has actually been deployed.
+
+    Setting this true requires infrastructure_subnet_id, which both workload roots supply.
+  EOT
   type        = bool
-  default     = false
+  default     = true
+
+  validation {
+    # azurerm documents internal_load_balancer_enabled as settable to true only when
+    # infrastructure_subnet_id is specified, and infrastructure_subnet_id defaults to null.
+    # Without this the module's own default pair (true + null) could not be applied, and a
+    # caller that supplied no subnet would only find out from the Azure API during apply.
+    condition     = !var.container_apps_internal_only || var.infrastructure_subnet_id != null
+    error_message = "container_apps_internal_only = true requires infrastructure_subnet_id: an Internal virtual IP has to be placed in a delegated infrastructure subnet."
+  }
 }
 
 variable "container_apps_public_network_access" {
-  description = "Public network access mode for the Container Apps environment. Set to Disabled when Azure Front Door reaches the app over Private Link."
+  description = <<-EOT
+    Public network access mode for the Container Apps environment. Azure Front Door reaches the
+    web Container App over Private Link, so this is "Disabled".
+
+    "Disabled" is the only value Azure supports alongside the Internal virtual IP that
+    container_apps_internal_only defaults to, so the default here must match: an Internal
+    virtual IP with "Enabled" is not a configuration Azure accepts.
+    https://learn.microsoft.com/azure/container-apps/networking#public-network-access
+  EOT
   type        = string
-  default     = "Enabled"
+  default     = "Disabled"
 
   validation {
     condition     = contains(["Enabled", "Disabled"], var.container_apps_public_network_access)
     error_message = "container_apps_public_network_access must be Enabled or Disabled."
+  }
+
+  validation {
+    # An Internal virtual IP supports only public network access "Disabled"; Azure rejects
+    # the Internal + "Enabled" pair. Refusing it here turns an apply-time API error into a
+    # plan-time one, and stops a caller from requesting an unsupported exposure posture.
+    # https://learn.microsoft.com/azure/container-apps/networking#public-network-access
+    condition     = !(var.container_apps_internal_only && var.container_apps_public_network_access == "Enabled")
+    error_message = "container_apps_public_network_access must be \"Disabled\" when container_apps_internal_only is true: an Internal virtual IP cannot accept traffic from the internet."
   }
 }
 

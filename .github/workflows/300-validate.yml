@@ -57,6 +57,8 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      - name: Container Apps private-origin guard
+        run: python3 scripts/ci/test_container_apps_private_origin.py
       - name: Check the database probe script parses
         # scripts/ci/probe_db_reachable.js is the only JavaScript here and there is
         # no package.json, so nothing else in CI would ever load it. Without this a

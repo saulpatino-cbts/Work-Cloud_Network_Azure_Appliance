@@ -226,7 +226,12 @@ resource "azurerm_container_app" "web" {
   }
 
   ingress {
-    external_enabled = true # Public — Azure Front Door terminates TLS here
+    # Exposed on the Container Apps environment's load balancer, which is the INTERNAL
+    # one (container_apps_internal_only). "External" here means environment-edge rather
+    # than internet-facing: the FQDN resolves to the environment's private virtual IP and
+    # is reachable only through the Front Door Private Link origin. Azure Front Door
+    # terminates TLS. Contrast cna-api, which is environment-internal and not an origin.
+    external_enabled = true
     target_port      = var.web_target_port
     transport        = "auto"
 

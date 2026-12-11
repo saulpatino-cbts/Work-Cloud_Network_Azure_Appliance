@@ -81,6 +81,55 @@ scripts/                                     ci/ evidence helpers, setup helpers
 
 ---
 
+## How the appliance is reached
+
+**Azure Front Door is the only way in.** The web Container App is a Front Door Private Link
+origin, and the Front Door WAF policy is attached to the Front Door profile — not to the
+Container App — so any route that reaches the container app directly is a route with no WAF
+in front of it. The appliance is configured so that no such route exists:
+
+- The Container Apps environment has an **Internal** virtual IP
+  (`container_apps_internal_only = true`). It therefore has no internet-facing endpoint at all.
+- Public network access on the environment is `Disabled`. Microsoft permits only that value on
+  an Internal virtual IP, and does not allow it to be changed to accept traffic from the
+  internet — so this is a property of the resource rather than a setting someone can flip.
+  See [Container Apps networking: public network access][ca-networking].
+- The web Container App keeps `external_enabled = true`. On a Container App that means
+  "reachable at the environment's edge", and on an Internal virtual IP that edge is a private
+  address inside the VNet — it is not internet-facing. The Private Link origin answers 404
+  without it, so it stays on.
+- The Front Door WAF runs in `Prevention` mode (`frontdoor_waf_mode`). Front Door being the
+  only route is worth nothing if its WAF only watches: in `Detection` the WAF logs and
+  forwards, leaving the sole route to the origin unenforced.
+- `frontdoor_private_link_enabled = true` keeps that one route open. An internal environment
+  with no Private Link origin is unreachable, not secure.
+- `scripts/ci/test_container_apps_private_origin.py` fails the build if any of those values
+  drifts, in **any** `environments/*/workload` root (they are discovered, not listed) or in the
+  compute module's defaults. The compute module also refuses the pairs Azure rejects: an
+  Internal virtual IP with public network access `Enabled`, and an Internal virtual IP without
+  an `infrastructure_subnet_id`.
+
+**A direct request to the container app FQDN is expected to fail.** `curl`ing the
+`*.azurecontainerapps.io` host from the internet times out or fails to resolve, and the
+environment is absent from the public DNS and from any public endpoint listing. That is the
+intended behaviour and not a fault — do not "fix" it by enabling public network access or by
+giving the environment an External virtual IP. Reach the appliance through the Front Door
+endpoint (or the configured custom domain) instead.
+
+That applies to the deployment workflows too: `210-deploy` and `220-fast-redeploy` both verify
+a release by polling the **Front Door** endpoint, never the container app's own FQDN. The same
+guard fails the build if a workflow goes back to curling an `ingress.fqdn`-derived host, so a
+post-deploy health check cannot quietly come to depend on the route this design removes.
+
+> **Changing the virtual IP recreates the environment.** `internal_load_balancer_enabled` forces
+> replacement of `azurerm_container_app_environment`, so changing it destroys and rebuilds the
+> environment and every Container App inside it. It is not an in-place update, and it needs a
+> maintenance window once an environment has been deployed.
+
+[ca-networking]: https://learn.microsoft.com/azure/container-apps/networking#public-network-access
+
+---
+
 ## Operating the appliance
 
 Every operation is a workflow run from the **Actions → Run workflow** dialog, in band order.
@@ -314,12 +363,13 @@ settings, login/role separation, break-glass policy, DB readiness, TLS/DNS, priv
 managed-identity inference in `saas`, approved BYO provider success and unapproved-provider denial
 in `byo-api`, firewall cleanup, encrypted credential handling, backup/restore and monitoring.
 The offline verifier suite is not a live private-registry or runtime test.
-Both supplied workload roots explicitly disable public network access on the Container Apps
-environment and enable Front Door Private Link, even though web ingress is external within
-that environment. Keep those paired settings; generic module defaults are not a client hardening
-profile. Verify the direct `*.azurecontainerapps.io` origin is unreachable from the public
-internet and Front Door remains healthy before accepting the deployment. This is NOT VERIFIED
-by the local mock-provider tests.
+Both supplied workload roots give the Container Apps environment an **Internal** virtual IP,
+disable public network access on it and enable Front Door Private Link. Web ingress is
+"external" only in the sense of the environment's own edge; on an Internal virtual IP that edge
+is a private address inside the VNet. Keep those paired settings — see
+[How the appliance is reached](#how-the-appliance-is-reached). Verify the direct
+`*.azurecontainerapps.io` origin is unreachable from the public internet and Front Door remains
+healthy before accepting the deployment. This is NOT VERIFIED by the local mock-provider tests.
 
 Rollback uses verified previously signed digests through `210`, preserving the recorded AI mode;
 check database migration/backward compatibility with the core first. Never flip `ai_mode` merely

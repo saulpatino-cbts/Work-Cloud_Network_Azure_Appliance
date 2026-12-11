@@ -207,23 +207,44 @@ jobs:
             --resource-group "$RESOURCE_GROUP" \
             --image "$WEB_IMAGE" --output none
 
-      - name: Verify cna-web health after update
+      - name: Verify cna-web health through Front Door after update
         if: inputs.web_image != ''
         env:
-          WEB_APP: ${{ steps.names.outputs.web_app }}
           RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
         run: |
-          sleep 20
-          WEB_FQDN=$(az containerapp show \
-            --name "$WEB_APP" \
+          # The Container Apps environment has an Internal virtual IP, so the web app's
+          # own ingress FQDN resolves to a private address and is unreachable from this
+          # GitHub-hosted runner — probing it would fail every redeploy. Azure Front Door
+          # is the only route in, so health is verified there, with the same poll
+          # 210-deploy runs after an apply. scripts/ci/test_container_apps_private_origin.py
+          # fails the build if any workflow goes back to curling an ingress.fqdn host.
+          PREFIX="${RESOURCE_GROUP#rg-}"
+          AFD_HOST=$(az afd endpoint show \
             --resource-group "$RESOURCE_GROUP" \
-            --query properties.configuration.ingress.fqdn \
-            --output tsv)
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            "https://${WEB_FQDN}/api/health" || echo "000")
-          echo "Health check status: $STATUS"
-          if [ "$STATUS" != "200" ]; then
-            echo "::error::cna-web /api/health returned $STATUS — check Application Insights for errors."
+            --profile-name "${PREFIX}-afd" \
+            --endpoint-name "${PREFIX}-afd-ep" \
+            --query hostName --output tsv)
+          echo "AFD endpoint: $AFD_HOST"
+
+          echo "Polling https://$AFD_HOST/ until the updated revision answers..."
+          MAX_ATTEMPTS=20
+          ATTEMPT=0
+          REACHABLE=0
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "https://$AFD_HOST/" || echo "000")
+            echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS — HTTP $HTTP_CODE"
+            # 200/302/307 = success/redirect; 401/403 = auth wall (app is up); 404/503 = not ready
+            if [[ "$HTTP_CODE" =~ ^(200|302|307|401|403)$ ]]; then
+              echo "cna-web reachable through Front Door (HTTP $HTTP_CODE) — redeploy verified"
+              REACHABLE=1
+              break
+            fi
+            sleep 15
+          done
+
+          if [ $REACHABLE -eq 0 ]; then
+            echo "::error::cna-web did not answer through Front Door at https://$AFD_HOST/ after $((MAX_ATTEMPTS * 15))s — check Application Insights and the Front Door origin health."
             exit 1
           fi
 
