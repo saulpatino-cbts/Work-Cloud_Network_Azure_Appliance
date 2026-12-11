@@ -58,6 +58,22 @@ def duplicate_keys(text):
 #:   test_no_workflow_uses_a_reserved_fixture_number keeps it unreal.
 EXTERNAL_WORKFLOW_NUMBERS = frozenset({"200", "999"})
 
+#: Workflow slugs owned by the core, which this appliance names in full.
+#:
+#: A bare number is a weak thing to allow: once `200` is excused, every `200`
+#: on every line is excused, and a real dangling reference hides behind the
+#: allowance. A full slug is not ambiguous -- `390-scan-images` can only be the
+#: core's scan workflow -- so a reference that spells one out is skipped on the
+#: slug and the number stays guarded everywhere else. A bare `390` in this
+#: repository is still a finding, which is what caught this: CLAUDE.md gained
+#: `390-scan-images.yml` (contract item 5, the cosign pin inventory) in the same
+#: merge window that added this guard, and the two were green apart and red
+#: together.
+#:
+#: Entries are the core's, per the core's CLAUDE.md: it signs in
+#: 200-build-images and re-verifies the published digests in 390-scan-images.
+EXTERNAL_WORKFLOW_SLUGS = frozenset({"200-build-images", "390-scan-images"})
+
 #: Reserved for negative fixtures; no workflow here may ever take one.
 RESERVED_FIXTURE_NUMBERS = frozenset({"999"})
 
@@ -150,6 +166,22 @@ def tracked_text_files(root):
     return sorted(paths)
 
 
+def workflow_numbers_in_line(line):
+    """The workflow numbers a single line refers to, core-owned slugs removed.
+
+    Two shapes can match the same number on the same line (`workflow 211 ·
+    Deploy`), so this returns a set and the caller reports the location once.
+    """
+    found = set()
+    for shape in WORKFLOW_NUMBER_SHAPES:
+        for match in shape.finditer(line):
+            text_matched = match.group(0).lstrip("`\"'")
+            if any(text_matched.startswith(slug) for slug in EXTERNAL_WORKFLOW_SLUGS):
+                continue
+            found.add(match.group("number"))
+    return found
+
+
 def stale_workflow_references(root, known_numbers):
     """(path, line number, number, line) for every workflow number with no file."""
     stale = []
@@ -159,13 +191,7 @@ def stale_workflow_references(root, known_numbers):
         except (UnicodeDecodeError, OSError):
             continue
         for number, line in enumerate(text.splitlines(), 1):
-            # Two shapes can match the same number on the same line (`workflow
-            # 211 · Deploy`); report the location once.
-            found = {
-                match.group("number")
-                for shape in WORKFLOW_NUMBER_SHAPES
-                for match in shape.finditer(line)
-            }
+            found = workflow_numbers_in_line(line)
             for value in sorted(found - set(known_numbers) - EXTERNAL_WORKFLOW_NUMBERS):
                 stale.append((relative.as_posix(), number, value, line.strip()))
     return stale
@@ -192,6 +218,36 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
             "these tracked files name a workflow number with no file in .github/workflows:\n"
             + "\n".join(f"  {path}:{line} -> {number}: {text}" for path, line, number, text in stale),
         )
+
+    def test_a_core_owned_workflow_named_in_full_is_not_a_finding(self):
+        """The appliance must be able to name the core's workflows.
+
+        CLAUDE.md contract item 5 names 200-build-images (signs) and
+        390-scan-images (re-verifies). Neither file exists here. Allowing the
+        bare numbers would excuse every 200 and 390 on every line; the slug is
+        unambiguous, so only the slug is excused.
+        """
+        line = (
+            "two in the sibling appliance, and the core's `200-build-images.yml` (signs) "
+            "and `390-scan-images.yml` (re-verifies)."
+        )
+        self.assertEqual(workflow_numbers_in_line(line) - existing_workflow_numbers(), set())
+
+    def test_a_bare_core_number_is_still_a_finding(self):
+        """Excusing the slug must not excuse the number it starts with."""
+        known = existing_workflow_numbers() | EXTERNAL_WORKFLOW_NUMBERS
+        self.assertIn("390", workflow_numbers_in_line("see `390` for the scan") - known)
+        self.assertIn("390", workflow_numbers_in_line("run 390-scan-everything next") - known)
+
+    def test_every_external_slug_names_a_number_absent_from_this_repository(self):
+        """An entry that shadows a real local workflow would be a hole."""
+        for slug in EXTERNAL_WORKFLOW_SLUGS:
+            number = slug.split("-", 1)[0]
+            self.assertNotIn(
+                number,
+                existing_workflow_numbers(),
+                f"{slug} is excused as the core's, but {number} exists here",
+            )
 
     def test_no_workflow_uses_a_reserved_fixture_number(self):
         # 999 is allowed through the guard because negative fixtures use it. If a

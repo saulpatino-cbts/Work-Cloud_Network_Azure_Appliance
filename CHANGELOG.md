@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The workflow-number guard reads a core-owned workflow named in full as the core's**
+  (follow-up to `AZURE ARCH-05` and `AZURE ARCH-18`). The two landed in the same merge window:
+  one added a guard that every workflow number a tracked file names must resolve to a file in
+  `.github/workflows`, the other added `390-scan-images.yml` to `CLAUDE.md` because the cosign
+  pin inventory has to name the core's scan workflow. Each was green on its own branch and the
+  pair was red on `main` -- the guard reported the core's workflow as a dangling reference.
+
+  The cause was that the escape hatch was a bare *number*: excusing `200` excuses every `200` on
+  every line, and adding `390` to that list would have excused every `390` too. The guard now
+  skips on the full slug instead (`EXTERNAL_WORKFLOW_SLUGS`), so `390-scan-images.yml` is
+  recognised as the core's while a bare `` `390` `` in this repository is still a finding.
+  Three tests hold the line: the real `CLAUDE.md` sentence is accepted, a bare core number and a
+  near-miss slug are both still findings, and no entry may name a number that a workflow here
+  already uses -- that last one would be a silent hole rather than a visible one.
+
+  **Not covered:** nothing checks that the slugs listed are the ones the core actually has.
+  No repository can read another's tree in CI.
+
 ### Added
 - **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board AZURE ARCH-18). `CLAUDE.md` said the cosign release is "pinned identically here and in the
