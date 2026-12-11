@@ -86,7 +86,13 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   and `220` verify all of it with `scripts/ci/verify_image_signature.sh`
   against the `IMAGE_SIGNING_IDENTITY` variable — the only place the trusted
   identity lives — before any deploy; an unsigned or foreign image never
-  reaches a plan. `COSIGN_VERSION` is pinned identically here and in the core.
+  reaches a plan. `COSIGN_VERSION` is pinned in **six** workflow files that must
+  be bumped together: `210-deploy.yml` and `220-fast-redeploy.yml` here, the same
+  two in the sibling appliance, and the core's `200-build-images.yml` (signs) and
+  `390-scan-images.yml` (re-verifies). `scripts/ci/test_workflow_regressions.py`
+  asserts the two pins here agree with each other and that this file still names
+  the right number; nothing compares the three repositories, so a bump is a human
+  job in all three.
 
 ## Deployment rules
 

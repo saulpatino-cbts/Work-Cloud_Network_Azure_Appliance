@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
+  (board AZURE ARCH-18). `CLAUDE.md` said the cosign release is "pinned identically here and in the
+  core", which reads as two places. It is in **six** workflow files: `210-deploy.yml` and
+  `220-fast-redeploy.yml` here, the same two in the AWS appliance (https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/100), and the core's
+  `200-build-images.yml` (signs) and `390-scan-images.yml` (re-verifies). Bumping only what that
+  sentence described would have left workflows verifying with a different cosign release than the
+  one that signed the image. All six currently read `v3.1.3`, so no deploy was at risk — the
+  instruction was wrong, and it is the only thing a person bumping the pin reads. `CLAUDE.md` and
+  the `210`/`220` comments now name all six. `CosignPinInventoryTests` in
+  `scripts/ci/test_workflow_regressions.py` fails if a workflow here gains or loses a pin, if `210`
+  and `220` disagree, or if `CLAUDE.md` stops naming the count and the files. **Not covered:**
+  nothing compares the three repositories — no repository can read another's tree in CI — so
+  keeping the six equal is still a human job.
+
 - **Container Apps private-origin guard** (`AZURE ARCH-11`, issue #54).
   `scripts/ci/test_container_apps_private_origin.py` fails the build when a workload root stops
   passing `container_apps_internal_only = true` or
@@ -39,6 +53,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the current workflows. `300-validate` installs `pyyaml==6.0.3` for the suite.
 
 ### Fixed
+- **Stale references to workflows `211` and `340`, neither of which exists** (Azure ARCH-05, issue
+  #48). `100-validate-prereqs` closed its step summary by telling the operator to run "workflow `211
+  · Deploy Azure Platform (Split)`" next — there has been no 211 since the import from the core, and
+  the deploy workflow is `210`, which the very next line of the same summary already named. The same
+  number appeared in the `local_admin_password` output description of both workload roots, in ten
+  comments and two runtime messages in `scripts/Initialize-CnaGitHubSecrets.ps1`, and in the prod
+  workload's environment-variable comment; `340` (the removed key-sync workflow) appeared in that
+  same comment, in the Key Vault Checkov skip justification and firewall comment in
+  `modules/identity`, and in the README workflow list. All now name the workflows that exist.
+  Two of them were rewritten rather than renumbered, because the facts behind them had changed:
+  the prod workload comment claimed 210's plan/verify jobs and 340/360 read the *prod* copy of
+  `CNA_NEXTAUTH_URL`/`KEY_VAULT_NAME`, when every prod-targeting job in 210, 220, 320, 330 and 360
+  now resolves `hub`; and the bootstrap's AZURE_CLIENT_ID comment listed "211 policy-gates, 000,
+  100, 320" as the jobs with no `environment:` key, when 210's policy-gates job, 000 and 320 all
+  carry one and 100 is the only job left without. The Checkov skip `CKV_AZURE_189` is kept — the
+  temporary runner-IP window it justifies is still opened by `210`, `350` and `360` — with 340
+  dropped from its justification. The historical mentions of 211/212/340 in older CHANGELOG
+  sections are correct as history and are untouched.
+  `scripts/ci/test_workflow_regressions.py` gains `WorkflowNumberReferenceTests`, which fails when
+  any tracked file names a three-digit workflow number with no matching file in `.github/workflows`.
+  It reads tracked files only, skips `CHANGELOG.md` (a history must keep naming retired workflows)
+  and its own source (it has to spell out bad numbers to test itself), allows `200` (the core's
+  build workflow) and `999` (reserved for negative fixtures, and asserted never to become real), and
+  matches six deliberate shapes — `NNN-name.yml`, a bare `NNN-slug`, `NNN` after the word "workflow",
+  the `NNN ·` display form, a backticked `` `NNN` ``, and the possessive `NNN's` — rather than every
+  bare three digits, so ports, HTTP statuses, byte counts, years and backlog ids like `R-006` do not
+  trip it. A seventh shape for slash-joined runs (`350/360`) was tried and dropped: it matched the
+  HTTP status list `200/302/307` in `210-deploy`, so only the first member of such a run is checked.
 - **The database reachability probe in `210-deploy` now runs** (Azure ARCH-06, issue #49). The probe
   called `python3` inside the migrator image, under a comment claiming that image "runs Alembic". It
   does not: the migrator is the core's `apps/cna-web/Dockerfile` stage `migrator`, built `FROM

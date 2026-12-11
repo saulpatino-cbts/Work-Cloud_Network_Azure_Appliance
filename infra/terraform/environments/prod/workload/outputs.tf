@@ -140,7 +140,7 @@ output "database_connection_string" {
 }
 
 output "local_admin_password" {
-  description = "PBKDF2 hash of the break-glass local admin password (or null if not configured) — passed to the migrator job by workflow 211 so it can seed/update the local admin user."
+  description = "PBKDF2 hash of the break-glass local admin password (or null if not configured) — passed to the migrator job by workflow 210 so it can seed/update the local admin user."
   value       = var.local_admin_password
   sensitive   = true
 }

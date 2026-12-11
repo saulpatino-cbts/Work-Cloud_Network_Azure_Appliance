@@ -1017,7 +1017,7 @@ function Confirm-GitHubEnvironment {
         [string]$EnvironmentName,
         # When set, configure the environment with a required-reviewer protection
         # rule (manual approval gate). Used for the 'hub' environment that gates
-        # the prod apply job in workflow 211. Reviewers are GitHub login names
+        # the prod apply job in workflow 210. Reviewers are GitHub login names
         # (users); they are resolved to numeric IDs via the API.
         [string[]]$RequiredReviewers = @()
     )
@@ -1479,7 +1479,7 @@ function Confirm-NetworkWatcherAccess {
     Write-Step "Ensuring Network Watcher access for the environment deploy SP"
     # Azure auto-provisions one Network Watcher per region (NetworkWatcher_<region>
     # in NetworkWatcherRG) when the first VNet appears. The observability module
-    # reads that watcher and parents the VNet flow log under it, so 211's plan and
+    # reads that watcher and parents the VNet flow log under it, so 210's plan and
     # apply need Microsoft.Network/networkWatchers read+write in NetworkWatcherRG —
     # outside the workload RG every env-SP role is scoped to. Ensure the RG and the
     # regional watcher exist (pre-creating matches Azure's own naming), then grant
@@ -1627,7 +1627,7 @@ function Confirm-TfstateBackendResources {
         Write-Warn "Could not resolve service principal object ID for $ClientId. Workflow 000 may need to assign storage RBAC itself."
     }
 
-    # The ENVIRONMENT deploy SP also needs the tfstate storage account: 211's
+    # The ENVIRONMENT deploy SP also needs the tfstate storage account: 210's
     # plan/apply jobs (and the drift workflows) run under environment:<env> and
     # `terraform init` must read the account and list its keys for the azurerm
     # backend. The env SP's roles are RG-scoped to the WORKLOAD resource group,
@@ -1661,7 +1661,7 @@ function Confirm-TfstateBackendResources {
                 Write-Ok "Environment deploy SP already has Storage Account Contributor on tfstate storage"
             }
         } else {
-            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 211 will fail until Storage Account Contributor is granted on '$StorageAccountName' manually."
+            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 210 will fail until Storage Account Contributor is granted on '$StorageAccountName' manually."
         }
     }
 
@@ -1723,7 +1723,7 @@ foreach ($environmentName in @("dev", "prod")) {
     }
 }
 
-# 'hub' is the approval gate for the prod apply job in workflow 211. It must
+# 'hub' is the approval gate for the prod apply job in workflow 210. It must
 # require a manual reviewer so prod never deploys unattended. Default the reviewer
 # to the repository owner; override by setting CNA_HUB_REVIEWERS (comma-separated
 # GitHub logins) in the environment before running this script.
@@ -1861,7 +1861,7 @@ if (-not $SkipAzureSetup) {
     #
     # Deploy OIDC uses TWO separate, least-privilege service principals per run:
     #   - Main: repo-level jobs on main (policy-gates/000/100/320) — ref:refs/heads/main
-    #   - {Environment}: 211 plan/apply for the environment THIS run targets,
+    #   - {Environment}: 210 plan/apply for the environment THIS run targets,
     #     plus (for prod only) the hub approval gate.
     # This bootstrap only ever creates/touches ONE of Dev/Prod per invocation —
     # see the environment-selection prompt above. Run it again for the other
@@ -1908,7 +1908,7 @@ if (-not $SkipAzureSetup) {
         "Storage Account Contributor",
         "Container Apps Contributor",
         # Container Apps *Jobs* (Microsoft.App/jobs/*) are a separate resource
-        # type from container apps; 211's migration step creates/starts a
+        # type from container apps; 210's migration step creates/starts a
         # Container Apps Job and fails with AuthorizationFailed without this.
         "Container Apps Jobs Contributor",
         "Container Apps ManagedEnvironments Contributor",
@@ -2013,7 +2013,7 @@ if (-not $SkipAzureSetup) {
             Write-Ok "Redirect URI already present: $redirectUri"
         }
     } else {
-        Write-Host "    [INFO] CNA_NEXTAUTH_URL is 'none'. The first deploy (211) creates Front Door and writes the real host to the CNA_NEXTAUTH_URL repo variable via Terraform. Re-run this bootstrap after that first deploy to add the redirect URI (idempotent)."
+        Write-Host "    [INFO] CNA_NEXTAUTH_URL is 'none'. The first deploy (210) creates Front Door and writes the real host to the CNA_NEXTAUTH_URL repo variable via Terraform. Re-run this bootstrap after that first deploy to add the redirect URI (idempotent)."
     }
 } else {
     Write-Step "Collecting Azure values without Azure setup"
@@ -2057,10 +2057,14 @@ if ($null -eq $entraClientSecret) {
     $entraClientSecret = Read-SecretValue -Name "CNA_ENTRA_CLIENT_SECRET" -Description "Entra OAuth client secret used by NextAuth" -Exists $existingSecrets.ContainsKey("CNA_ENTRA_CLIENT_SECRET") -Required
 }
 
-# Repo-level AZURE_CLIENT_ID = the Main deploy SP. Jobs without a GitHub
-# `environment:` key (211 policy-gates, 000, 100, 320) can only read repo-level
-# secrets and authenticate via the ref:refs/heads/main subject, which only the
-# Main SP trusts. The Dev/Prod SP client ids are written as ENVIRONMENT-scoped
+# Repo-level AZURE_CLIENT_ID = the Main deploy SP. A job with no GitHub
+# `environment:` key can read only repo-level secrets and authenticates via the
+# ref:refs/heads/main subject, which only the Main SP trusts. Today 100 is the
+# only such job — it is a repo-level preflight; 000, 210 (policy-gates
+# included), 220, 320, 330 and the 350/360 drift workflows all carry an
+# `environment:` key and so resolve the environment-scoped client id instead.
+# Do not read the list as the contract: the contract is the presence or absence
+# of the `environment:` key on the job. The Dev/Prod SP client ids are written as ENVIRONMENT-scoped
 # secrets below so plan/apply pick up the right identity per environment.
 $secretValues["AZURE_CLIENT_ID"] = $mainAppId
 $secretValues["AZURE_TENANT_ID"] = $tenantId
@@ -2179,7 +2183,7 @@ foreach ($entry in $secretValues.GetEnumerator()) {
 
 # Environment-scoped AZURE_CLIENT_ID per deploy SP. A job with a GitHub
 # `environment:` key reads the environment-scoped secret in preference to the
-# repo-level one, so 211 plan/apply authenticate as the Dev or Prod SP while the
+# repo-level one, so 210 plan/apply authenticate as the Dev or Prod SP while the
 # repo-level value (Main SP) still serves the no-environment jobs. The hub gate
 # (prod apply) authenticates as the Prod SP, so hub gets the Prod client id.
 $envClientIds = [ordered]@{

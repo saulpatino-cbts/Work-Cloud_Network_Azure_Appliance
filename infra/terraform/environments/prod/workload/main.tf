@@ -413,12 +413,15 @@ module "database" {
 # other's value, which previously caused a dev run to pick up prod's Key Vault
 # name (or vice versa).
 #
-# Written to BOTH "prod" and "hub": 211's apply job for prod authenticates
-# under the `environment:hub` OIDC subject (the Prod SP's hub federated
-# credential backs the approval gate), so `vars.*` in that job resolves against
-# the hub environment, not prod — the same reason AZURE_CLIENT_ID is already
-# written to both envs in Initialize-CnaGitHubSecrets.ps1. 211's plan/verify
-# jobs and 340/360 use `environment: prod` directly and read the prod copy.
+# Written to BOTH "prod" and "hub": a prod-targeting job authenticates under
+# the `environment:hub` OIDC subject (the Prod SP's hub federated credential
+# backs the approval gate), so `vars.*` in that job resolves against the hub
+# environment, not prod — the same reason AZURE_CLIENT_ID is already written to
+# both envs in Initialize-CnaGitHubSecrets.ps1. Today every workflow that acts
+# on prod maps it to `hub`: all four jobs of 210 (policy-gates, plan, apply,
+# verify), plus 220, 320, 330 and 360. The prod copy is kept because a job that
+# resolves `environment: prod` directly must read the same values, not a stale
+# or absent variable.
 resource "github_actions_environment_variable" "cna_nextauth_url" {
   for_each      = toset(["prod", "hub"])
   repository    = var.github_repository

@@ -46,6 +46,217 @@ def duplicate_keys(text):
     return loader.duplicates
 
 
+#: Three-digit workflow numbers that are real but owned by another repository,
+#: so no file for them exists here. Keep this list short and justified: every
+#: entry is a hole in the guard below.
+#:
+#: - 200: the core's `200-build-images.yml`. This appliance names it in README,
+#:   CLAUDE.md, the cosign signing identity and the tests that check it.
+#: - 999: the reserved "this must never resolve" number used by negative
+#:   fixtures (scripts/ci/test_validate_client_config.sh feeds a signing
+#:   identity for `999-build-images.yml` and expects the guard to reject it).
+#:   test_no_workflow_uses_a_reserved_fixture_number keeps it unreal.
+EXTERNAL_WORKFLOW_NUMBERS = frozenset({"200", "999"})
+
+#: Reserved for negative fixtures; no workflow here may ever take one.
+RESERVED_FIXTURE_NUMBERS = frozenset({"999"})
+
+#: Files the workflow-number guard does not read.
+#:
+#: CHANGELOG.md is excluded on purpose. It is a history, and a history must keep
+#: naming workflows that were retired (the key-sync workflow, the split deploy
+#: pair imported from the core). Rewriting those entries to point at today's
+#: files would make the record false, so the guard must not force it.
+#:
+#: This file is excluded because it is the detector: it has to spell out retired
+#: numbers in its own docstrings and fixtures for the tests below to mean
+#: anything. Nothing is lost — every workflow it opens is opened by name, so a
+#: rename breaks those tests directly. Everything else tracked is in scope.
+WORKFLOW_NUMBER_EXCLUDED_FILES = frozenset(
+    {"CHANGELOG.md", "scripts/ci/test_workflow_regressions.py"}
+)
+
+#: Suffixes that are not prose or source and are skipped: Terraform lock files
+#: are pages of hex provider hashes, and the rest are binary.
+WORKFLOW_NUMBER_EXCLUDED_SUFFIXES = frozenset(
+    {".hcl", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".woff", ".woff2"}
+)
+
+#: The shapes that mean "this three digits is a workflow". A bare `\d{3}` would
+#: match ports (5432), HTTP statuses (404), byte counts and years, so each
+#: pattern requires a token that only a workflow reference carries.
+#:
+#: Each pattern opens with `(?<![-\w.])` so a three-digit group that is part of a
+#: longer identifier is never read as a workflow: the backlog ids `R-006` and
+#: `T-741`, a version like `1.210`, a hyphenated word.
+#:
+#: What this catches:
+#:   * `210-deploy.yml`, `.github/workflows/230-image-update.yml`  — filename
+#:   * `340-sync-keys` written without the extension                — NNN-slug
+#:   * `workflow 210`, `workflows 350`, "workflow \`210\`"          — the word
+#:   * `210 · Deploy` (the display-name form, backticked or bare)  — the dot
+#:   * a backticked bare number: \`210\`                            — backticks
+#:   * `210's plan job`                                            — possessive
+#:
+#: What it does NOT catch, by design, so the next reader does not over-trust it:
+#:   * the later members of a slash-joined run such as `350/360` or `211/212`:
+#:     only the first is next to the cue. A shape for the run itself was tried
+#:     and removed — it matched the HTTP status list `200/302/307` in 210, which
+#:     is exactly the false positive this design is meant to avoid;
+#:   * a bare number in running prose ("run 211 next", "the 211 job") with no
+#:     backticks, no `·`, no possessive, no slug and no preceding "workflow" —
+#:     a number only ever written that way can still rot;
+#:   * a number spelled with a name but no separator, e.g. `211deploy`;
+#:   * a number reached through a variable or built by concatenation;
+#:   * anything in an excluded file or a skipped suffix above.
+WORKFLOW_NUMBER_SHAPES = (
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})-[A-Za-z0-9._-]*\.ya?ml\b"),
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})-[a-z][a-z0-9]{2,}(?:-[a-z0-9]+)*\b"),
+    re.compile(r"\bworkflows?\s+[`\"']?(?<![-\w.])(?P<number>\d{3})\b"),
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})\s+·"),
+    re.compile(r"`(?P<number>\d{3})`"),
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})'s\b"),
+)
+
+
+def existing_workflow_numbers():
+    """The three-digit prefixes of the workflow files that actually exist."""
+    numbers = set()
+    for path in WORKFLOWS.glob("*.y*ml"):
+        match = re.match(r"(\d{3})-", path.name)
+        if match:
+            numbers.add(match.group(1))
+    return numbers
+
+
+def tracked_text_files(root):
+    """Tracked files the workflow-number guard reads, as paths relative to root."""
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    paths = []
+    for name in listing.split("\0"):
+        if not name or name in WORKFLOW_NUMBER_EXCLUDED_FILES:
+            continue
+        relative = PurePosixPath(name)
+        if relative.suffix.lower() in WORKFLOW_NUMBER_EXCLUDED_SUFFIXES:
+            continue
+        if (root / relative).is_file():
+            paths.append(relative)
+    return sorted(paths)
+
+
+def stale_workflow_references(root, known_numbers):
+    """(path, line number, number, line) for every workflow number with no file."""
+    stale = []
+    for relative in tracked_text_files(root):
+        try:
+            text = (root / relative).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            # Two shapes can match the same number on the same line (`workflow
+            # 211 · Deploy`); report the location once.
+            found = {
+                match.group("number")
+                for shape in WORKFLOW_NUMBER_SHAPES
+                for match in shape.finditer(line)
+            }
+            for value in sorted(found - set(known_numbers) - EXTERNAL_WORKFLOW_NUMBERS):
+                stale.append((relative.as_posix(), number, value, line.strip()))
+    return stale
+
+
+class WorkflowNumberReferenceTests(unittest.TestCase):
+    """Every workflow number a tracked file names must resolve to a real file.
+
+    Azure ARCH-05: `100-validate-prereqs` told the operator, in its step summary,
+    to "run workflow 211 · Deploy Azure Platform (Split)" next. There has been no
+    211 since the import from the core — the deploy workflow is 210 — so the one
+    instruction the preflight exists to give pointed at nothing. Terraform output
+    descriptions, the bootstrap script's runtime warnings and a Checkov skip
+    justification named 211 and the removed 340 the same way.
+    """
+
+    def test_every_workflow_number_named_in_a_tracked_file_exists(self):
+        known = existing_workflow_numbers()
+        self.assertIn("210", known, "the workflow directory did not parse as expected")
+        stale = stale_workflow_references(ROOT, known)
+        self.assertEqual(
+            stale,
+            [],
+            "these tracked files name a workflow number with no file in .github/workflows:\n"
+            + "\n".join(f"  {path}:{line} -> {number}: {text}" for path, line, number, text in stale),
+        )
+
+    def test_no_workflow_uses_a_reserved_fixture_number(self):
+        # 999 is allowed through the guard because negative fixtures use it. If a
+        # real workflow ever took the number, those fixtures would start naming a
+        # live workflow and the allowance would become a hole.
+        self.assertEqual(existing_workflow_numbers() & RESERVED_FIXTURE_NUMBERS, set())
+
+    def test_the_guard_reads_a_useful_number_of_files(self):
+        # Non-vacuity for the file walk: if `git ls-files` returned nothing (wrong
+        # cwd, no repository) every assertion above would pass while reading zero
+        # bytes. The repository has well over fifty tracked text files.
+        paths = tracked_text_files(ROOT)
+        self.assertGreater(len(paths), 50, paths)
+        self.assertIn("README.md", [path.as_posix() for path in paths])
+        self.assertNotIn("CHANGELOG.md", [path.as_posix() for path in paths])
+
+    def test_each_shape_matches_what_it_claims_and_nothing_else(self):
+        def numbers(text):
+            return sorted(
+                {m.group("number") for shape in WORKFLOW_NUMBER_SHAPES for m in shape.finditer(text)}
+            )
+
+        self.assertEqual(numbers("see .github/workflows/211-deploy.yml for this"), ["211"])
+        self.assertEqual(numbers("the 340-sync-keys workflow is gone"), ["340"])
+        self.assertEqual(numbers("run workflow 211 next"), ["211"])
+        self.assertEqual(numbers("workflow `211 · Deploy Azure Platform (Split)`"), ["211"])
+        self.assertEqual(numbers("`340` removed"), ["340"])
+        self.assertEqual(numbers("211's plan job"), ["211"])
+        # A slash-joined run yields only its first member, and an HTTP status
+        # list yields nothing — the two go together, see the note on the shapes.
+        self.assertEqual(numbers("the 211/212 split, workflow 211/212"), ["211"])
+        self.assertEqual(numbers("# 200/302/307 = success; 401/403 = auth; 404/503 = not ready"), [])
+        # Not workflow references: a port, an HTTP status, a byte count, a year,
+        # a backlog id, a date, a version, a digest.
+        self.assertEqual(numbers("postgres listens on 5432 and returns 404"), [])
+        self.assertEqual(numbers("retain 400 days from 2026 at 256 bytes"), [])
+        self.assertEqual(numbers("R-006's plan artifacts and T-741's rule"), [])
+        self.assertEqual(numbers("released 2026-11-04 as v1.210-beta"), [])
+        self.assertEqual(numbers("sha256:" + "a" * 64), [])
+        self.assertEqual(numbers("timeout 300 seconds, retry 3 times"), [])
+
+    def test_the_guard_fails_on_a_reference_with_no_workflow_file(self):
+        # Non-vacuity for the guard itself: a scratch tree whose tracked file names
+        # a workflow that does not exist must be reported, and the same tree with
+        # the number corrected must come back clean.
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            (scratch / ".github" / "workflows").mkdir(parents=True)
+            (scratch / ".github" / "workflows" / "210-deploy.yml").write_text("name: 210\n", encoding="utf-8")
+            note = scratch / "NOTES.txt"
+            note.write_text("Next step: run workflow 211 · Deploy.\n", encoding="utf-8")
+            # CHANGELOG.md keeps a retired number and must stay invisible to the guard.
+            (scratch / "CHANGELOG.md").write_text("- `340-sync-keys` is removed.\n", encoding="utf-8")
+            for argv in (
+                ["git", "-C", str(scratch), "init", "-q"],
+                ["git", "-C", str(scratch), "add", "-A"],
+            ):
+                subprocess.run(argv, check=True, capture_output=True, timeout=60)
+            known = {"210"}
+            stale = stale_workflow_references(scratch, known)
+            self.assertEqual([(p, n) for p, _, n, _ in stale], [("NOTES.txt", "211")], stale)
+            note.write_text("Next step: run workflow 210 · Deploy.\n", encoding="utf-8")
+            self.assertEqual(stale_workflow_references(scratch, known), [])
+
+
 class WorkflowRegressionTests(unittest.TestCase):
     def run_purge(self, *, status=0, accounts=""):
         workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
@@ -817,6 +1028,68 @@ class ProjectBoardShellTests(unittest.TestCase):
         self.assertNotIn(pasted_value, result.stderr)
         self.assertIn("<redacted>", result.stdout)
 
+
+class CosignPinInventoryTests(unittest.TestCase):
+    """Board AWS ARCH-28 / AZURE ARCH-18.
+
+    The cosign release is pinned in six workflow files across three repositories
+    and only a human keeps them equal. Both appliances' CLAUDE.md said it was
+    "pinned identically here and in the core", which reads as two places; this
+    appliance alone holds two, and the core holds two more. Someone bumping what
+    the sentence described would have left workflows verifying with a different
+    cosign release than the one that signed the image.
+
+    Nothing here can read the other two repositories. These assertions cover what
+    this one can prove: which of its own workflows carry a pin, that they agree,
+    and that CLAUDE.md still names the right number.
+    """
+
+    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml"}
+    # Two here, two in the sibling appliance, two in the core.
+    TOTAL_PINS_ACROSS_THE_PLATFORM = 6
+
+    def _pins(self):
+        found = {}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            version = (document.get("env") or {}).get("COSIGN_VERSION")
+            if version is not None:
+                found[path.name] = version
+        return found
+
+    def test_exactly_the_documented_workflows_carry_a_pin(self):
+        self.assertEqual(
+            set(self._pins()),
+            self.PINNED_WORKFLOWS,
+            "a workflow gained or lost a COSIGN_VERSION pin; update CLAUDE.md and "
+            "this test together, and tell the sibling appliance and the core",
+        )
+
+    def test_the_pins_in_this_repository_agree(self):
+        versions = set(self._pins().values())
+        self.assertEqual(
+            len(versions),
+            1,
+            f"210 and 220 verify with different cosign releases: {self._pins()}",
+        )
+
+    def test_claude_md_states_the_real_count_and_names_the_files(self):
+        contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "**six**",
+            contract,
+            "CLAUDE.md must state how many files carry the COSIGN_VERSION pin",
+        )
+        for name in self.PINNED_WORKFLOWS | {"200-build-images.yml", "390-scan-images.yml"}:
+            self.assertIn(
+                name.removesuffix(".yml"),
+                contract,
+                f"CLAUDE.md does not name {name}",
+            )
+        self.assertEqual(
+            len(self.PINNED_WORKFLOWS) * 2 + 2,
+            self.TOTAL_PINS_ACROSS_THE_PLATFORM,
+        )
 
 if __name__ == "__main__":
     unittest.main()
