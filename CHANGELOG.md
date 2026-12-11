@@ -12,6 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`verify_image_signature.sh` now binds the role to the reference** (`AZURE ARCH-16`). The script
+  took a role as its first argument and used it only in log and error strings. Nothing compared
+  it with the image being verified, so a `web` digest handed in under role `cli` passed every
+  check: the signature, the attestation and the builder were all genuine, for a different image
+  than the caller believed.
+
+  The role cannot be proven cryptographically from this side. The core pushes every image by
+  digest into one repository (`push-by-digest=true`, no `tags:` in `200-build-images`), so the
+  provenance subject is the same `docker.io/<ns>/cna` plus a digest for all four roles and the
+  role is in no signed field. What the appliance can check is the tag, which the core applies
+  after the push and which `210` and `220` already require: `cna:{api,web,migrator}-sha-<7>`,
+  and `cna:sha-<7>` for the CLI, which carries no role prefix. The script now refuses a
+  reference whose tag does not match the role it was given, refuses a role that is not one of
+  the four, and refuses a reference with no tag at all -- before calling cosign, so a mismatch
+  costs nothing. A registry port (`host:5000/ns/cna`) is not mistaken for a tag.
+
+  Seven cases added to `scripts/ci/test_verify_image_signature.sh`, including the defect itself
+  (a fully valid `web` reference under role `cli`) and the real CLI shape, which a naive
+  `<role>-sha-` rule would have rejected. Shared surface: identical in the AWS appliance.
+
+  **Not covered:** this is a consistency check on the reference, not proof. A tag is registry
+  metadata, not something the core signed. Making the role verifiable needs the core to name it
+  in the material it signs; that is filed against the core.
+
+### Fixed
 - **The workflow-number guard reads a core-owned workflow named in full as the core's**
   (follow-up to `AZURE ARCH-05` and `AZURE ARCH-18`). The two landed in the same merge window:
   one added a guard that every workflow number a tracked file names must resolve to a file in
