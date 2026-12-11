@@ -818,5 +818,67 @@ class ProjectBoardShellTests(unittest.TestCase):
         self.assertIn("<redacted>", result.stdout)
 
 
+class CosignPinInventoryTests(unittest.TestCase):
+    """Board AWS ARCH-28 / AZURE ARCH-18.
+
+    The cosign release is pinned in six workflow files across three repositories
+    and only a human keeps them equal. Both appliances' CLAUDE.md said it was
+    "pinned identically here and in the core", which reads as two places; this
+    appliance alone holds two, and the core holds two more. Someone bumping what
+    the sentence described would have left workflows verifying with a different
+    cosign release than the one that signed the image.
+
+    Nothing here can read the other two repositories. These assertions cover what
+    this one can prove: which of its own workflows carry a pin, that they agree,
+    and that CLAUDE.md still names the right number.
+    """
+
+    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml"}
+    # Two here, two in the sibling appliance, two in the core.
+    TOTAL_PINS_ACROSS_THE_PLATFORM = 6
+
+    def _pins(self):
+        found = {}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            version = (document.get("env") or {}).get("COSIGN_VERSION")
+            if version is not None:
+                found[path.name] = version
+        return found
+
+    def test_exactly_the_documented_workflows_carry_a_pin(self):
+        self.assertEqual(
+            set(self._pins()),
+            self.PINNED_WORKFLOWS,
+            "a workflow gained or lost a COSIGN_VERSION pin; update CLAUDE.md and "
+            "this test together, and tell the sibling appliance and the core",
+        )
+
+    def test_the_pins_in_this_repository_agree(self):
+        versions = set(self._pins().values())
+        self.assertEqual(
+            len(versions),
+            1,
+            f"210 and 220 verify with different cosign releases: {self._pins()}",
+        )
+
+    def test_claude_md_states_the_real_count_and_names_the_files(self):
+        contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "**six**",
+            contract,
+            "CLAUDE.md must state how many files carry the COSIGN_VERSION pin",
+        )
+        for name in self.PINNED_WORKFLOWS | {"200-build-images.yml", "390-scan-images.yml"}:
+            self.assertIn(
+                name.removesuffix(".yml"),
+                contract,
+                f"CLAUDE.md does not name {name}",
+            )
+        self.assertEqual(
+            len(self.PINNED_WORKFLOWS) * 2 + 2,
+            self.TOTAL_PINS_ACROSS_THE_PLATFORM,
+        )
+
 if __name__ == "__main__":
     unittest.main()
