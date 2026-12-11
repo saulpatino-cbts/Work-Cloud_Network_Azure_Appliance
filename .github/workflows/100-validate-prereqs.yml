@@ -437,6 +437,6 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "---" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Next step:** If all checks are green, run workflow \`200 · Build Container Images\`, then workflow \`211 · Deploy Azure Platform (Split)\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "**Next step:** If all checks are green, run workflow \`200 · Build Container Images\`, then workflow \`210 · Deploy\`." >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "If any checks show ⚠️ placeholder values, those variables will be updated after the first Terraform deploy (workflow 210)." >> "$GITHUB_STEP_SUMMARY"
