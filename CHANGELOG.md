@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     following tokens up to the next flag, an unquoted shell operator, or the end of the
     command — with line continuations stepped over. **Both spellings go through the same
     loop:** an interim draft gave the `=` form a one-token shortcut, which reopened the same
-    bypass on that path (`--secrets="a=keyvaultref:…" "b=$DB_PASSWORD"` was clean), and an
-    independent review caught it before merge.
+    bypass on that path — a reference in the `=` form followed by a second, plaintext pair
+    as a separate word went clean — and an independent review caught it before merge.
   - Quoting is resolved by a character scanner, not by deleting every quote character. The
     naive unquote collapsed `"a=secretref:b"$DB_PASSWORD` — one argv element whose tail is a
     password — into a string that satisfied the anchored prefix. A token that concatenates a

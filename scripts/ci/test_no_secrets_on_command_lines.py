@@ -250,8 +250,9 @@ FLAG_TOKEN = re.compile(r"^-{1,2}[A-Za-z]")
 #: operator, a separator, a subshell boundary, a redirection. Scanned
 #: character by character by `_scan_token`, not matched against a whole
 #: token: `;` and `&&` are routinely glued to the preceding word, and a
-#: first-character-only test let `--secrets "a=secretref:b"; echo done`
-#: over-collect into the next command and become a false finding.
+#: first-character-only test let a quoted reference value with a `;` glued to
+#: its closing quote over-collect into the next command, which turned a
+#: legitimate invocation into a false finding. See the fixtures below.
 SHELL_BREAK_CHARS = "|&;()<>"
 #: Whitespace and line continuations between two tokens of one command. A
 #: bare newline WITHOUT a preceding backslash is not matched: the command has
@@ -278,8 +279,10 @@ def _flag_values(code, position):
     earlier one. Nothing beyond this flag's own tokens is returned now.
 
     BOTH spellings go through the same loop. An earlier draft gave the `=`
-    form its own one-token shortcut, which reopened #90 on that path —
-    `--secrets="a=keyvaultref:..." "b=$DB_PASSWORD"` exempted the whole flag.
+    form its own one-token shortcut, which reopened #90 on that path: a
+    reference written in the `=` form, with a second, plaintext pair after it
+    as a separate word, exempted the whole flag. The fixture
+    `test_the_equals_form_does_not_exempt_a_later_plaintext_pair` holds it.
 
     Why a LIST and not the single token AWS's port returns. `az containerapp
     create|update --secrets` takes "a space-delimited set of name/value pairs"
@@ -815,6 +818,47 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
             [],
             command_line_findings(
                 wrap(f'az containerapp update {flag}="a=secretref:b"')
+            ),
+        )
+
+    def test_the_equals_form_does_not_exempt_a_later_plaintext_pair(self):
+        """The `=` spelling gets no shortcut (the flag name is built, see above).
+
+        An interim draft of the #90 fix returned a single token for the `=`
+        form, which reopened the bypass on that path alone.
+        """
+        flag = "--secrets"
+        self.assertFinding(
+            f'az containerapp update {flag}='
+            '"a=keyvaultref:https://v.vault.azure.net/secrets/x" "b=$PLAINTEXT"',
+            "--secrets",
+        )
+
+    def test_a_quoted_run_concatenated_with_an_unquoted_one_is_not_exempt(self):
+        """Shell joins them into one argument; the tail is a credential.
+
+        Deleting every quote character made this read as a clean reference,
+        so an unresolvable concatenation is reported instead.
+        """
+        self.assertFinding(
+            'az containerapp update --secrets "a=secretref:b"$PLAINTEXT',
+            "--secrets",
+        )
+
+    def test_a_glued_semicolon_does_not_turn_a_reference_into_a_finding(self):
+        """Collection stops at the operator, not at the next command."""
+        self.assertEqual(
+            [],
+            command_line_findings(
+                wrap('az containerapp update --secrets "a=secretref:b"; echo done')
+            ),
+        )
+
+    def test_an_unindented_continuation_line_still_carries_the_value(self):
+        self.assertEqual(
+            [],
+            command_line_findings(
+                wrap('az containerapp update --secrets \\\n"a=secretref:b"')
             ),
         )
 
