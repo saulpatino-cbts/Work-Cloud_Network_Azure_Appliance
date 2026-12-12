@@ -1280,6 +1280,18 @@ $script:CnaTerraformAssignableRoles = [ordered]@{
     "Cognitive Services User"       = "a97b65f3-24c7-4388-baec-2e87135dc908"
 }
 
+# Display name -> service principal OBJECT id, filled in by New-DeployServicePrincipal.
+#
+# Workflow 100 needs these. It authenticates as a deploy service principal, which holds no
+# Microsoft Graph permission at all, and `az role assignment list --assignee <appId>`
+# resolves the assignee through Graph: Microsoft's own remedy is
+# "--assignee-object-id ... Use this argument instead of '--assignee' to bypass Microsoft
+# Graph query in case the logged-in account has no permission"
+# (learn.microsoft.com/cli/azure/role/assignment, checked 2026-12-12). An app (client) id is
+# not an object id, so passing one to --assignee-object-id matches nothing. The object id is
+# not a credential — it is a directory identifier — so it travels as a GitHub variable.
+$script:CnaDeployPrincipalObjectIds = [ordered]@{}
+
 function Get-ConstrainedRoleAssignmentCondition {
     # The ABAC condition that turns "can assign any role, Owner included" into
     # "can assign only these roles" (Azure ARCH-10). Shape and operators are
@@ -1340,8 +1352,22 @@ function New-DeployServicePrincipal {
             Start-Sleep -Seconds 10
         }
         Write-Ok "Created service principal: $DisplayName"
+        $sp = & az ad sp list --filter "appId eq '$deployAppId'" --query "[0].id" -o tsv 2>$null
     } else {
         Write-Ok "Service principal exists: $DisplayName"
+    }
+
+    # Record the OBJECT id (principal id), not the app id. Workflow 100 checks this
+    # identity's role assignments with --assignee-object-id, which is the only form that
+    # works from a principal with no Microsoft Graph permission; see
+    # $script:CnaDeployPrincipalObjectIds above. Resolution failing is not fatal — the
+    # preflight reports the check as unverified rather than failing a correct install.
+    # Tested on the value, not on $LASTEXITCODE: the two branches above leave the exit code
+    # of different commands behind, and a stale zero would record an empty object id.
+    if (-not [string]::IsNullOrWhiteSpace($sp)) {
+        $script:CnaDeployPrincipalObjectIds[$DisplayName] = ([string]$sp).Trim()
+    } else {
+        Write-Warn "Could not resolve the service principal object id for $DisplayName. Workflow 100 will report its role check as unverified until a later run resolves it."
     }
 
     foreach ($role in $Roles) {
@@ -2206,6 +2232,16 @@ $variableDefaults = [ordered]@{
     CNA_AWS_MCP_ENDPOINT           = "https://aws-mcp.us-east-1.api.aws/mcp"
     CNA_AWS_MCP_TRANSPORT          = "streamable-http"
     CNA_DRAWIO_MCP_URL             = $resolvedDrawioMcpUrl
+    # Service principal OBJECT ids, so workflow 100 can read each identity's role
+    # assignments with --assignee-object-id and never touch Microsoft Graph, which these
+    # identities have no permission for. Not credentials; see
+    # $script:CnaDeployPrincipalObjectIds. "none" until a run resolves them, and the
+    # per-environment one is only filled for the environment that run targets, so a client
+    # that has bootstrapped only dev keeps "none" for prod and 100 reports that check as
+    # unverified rather than failing it.
+    AZURE_SHARED_PRINCIPAL_OBJECT_ID_X = "none"
+    AZURE_DEV_PRINCIPAL_OBJECT_ID    = "none"
+    AZURE_PROD_PRINCIPAL_OBJECT_ID   = "none"
     APPLICATION_INSIGHTS_NAME      = "none"
     KEY_VAULT_NAME                 = "none"
     FRONTDOOR_CERTIFICATE_NAME     = "none"
@@ -2229,6 +2265,31 @@ if (-not $SkipAzureSetup -and -not [string]::IsNullOrWhiteSpace($appId)) {
     if ([string]$variableValues["CNA_ENTRA_CLIENT_ID"] -ne $appId) {
         Write-Info "Overriding CNA_ENTRA_CLIENT_ID with resolved app id $appId (stored value was stale)"
         $variableValues["CNA_ENTRA_CLIENT_ID"] = $appId
+    }
+}
+
+# The deploy principals' object ids are exempt from the keep-existing convention for the
+# same reason as CNA_ENTRA_CLIENT_ID: this run just resolved (or created) the service
+# principals by display name, so what it resolved is authoritative and a stored value from
+# a deleted app would make workflow 100 check a principal that no longer exists. Only the
+# environment this run targeted is touched; the sibling environment keeps whatever it had.
+if (-not $SkipAzureSetup) {
+    $envPrincipalVariable = if ($Environment -eq "prod") {
+        "AZURE_PROD_PRINCIPAL_OBJECT_ID"
+    } else {
+        "AZURE_DEV_PRINCIPAL_OBJECT_ID"
+    }
+    $principalVariableNames = [ordered]@{
+        "AZURE_SHARED_PRINCIPAL_OBJECT_ID" = "CNA Assessment Tool - Main"
+        $envPrincipalVariable              = "CNA Assessment Tool - $(if ($Environment -eq 'prod') { 'Prod' } else { 'Dev' })"
+    }
+    foreach ($principalEntry in $principalVariableNames.GetEnumerator()) {
+        $resolvedObjectId = [string]$script:CnaDeployPrincipalObjectIds[$principalEntry.Value]
+        if ([string]::IsNullOrWhiteSpace($resolvedObjectId)) { continue }
+        if ([string]$variableValues[$principalEntry.Key] -ne $resolvedObjectId) {
+            Write-Info "Setting $($principalEntry.Key) to the resolved object id of '$($principalEntry.Value)'"
+            $variableValues[$principalEntry.Key] = $resolvedObjectId
+        }
     }
 }
 

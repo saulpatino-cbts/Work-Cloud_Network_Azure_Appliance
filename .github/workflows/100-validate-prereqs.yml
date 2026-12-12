@@ -290,6 +290,13 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Verify Azure access
+        env:
+          # Passed through `env:` rather than interpolated into the script body, which is
+          # this repository's pattern in 210-deploy for the same values.
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+          SHARED_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_SHARED_PRINCIPAL_OBJECT_ID }}
+          DEV_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_DEV_PRINCIPAL_OBJECT_ID }}
+          PROD_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_PROD_PRINCIPAL_OBJECT_ID }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Azure Access Check" >> "$GITHUB_STEP_SUMMARY"
@@ -322,32 +329,115 @@ jobs:
             exit 1
           fi
 
-          # Verify Contributor role is assigned
-          APP_ID="${{ secrets.AZURE_CLIENT_ID }}"
-          CONTRIBUTOR=$(az role assignment list \
-            --assignee "$APP_ID" \
-            --role Contributor \
-            --scope "/subscriptions/$SUB_ID" \
-            --query "[0].roleDefinitionName" -o tsv 2>/dev/null || echo "")
+          ACCESS_FAILED=0
 
-          UAA=$(az role assignment list \
-            --assignee "$APP_ID" \
-            --role "User Access Administrator" \
-            --scope "/subscriptions/$SUB_ID" \
-            --query "[0].roleDefinitionName" -o tsv 2>/dev/null || echo "")
+          # ── Role assignments ────────────────────────────────────────────────
+          #
+          # There are TWO identities per client and this job is only one of them.
+          # It carries no `environment:` key, so GitHub resolves the
+          # REPOSITORY-level AZURE_CLIENT_ID secret, which
+          # scripts/Initialize-CnaGitHubSecrets.ps1 sets to the shared
+          # "CNA Assessment Tool - Main" service principal. 210's plan and apply
+          # carry an `environment:` key and so run as the Dev or Prod service
+          # principal instead — a different identity, with its roles at the
+          # workload resource group rather than the subscription.
+          #
+          # This check used to look for User Access Administrator at subscription
+          # scope and warn when it was absent. The bootstrap grants that role to
+          # no identity — it says so, and it removes any left over from an older
+          # run — so every correctly bootstrapped client saw a permanent false
+          # warning (Azure ARCH-04, issue #47). It is gone, and
+          # scripts/ci/test_prereq_role_checks.py fails the build if this step
+          # ever again asserts a role the bootstrap does not grant.
+          #
+          # Every lookup below is BY OBJECT ID and never touches Microsoft Graph.
+          # `--assignee <app id>` resolves the assignee through Graph, and these
+          # identities hold no Graph permission whatsoever, so that form returns
+          # nothing whether or not the role is assigned — a lookup that cannot
+          # tell "not assigned" from "cannot ask" must never fail a build.
+          # Microsoft's remedy is --assignee-object-id, "to bypass Microsoft
+          # Graph query in case the logged-in account has no permission", plus
+          # --fill-principal-name false, which the reference marks as the form
+          # that "does not query Microsoft Graph"
+          # (learn.microsoft.com/cli/azure/role/assignment, checked 2026-12-12).
+          # The bootstrap writes each principal's object id to the GitHub
+          # variables read above. An object id is a directory identifier, not a
+          # credential. A variable still at "none" means the client has not
+          # re-run the bootstrap since this check existed: that is reported as
+          # UNVERIFIED, never as a failure, because the install may be perfect.
+          #
+          # --include-inherited is deliberately omitted: the bootstrap creates
+          # each assignment AT the scope checked, and the default ("Include
+          # assignments applied on parent scopes" = False) returns exactly those.
 
-          if [[ -n "$CONTRIBUTOR" ]]; then
-            echo "| Contributor role | Assigned | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+          # check_role_assignment <label> <principal object id> <role> <scope> <fatal 0|1> <remediation>
+          check_role_assignment() {
+            local label="$1" object_id="$2" role="$3" scope="$4" fatal="$5" remediation="$6"
+            if [[ -z "$object_id" || "$object_id" == "none" ]]; then
+              echo "| $label | ⚠️ Unverified — object id not published | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::$label was not checked: the bootstrap has not published this principal's object id yet. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 to publish it and enable this check. This is not a finding about the installation."
+              return 0
+            fi
+            local found
+            found=$(az role assignment list \
+              --assignee-object-id "$object_id" \
+              --role "$role" \
+              --scope "$scope" \
+              --fill-principal-name false \
+              --query "[0].roleDefinitionName" -o tsv 2>/dev/null || echo "")
+            if [[ -n "$found" ]]; then
+              echo "| $label | Assigned | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+              return 0
+            fi
+            echo "| $label | ❌ Not assigned | |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$fatal" == "1" ]]; then
+              echo "::error::$label: no $role role assignment for principal $object_id at $scope. $remediation"
+              ACCESS_FAILED=1
+            else
+              echo "::warning::$label: no $role role assignment for principal $object_id at $scope. $remediation"
+            fi
+          }
+
+          # The shared identity. Fatal: workflow 000 creates the Terraform state
+          # resource group, storage account and container as this identity and
+          # cannot do any of it without subscription-scope Contributor, so a
+          # green 100 here would be a lie that costs a failed 000.
+          check_role_assignment \
+            "Shared identity · Contributor (subscription)" \
+            "$SHARED_PRINCIPAL_OBJECT_ID" \
+            "Contributor" \
+            "/subscriptions/$SUB_ID" \
+            1 \
+            "Re-run scripts/Initialize-CnaGitHubSecrets.ps1, which grants it — do not hand-assign roles, that script is the single authority on this identity's access."
+
+          # The deploy identity, per environment. Role Based Access Control
+          # Administrator at the workload resource group is what replaced User
+          # Access Administrator: without it Terraform cannot create the role
+          # assignments its managed identities need and 210 apply fails with
+          # AuthorizationFailed. Fatal when the object id is published, because
+          # a published id means that environment was bootstrapped.
+          if [[ -z "$REGION_SHORT" || "$REGION_SHORT" == "none" ]]; then
+            echo "| Deploy identity · workload RG roles | ⚠️ AZURE_REGION_SHORT unset | |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::AZURE_REGION_SHORT is not set, so the workload resource group names cannot be derived and the deploy identities' resource-group roles were not checked."
           else
-            echo "| Contributor role | ❌ Not assigned | |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Contributor role not found. Run: az role assignment create --role Contributor --assignee $APP_ID --scope /subscriptions/$SUB_ID"
-          fi
-
-          if [[ -n "$UAA" ]]; then
-            echo "| User Access Admin role | Assigned | ✅ |" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "| User Access Admin role | ❌ Not assigned | |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::User Access Administrator role not found — Terraform may fail when assigning roles to managed identities"
+            for ENV_NAME in dev prod; do
+              # rg-cna-<env>-<region short> is how 000, 210, 220, 330, 350, 360 and
+              # the bootstrap all name it; scripts/ci/test_prereq_role_checks.py
+              # asserts this prefix still matches the bootstrap's.
+              WORKLOAD_SCOPE="/subscriptions/$SUB_ID/resourceGroups/rg-cna-${ENV_NAME}-${REGION_SHORT}"
+              if [[ "$ENV_NAME" == "prod" ]]; then
+                ENV_OBJECT_ID="$PROD_PRINCIPAL_OBJECT_ID"
+              else
+                ENV_OBJECT_ID="$DEV_PRINCIPAL_OBJECT_ID"
+              fi
+              check_role_assignment \
+                "Deploy identity ($ENV_NAME) · Role Based Access Control Administrator (workload RG)" \
+                "$ENV_OBJECT_ID" \
+                "Role Based Access Control Administrator" \
+                "$WORKLOAD_SCOPE" \
+                1 \
+                "Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for the $ENV_NAME environment."
+            done
           fi
 
           # Verify tfstate storage account is accessible (only after workflow 000 has run)
@@ -431,7 +521,9 @@ jobs:
               PROVIDER_FAILED=1
             fi
           done
-          if [[ "$PROVIDER_FAILED" -eq 1 ]]; then
+          # One exit for both, at the end, so an operator sees every problem in
+          # a single run instead of fixing them one failed workflow at a time.
+          if [[ "$ACCESS_FAILED" -eq 1 || "$PROVIDER_FAILED" -eq 1 ]]; then
             exit 1
           fi
 

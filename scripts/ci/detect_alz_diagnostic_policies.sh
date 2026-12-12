@@ -9,10 +9,22 @@
 # provider surfaces as a false "already exists / needs import" error mid-apply.
 #
 # Rather than fight org-owned governance (which is not ours to remove on a
-# customer ALZ), we DETECT it and tell Terraform to stand down: this writes
-# `manage_diagnostic_settings=false` to GITHUB_OUTPUT so the deploy workflow can
-# export TF_VAR_manage_diagnostic_settings=false. Logs still flow — to the
-# centrally governed workspace the policy targets.
+# customer ALZ), we DETECT it and report it: this writes
+# `manage_diagnostic_settings=<bool>` to GITHUB_OUTPUT and a note to the step
+# summary. Logs still flow — to the centrally governed workspace the policy
+# targets.
+#
+# ADVISORY ONLY (issue #85). 210-deploy consumes neither the output nor the
+# decision: it never exports TF_VAR_manage_diagnostic_settings, so Terraform's
+# behaviour is decided solely by the roots' own `manage_diagnostic_settings`
+# variable, which defaults to false. The wiring is deliberately absent because
+# this script runs as the deploy service principal, which cannot read a
+# management-group-scoped policy assignment and therefore false-negatives on a
+# governed ALZ — which would re-enable Terraform-managed diagnostics exactly
+# where they must stand down. See the comment above 210's
+# "Terraform plan (platform)" step. Do not reconnect the output without
+# solving the permission problem first; scripts/ci/test_diagnostic_settings_wiring.py
+# fails the build if a job output is reintroduced with nothing reading it.
 #
 # Detection is non-fatal and fail-safe: any error, or no policy found, defaults
 # to manage_diagnostic_settings=true (Terraform manages diagnostics), preserving
@@ -125,19 +137,21 @@ done
 # needs import" error mid-apply (no stabilization delay reliably avoids this,
 # e.g. when the firewall itself takes 10+ minutes to create).
 #
-# An operator can opt Terraform BACK IN (manage its own settings alongside the
-# policy) by setting the repo/environment variable ALZ_DIAGNOSTICS_MANAGE=true —
-# only do this when shipping to a different workspace than the policy targets and
-# you have accepted the create-race risk.
+# ALZ_DIAGNOSTICS_MANAGE=true changes only the decision this script REPORTS; it
+# does not change the deploy, because nothing consumes that decision (see the
+# advisory-only note at the top). Opting Terraform back in is a deliberate,
+# manual act: export TF_VAR_manage_diagnostic_settings=true on the plan and
+# apply steps of 210-deploy. Only do that when shipping to a different workspace
+# than the policy targets and you have accepted the create-race risk.
 MANAGE_OVERRIDE="${ALZ_DIAGNOSTICS_MANAGE:-false}"
 
 if [[ "$DETECTED" == "true" ]]; then
   if [[ "$MANAGE_OVERRIDE" == "true" ]]; then
-    echo "::warning::ALZ diagnostic-settings policy '${DETECTED_NAME}' detected at ${DETECTED_WHERE}; ALZ_DIAGNOSTICS_MANAGE=true -> Terraform will manage its own settings alongside the policy (create-race risk accepted)."
+    echo "::warning::ALZ diagnostic-settings policy '${DETECTED_NAME}' detected at ${DETECTED_WHERE}. ALZ_DIAGNOSTICS_MANAGE=true, so this advisory reports 'manage' — but it changes nothing: no workflow exports TF_VAR_manage_diagnostic_settings, so Terraform still follows the root default (false)."
     DECISION="true"
-    TF_STATE="enabled (operator opt-in alongside policy)"
+    TF_STATE="reported as enabled by this advisory; NOT in effect (no TF_VAR export)"
   else
-    echo "::warning::ALZ diagnostic-settings policy '${DETECTED_NAME}' detected at ${DETECTED_WHERE}. Terraform diagnostic settings DISABLED by default (policy owns diagnostics). Set ALZ_DIAGNOSTICS_MANAGE=true to manage them in Terraform anyway."
+    echo "::warning::ALZ diagnostic-settings policy '${DETECTED_NAME}' detected at ${DETECTED_WHERE}. Terraform diagnostic settings are off (policy owns diagnostics), which is the correct posture here."
     DECISION="false"
     TF_STATE="disabled (policy owns diagnostics)"
   fi
@@ -153,7 +167,8 @@ if [[ "$DETECTED" == "true" ]]; then
       echo "| Detected assignment | \`${DETECTED_NAME}\` |"
       echo "| Scope | \`${DETECTED_WHERE}\` |"
       echo "| Behaviour | Terraform stands down by default; the policy's \`setByPolicy-*\` settings own diagnostics (logs flow to the centrally governed workspace). |"
-      echo "| Override | Set \`ALZ_DIAGNOSTICS_MANAGE=true\` to have Terraform manage its own settings alongside the policy (create-race risk). |"
+      echo "| This step | Advisory only. It reports; it does not change the deploy. |"
+      echo "| To manage diagnostics anyway | Export \`TF_VAR_manage_diagnostic_settings=true\` on this root's plan and apply steps in 210-deploy, accepting the create-race. The \`ALZ_DIAGNOSTICS_MANAGE\` variable changes only the line above, not the deploy. |"
     } >> "$GITHUB_STEP_SUMMARY"
   fi
   emit_decision "$DECISION"
