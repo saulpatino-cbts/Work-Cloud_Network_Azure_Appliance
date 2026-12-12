@@ -11,6 +11,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The secrets-on-a-command-line guard's safe-value exemption read the whole command, not
+  the flag's value** (issue
+  [#90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90),
+  found by an independent review while the AWS appliance ported this guard,
+  [AWS #127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127)).
+  `scripts/ci/test_no_secrets_on_command_lines.py` tested its reference exemption with
+  `_flag_value(code, match.end())`, and `_flag_value` returned the rest of the command,
+  following line continuations to its end; `SAFE_VALUE_PREFIX` was unanchored besides. One
+  `keyvaultref:` / `secretref:` / `identityref:` anywhere later on a command therefore
+  excused **every** plaintext credential flag before it, so
+
+      az containerapp update --secrets "db-url=$DB_URL" --registry-password "$T" \
+        --secrets "other=keyvaultref:https://v.vault.azure.net/secrets/x"
+
+  was clean under the guard while leaking a database URL and a publish-capable Docker Hub
+  token into argv. Five such shapes were confirmed clean against the pre-fix code and are
+  now fixtures. The fix:
+  - `_flag_values` returns only the flag's **own** value — the `=value` form, or the
+    following tokens up to the next flag, a shell operator, or the end of the command —
+    with line continuations stepped over and surrounding quotes stripped. A flag whose
+    value cannot be read is reported rather than excused.
+  - `SAFE_VALUE_PREFIX` is anchored, and a separate assertion pins the `^` on the pattern
+    itself: `_is_safe_reference` uses `re.match`, which anchors regardless, so without that
+    assertion the anchor rested on one method name and a later edit back to `re.search`
+    would have silently reopened the bypass.
+  - `_is_safe_reference` judges **every** comma-separated part of a value after its
+    `name=`, because a Key Vault entry is
+    `<SECRET_NAME>=keyvaultref:<URI>,identityref:<IDENTITY_ID>` and `--secrets` takes a
+    space-delimited set of such pairs
+    ([Manage secrets in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets),
+    read 2026-12-12). One plaintext part makes the whole value a finding. This is a
+    deliberate, documented divergence from the AWS port, which judges a single token: the
+    multi-pair grammar is the Azure CLI's, and the rule here is strictly stricter, never
+    looser.
+  Re-running the guard over `.github/workflows/` produced **no new finding** — the only
+  credential-flag occurrence in the tree is `pipx environment --value PIPX_BIN_DIR`, which
+  `VALUE_FLAG_COMMANDS` already scopes out — so the over-broad exemption was not hiding a
+  real leak. Also corrected: the `CREDENTIAL_NAME` comment claimed whole-word matching the
+  pattern has never done.
+
+### Fixed
+- **`removed { lifecycle { destroy = false } }` protects the deploy path only, and the
+  comment that said otherwise is corrected and now guarded** (issue
+  [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87),
+  sibling of [AWS #118](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/118)).
+  `scripts/ci/test_refuse_destructive_plan.py`'s `test_protected_type_forget_allowed`
+  carried a comment reading "the object leaves state and survives", which reads as a
+  promise the block does not make. HashiCorp documents `destroy = false` as removing the
+  resource "from state without destroying the actual resource"
+  ([removed block reference](https://developer.hashicorp.com/terraform/language/block/removed),
+  read 2026-12-12) and says **nothing** about `terraform plan -destroy`. Reproduced here on
+  **Terraform v1.17.2** against a hand-written state in a throwaway directory: the same
+  address plans as `["forget"]` under `terraform plan` and `["delete"]` under
+  `terraform plan -destroy`. `refuse_destructive_plan.py` runs only on `210-deploy`'s two
+  saved plans; `330-teardown` runs the destroy and the guard never sees it. The comment now
+  states the asymmetry with the reproduction behind it, a
+  `test_a_delete_on_the_same_protected_type_is_still_refused` case pins the other half, and
+  a new `removed_block_findings` check fails the build on any `removed` block in
+  `infra/terraform/` whose adjacent comment does not state the teardown caveat. This
+  repository currently has **no** `removed` block (58 `.tf` files), so the check is
+  preventive — it exists so the first one anyone adds cannot inherit unearned trust.
+
+### Added
+- **`scripts/ci/test_guard_wiring_contract.py` — every guard stays wired and able to fail**
+  (issue [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87)
+  question 1, the cloud-agnostic half of AWS's `test_origin_protection_contract.py`). Every
+  `scripts/ci/test_*` file, Python and shell, must have its own real invocation in
+  `300-validate.yml` in a step that can still fail the build. Four ways of leaving the text
+  in place while killing the check are findings: `continue-on-error: true`, an `if:`
+  condition, a trailing `|| true`, and `bash -n` in place of `bash` for a shell guard. The
+  guard holds itself to the same rule. All 18 existing guards were already wired; the
+  exposure it closes is that any of them could have been switched off with no Terraform edit
+  and a green build. It also pins the `README.md` phrases carrying the private-origin design
+  and its limits. Not proven by it: anything live, what any other guard asserts, whether the
+  job is reachable from the workflow's triggers, or whether `300-validate` is a required
+  check on the branch — branch protection lives outside the tree.
+- **README:** the private-origin section now states that its guard, and every other guard in
+  `scripts/ci/`, is a required, non-neutralizable step of `300-validate`
+  (issue [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87)
+  question 3).
+
 ### Notified
 - The preflight and CI-guard work below edits `100-validate-prereqs.yml` and
   `300-validate.yml` and adds two `scripts/ci/` guards, which `CLAUDE.md` makes

@@ -1,18 +1,152 @@
-"""Offline synthetic-plan regression tests; no Terraform or cloud execution."""
+"""Offline synthetic-plan regression tests; no Terraform or cloud execution.
+
+It also pins the `removed`-block caveat below, which is not about the guard's
+code but about what a reader is entitled to believe when they see the guard
+let a `forget` through.
+
+WHAT `removed { lifecycle { destroy = false } }` DOES AND DOES NOT PROTECT
+=========================================================================
+
+HashiCorp documents the block as removing "the resource from state without
+destroying the actual resource" and says `destroy = false` means "remove the
+resource from state without destroying the actual resource"
+(https://developer.hashicorp.com/terraform/language/block/removed, read
+2026-12-12). The documentation says nothing at all about how the block behaves
+under `terraform plan -destroy` or `terraform destroy`; it does not mention
+whole-configuration teardown, and it never uses the plan-action word "forget".
+
+Because the documentation is silent, this was reproduced locally on
+**Terraform v1.17.2**, against a hand-written state in a throwaway directory
+holding one `terraform_data.keeper` resource replaced by
+
+    removed {
+      from = terraform_data.keeper
+      lifecycle { destroy = false }
+    }
+
+| command                      | `resource_changes[].change.actions` |
+|------------------------------|-------------------------------------|
+| `terraform plan`             | `["forget"]`                        |
+| `terraform plan -destroy`    | `["delete"]`                        |
+
+Same address, same configuration, same state. **A `removed` block protects the
+DEPLOY path only.** On the teardown path Terraform plans a real `delete`, and
+the object is destroyed.
+
+What that means here. `refuse_destructive_plan.py` runs on the two saved plans
+in `210-deploy` (platform and workload) and nowhere else; `330-teardown` runs
+`terraform destroy` and this guard never sees that plan. So:
+
+* `test_protected_type_forget_allowed` below is correct — a `forget` on the
+  deploy path must not be refused — but it is NOT evidence that a `removed`
+  block keeps a protected resource alive. It says only that the deploy guard
+  does not block a state-only removal.
+* Any `removed` block added to this repository over a protected resource type
+  must say so beside itself, which `removed_block_findings` enforces.
+
+This appliance currently has **no** `removed` block (58 `.tf` files searched,
+2026-12-12), so the guard below is preventive. Sibling context: AWS #118 /
+Azure #87, where AWS added two `removed` blocks over `aws_cloudwatch_log_group`
+and first reproduced the `forget`/`delete` asymmetry.
+"""
 
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
 
 
 GUARD = Path(__file__).with_name("refuse_destructive_plan.py")
+ROOT = Path(__file__).resolve().parents[2]
+TERRAFORM_DIR = ROOT / "infra" / "terraform"
 PROJECTS = (
     "module.ai[0].azapi_resource.foundry_project",
     "module.ai.azapi_resource.foundry_project",
 )
+
+#: The teardown caveat a `removed` block must carry in a comment beside it.
+#: Any ONE of these phrases satisfies the requirement — the point is that the
+#: author thought about `330-teardown`, not that they copied a sentence.
+REMOVED_BLOCK_CAVEAT_PHRASES = (
+    "deploy path only",
+    "does not protect a teardown",
+    "330-teardown",
+    "plan -destroy",
+)
+REMOVED_BLOCK = re.compile(r"(?m)^[ \t]*removed[ \t]*\{")
+
+
+def _terraform_sources(directory=TERRAFORM_DIR):
+    """Every .tf file in the tree, as {relative path: text}."""
+    return {
+        str(path.relative_to(ROOT)).replace("\\", "/"): path.read_text(
+            encoding="utf-8"
+        )
+        for path in sorted(directory.rglob("*.tf"))
+    }
+
+
+def _comment_above(lines, start):
+    """The unbroken run of comment lines immediately above `lines[start]`.
+
+    Only contiguous comments count. A caveat written above some OTHER block
+    further up the file must not excuse this one — the first draft of this
+    guard used a fixed line window and did exactly that.
+    """
+    collected = []
+    index = start - 1
+    while index >= 0 and lines[index].lstrip().startswith("#"):
+        collected.append(lines[index])
+        index -= 1
+    return collected
+
+
+def _block_body(lines, start):
+    """`lines[start]` and the rest of its block, by brace depth."""
+    collected = []
+    depth = 0
+    for line in lines[start:]:
+        collected.append(line)
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            break
+    return collected
+
+
+def removed_block_findings(sources):
+    """`removed` blocks that do not state the teardown caveat beside them.
+
+    A `removed` block whose comment is silent about teardown leaves the next
+    reader believing `destroy = false` protects the object. It protects it on
+    the deploy path and not on the teardown path — see the module docstring
+    for the Terraform v1.17.2 reproduction.
+    """
+    findings = []
+    for name, text in sources.items():
+        lines = text.splitlines()
+        for match in REMOVED_BLOCK.finditer(text):
+            start = text[: match.start()].count("\n")
+            context = "\n".join(
+                _comment_above(lines, start) + _block_body(lines, start)
+            ).lower()
+            if any(
+                phrase.lower() in context for phrase in REMOVED_BLOCK_CAVEAT_PHRASES
+            ):
+                continue
+            findings.append(
+                f"{name}: line {start + 1} declares a `removed` block with no "
+                "comment beside it stating that the protection covers the "
+                "deploy path only. On Terraform v1.17.2 the same address plans "
+                "as `forget` under `terraform plan` and as `delete` under "
+                "`terraform plan -destroy`, and 330-teardown runs the latter, "
+                "where refuse_destructive_plan.py never sees it. Say so beside "
+                "the block (mention `330-teardown`, `plan -destroy`, "
+                '"deploy path only" or "does not protect a teardown").'
+            )
+    return findings
 
 
 class DestructivePlanTests(unittest.TestCase):
@@ -54,8 +188,17 @@ class DestructivePlanTests(unittest.TestCase):
         self.assertEqual(self.run_guard("module.storage.azurerm_storage_account.this", "azurerm_storage_account", ["delete"]).returncode, 1)
 
     def test_protected_type_forget_allowed(self):
-        # A `removed { lifecycle { destroy = false } }` block plans as "forget": the
-        # object leaves state and survives, so the guard must let it through.
+        # A `removed { lifecycle { destroy = false } }` block plans as "forget"
+        # ON THE DEPLOY PATH: the object leaves state and survives that apply,
+        # so the guard must let it through.
+        #
+        # This is NOT evidence that the object is safe. Reproduced on Terraform
+        # v1.17.2 against a hand-written state, the same address plans as
+        # ["forget"] under `terraform plan` and ["delete"] under
+        # `terraform plan -destroy` — and 330-teardown runs the latter, which
+        # this guard never sees. The module docstring has the full table; the
+        # comment here previously said only "the object leaves state and
+        # survives", which read as a promise the block does not make.
         for address, resource_type in (
             ("module.storage.azurerm_storage_account.this", "azurerm_storage_account"),
             (PROJECTS[0], "azapi_resource"),
@@ -91,5 +234,94 @@ class DestructivePlanTests(unittest.TestCase):
                 self.assertIn("does not support quoted instance keys", result.stderr)
 
 
+    def test_a_delete_on_the_same_protected_type_is_still_refused(self):
+        """The other half of the `forget`/`delete` asymmetry, pinned.
+
+        `terraform plan -destroy` turns the very address that planned as
+        `forget` into a `delete`. If that plan were ever fed to this guard it
+        must be refused, so the exemption above can never be mistaken for a
+        blanket pass on the same resource.
+        """
+        for address, resource_type in (
+            ("module.storage.azurerm_storage_account.this", "azurerm_storage_account"),
+            (PROJECTS[0], "azapi_resource"),
+        ):
+            with self.subTest(address=address):
+                result = self.run_guard(address, resource_type, ["delete"])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+
+class RemovedBlockCaveatTests(unittest.TestCase):
+    """Every `removed` block must say what its protection does not cover."""
+
+    GOOD = """
+# Removed from management; the object survives this apply. NOTE: this covers
+# the deploy path only — 330-teardown runs `terraform plan -destroy`, where
+# the same address plans as `delete`.
+removed {
+  from = azurerm_storage_account.old
+  lifecycle {
+    destroy = false
+  }
+}
+"""
+    BAD = """
+# The object leaves state and survives.
+removed {
+  from = azurerm_storage_account.old
+  lifecycle {
+    destroy = false
+  }
+}
+"""
+
+    def test_the_repository_has_no_undocumented_removed_block(self):
+        findings = removed_block_findings(_terraform_sources())
+        self.assertEqual([], findings, "\n".join(["AZURE #87:", *findings]))
+
+    def test_the_tree_was_actually_scanned(self):
+        """Without this the assertion above passes on an empty glob."""
+        sources = _terraform_sources()
+        self.assertGreater(len(sources), 40, sorted(sources))
+
+    def test_a_removed_block_with_the_caveat_is_accepted(self):
+        self.assertEqual([], removed_block_findings({"a.tf": self.GOOD}))
+
+    def test_a_removed_block_without_the_caveat_is_a_finding(self):
+        findings = removed_block_findings({"a.tf": self.BAD})
+        self.assertEqual(1, len(findings), findings)
+        self.assertIn("deploy path only", findings[0])
+
+    def test_each_accepted_phrase_satisfies_the_guard_on_its_own(self):
+        for phrase in REMOVED_BLOCK_CAVEAT_PHRASES:
+            with self.subTest(phrase=phrase):
+                text = f"# see {phrase}\nremoved {{\n  from = a.b\n}}\n"
+                self.assertEqual([], removed_block_findings({"a.tf": text}))
+
+    def test_a_caveat_separated_by_a_blank_line_does_not_count(self):
+        """Only the contiguous comment directly above the block counts."""
+        text = "# 330-teardown\n\nremoved {\n  from = a.b\n}\n"
+        self.assertEqual(1, len(removed_block_findings({"a.tf": text})))
+
+    def test_a_caveat_inside_the_block_body_counts(self):
+        text = (
+            "removed {\n  from = a.b\n  # deploy path only\n"
+            "  lifecycle {\n    destroy = false\n  }\n}\n"
+        )
+        self.assertEqual([], removed_block_findings({"a.tf": text}))
+
+    def test_every_removed_block_in_a_file_is_judged(self):
+        """A caveat on one block must not excuse an undocumented neighbour."""
+        findings = removed_block_findings({"a.tf": self.GOOD + self.BAD})
+        self.assertEqual(1, len(findings), findings)
+
+    def test_two_undocumented_blocks_give_two_findings(self):
+        self.assertEqual(2, len(removed_block_findings({"a.tf": self.BAD * 2})))
+
+    def test_the_word_removed_inside_a_string_is_not_a_block(self):
+        text = 'description = "removed {"\n'
+        self.assertEqual([], removed_block_findings({"a.tf": text}))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

@@ -108,6 +108,12 @@ in front of it. The appliance is configured so that no such route exists:
   compute module's defaults. The compute module also refuses the pairs Azure rejects: an
   Internal virtual IP with public network access `Enabled`, and an Internal virtual IP without
   an `infrastructure_subnet_id`.
+- That guard is a **required, non-neutralizable step** of `300-validate`, and so is every other
+  guard in `scripts/ci/`. `scripts/ci/test_guard_wiring_contract.py` fails the build if any
+  `scripts/ci/test_*` file loses its own invocation in `300-validate.yml`, or keeps the step
+  while being made unable to fail it — `continue-on-error: true`, an `if:` condition, a trailing
+  `|| true`, or `bash -n` in place of `bash` for a shell guard. Without it the protection above
+  could be switched off with no Terraform edit at all and a green build.
 
 **A direct request to the container app FQDN is expected to fail.** `curl`ing the
 `*.azurecontainerapps.io` host from the internet times out or fails to resolve, and the
