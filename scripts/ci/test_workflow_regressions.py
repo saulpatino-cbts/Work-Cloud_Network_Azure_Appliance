@@ -20,6 +20,132 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 TERRAFORM = ROOT / "infra" / "terraform"
 WORKER = re.compile(r"\bworker", re.IGNORECASE)
 
+#: The single guard on the upstream image producer. Every workflow that trusts
+#: `vars.CORE_OWNER` / `vars.CORE_REPO` calls this one script. Inline copies
+#: drifted in the sibling appliance -- its 100 accepted a CORE_REPO of `.` and
+#: `..` while its 230 and 320 rejected them (board AWS ARCH-17) -- and this
+#: repository mirrors the structural fix (issue #77) so the same cannot start
+#: here. One file cannot drift from itself.
+CORE_SOURCE_GUARD = "scripts/ci/validate_core_source.sh"
+#: The three values the guard owns. Matched as whole identifiers, so
+#: `CORE_REPO_URL` in verify_image_signature.sh is not one of them.
+CORE_SOURCE_VARIABLE = re.compile(
+    r"(?<![A-Z0-9_])(?:CORE_OWNER|CORE_REPO|IMAGE_SIGNING_IDENTITY)(?![A-Z0-9_])"
+)
+#: Any construct that *decides something* about a value, rather than merely
+#: passing it on. A rule looking only for `"$CORE_REPO" =~` misses every other
+#: way the same check can be written -- an unquoted left side, reversed
+#: operands, `case`, POSIX `[ ]`, and a `grep` pipeline, which is the very form
+#: the guard script's own comment warns against. Deny the whole family.
+#: `\s=\s` is the POSIX `[ "$x" = "y" ]` form. A shell assignment never has
+#: spaces around its `=`, so this does not fire on one.
+VALUE_DECISION = re.compile(r"=~|==|!=|\s=\s|\bgrep\b|\bcase\b|\s-eq\b|\s-ne\b|\bexpr\b")
+#: Re-deriving the expected signing identity is the other half of what drifted,
+#: and it needs no comparison operator to do it. A plain `=` would be far too
+#: noisy -- `?ref=main` inside the manifest URL, and reading the variable into a
+#: local -- so match the identity itself. Only the guard may build this string.
+IDENTITY_DERIVATION = re.compile(r"200-build-images\.yml@refs/heads/\w+")
+#: Files the inline-guard sweep reads. The guard script is the one place the
+#: patterns are allowed to live; this file has to spell the shapes out to
+#: detect them.
+INLINE_SWEEP_EXCLUDED = frozenset(
+    {CORE_SOURCE_GUARD, "scripts/ci/test_workflow_regressions.py"}
+)
+#: A workflow that binds either variable from a repository variable is a
+#: workflow that trusts the upstream producer, so it must run the guard.
+CORE_SOURCE_CONSUMER = re.compile(r"\$\{\{\s*vars\.CORE_(?:OWNER|REPO)\s*\}\}")
+#: The same trust, reached through a shell variable -- what a workflow-level
+#: `env:` binding looks like from inside a job that only reads it.
+SHELL_CORE_READ = re.compile(r"\$\{?CORE_(?:OWNER|REPO)(?![A-Z0-9_])")
+#: The real upstream producer, from CLAUDE.md. The guard must accept it.
+REAL_CORE_OWNER = "saulpatino-cbts"
+REAL_CORE_REPO = "Work-Cloud_Network_Core"
+APP_TOKEN_ACTION = "actions/create-github-app-token@"
+
+
+def _resolve_bash():
+    """A bash that can actually start a process, or None.
+
+    On Windows a bare `bash` can resolve to the WSL launcher, which answers
+    every invocation with `execvpe(/bin/bash) failed` and exit 1. That turns
+    every positive fixture below into a false failure and -- worse -- every
+    negative one into a false pass, so a guard regression would look green.
+    Probe for a bash that returns the exit code it was asked for, and skip
+    rather than pretend when none is found.
+    """
+    seen = []
+    for candidate in (
+        shutil.which("bash"),
+        "/bin/bash",
+        r"C:\Program Files\Git\bin\bash.exe",
+    ):
+        if not candidate or candidate in seen:
+            continue
+        seen.append(candidate)
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "exit 7"], capture_output=True, timeout=10
+            )
+        except OSError:
+            continue
+        if probe.returncode == 7:
+            return candidate
+    return None
+
+
+BASH = _resolve_bash()
+
+
+def require_bash(case):
+    """Skip a shell test when no bash on this host can run one -- never in CI."""
+    if BASH is None:
+        if os.environ.get("CI"):
+            case.fail("CI is set but no bash can execute: these guards would skip silently.")
+        case.skipTest("no bash on this host that can start a process")
+
+
+def require_jq(case):
+    """Skip a test whose shell body shells out to `jq` when it is absent.
+
+    Same discipline as require_bash: a missing local tool is a skip that says
+    so, never a pass and never a failure blamed on the code under test. CI
+    (ubuntu-latest) ships jq, so a skip there is a fault.
+    """
+    if not shutil.which("jq"):
+        if os.environ.get("CI"):
+            case.fail("CI is set but `jq` is absent: this guard would skip silently.")
+        case.skipTest("jq is not installed on this host (GitHub-hosted runners have it)")
+
+
+def invokes_core_source_guard(step):
+    """True when the step *runs* the guard, not merely mentions it.
+
+    Every call site carries a comment naming the script, and a mutation showed
+    that an `in step["run"]` check is satisfied by the comment alone -- so
+    reverting the call while leaving the comment looked compliant.
+    """
+    body = str(step.get("run", ""))
+    return any(
+        CORE_SOURCE_GUARD in line.split("#", 1)[0] for line in body.splitlines()
+    )
+
+
+def run_core_source_guard(owner, repo, identity):
+    """Run the real guard script with the three variables the workflows give it."""
+    return subprocess.run(
+        [BASH, str(ROOT / CORE_SOURCE_GUARD)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "CORE_OWNER": owner,
+            "CORE_REPO": repo,
+            "IMAGE_SIGNING_IDENTITY": identity,
+        },
+    )
+
 
 class _NoDuplicateKeysLoader(yaml.SafeLoader):
     """SafeLoader that records a repeated mapping key instead of silently keeping the last."""
@@ -492,6 +618,7 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
 
 class WorkflowRegressionTests(unittest.TestCase):
     def run_purge(self, *, status=0, accounts=""):
+        require_bash(self)
         workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
         block = workflow.split("      - name: Wait for RG deletion, then purge\n        run: |\n", 1)[1]
         script = textwrap.dedent(block.split("\n  #", 1)[0]).replace(
@@ -513,7 +640,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             az.chmod(0o755)
             calls = path / "calls"
             result = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", script],
+                [BASH, "-e", "-o", "pipefail", "-c", script],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -546,6 +673,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(calls, "purge")
 
     def test_preflight_secret_punctuation_and_placeholder_rejection(self):
+        require_bash(self)
         workflow = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
         body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
         function = "check_secret() {" + body + "\n}\n"
@@ -553,7 +681,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             for value, expected in (("synthetic<test>only", 0), ("PLACEHOLDER", 1), ("", 1)):
                 with self.subTest(value=value):
                     result = subprocess.run(
-                        ["bash", "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
+                        [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
                         capture_output=True,
                         text=True,
                         timeout=10,
@@ -584,7 +712,11 @@ class WorkflowRegressionTests(unittest.TestCase):
         token = next(n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/create-github-app-token@"))
         self.assertLess(index, token, "validation must run before the App token is requested")
         self.assertNotIn("if", steps[index], "validation must run on every trigger, including repository_dispatch")
-        script = steps[index]["run"]
+        self.assertTrue(
+            invokes_core_source_guard(steps[index]),
+            f"230 must validate through {CORE_SOURCE_GUARD}, not an inline copy of the pattern",
+        )
+        require_bash(self)
 
         def identity(owner, repo):
             return f"https://github.com/{owner}/{repo}/.github/workflows/200-build-images.yml@refs/heads/main"
@@ -612,19 +744,203 @@ class WorkflowRegressionTests(unittest.TestCase):
         )
         for owner, repo, ident, expected in cases:
             with self.subTest(owner=owner, repo=repo, identity=ident):
-                result = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", script],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    env={
-                        **os.environ,
-                        "CORE_OWNER": owner,
-                        "CORE_REPO": repo,
-                        "IMAGE_SIGNING_IDENTITY": ident,
-                    },
-                )
+                result = run_core_source_guard(owner, repo, ident)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    # ── The one shared upstream-source guard (issue #77, AWS ARCH-17) ────────
+
+    def inline_core_source_decisions(self, text, identity=True):
+        """Lines that decide something about a guarded value instead of passing it on.
+
+        `identity` turns off the expected-identity sweep for `scripts/`, where
+        `verify_image_signature.sh` and `test_validate_client_config.sh`
+        legitimately carry the string. No workflow does, and no workflow may.
+        """
+        found = []
+        for number, line in enumerate(text.splitlines(), start=1):
+            code = line.split("#", 1)[0]
+            decided = CORE_SOURCE_VARIABLE.search(code) and VALUE_DECISION.search(code)
+            if decided or (identity and IDENTITY_DERIVATION.search(code)):
+                found.append((number, line.strip()))
+        return found
+
+    def test_no_file_decides_anything_about_the_core_variables_outside_the_guard(self):
+        # AWS ARCH-17: the pattern was written out by hand in three workflows
+        # and one copy fell behind, so a CORE_REPO of `.` or `..` passed that
+        # appliance's 100 and failed its 230. This repository had four copies
+        # of the same rule -- 100, 230 and two in validate_client_config.sh --
+        # which had not yet disagreed. A fifth hand-rolled copy would reopen
+        # exactly that gap, so no file but the guard may compare, match, case,
+        # grep or rebuild any of the three values. Naming one and passing it
+        # on is still fine.
+        candidates = sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))
+        candidates += sorted((ROOT / "scripts").rglob("*.sh"))
+        offenders = []
+        read = 0
+        for path in candidates:
+            relative = path.relative_to(ROOT).as_posix()
+            if relative in INLINE_SWEEP_EXCLUDED:
+                continue
+            read += 1
+            found = self.inline_core_source_decisions(
+                path.read_text(encoding="utf-8"),
+                identity=relative.startswith(".github/workflows/"),
+            )
+            for number, line in found:
+                offenders.append(f"{relative}:{number}: {line}")
+        self.assertGreater(read, 10, "the sweep must actually be reading the workflows and scripts")
+        self.assertEqual(
+            offenders,
+            [],
+            f"only {CORE_SOURCE_GUARD} may validate CORE_OWNER, CORE_REPO or "
+            "IMAGE_SIGNING_IDENTITY; these decide about one inline: " + "; ".join(offenders),
+        )
+
+    def test_the_inline_sweep_catches_every_shape_the_guard_can_be_rewritten_in(self):
+        # A sweep that looked only for `"$CORE_REPO" =~` would miss all of
+        # these, and each one is a working re-implementation of the guard.
+        shapes = (
+            'if [[ ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ]]; then',
+            'if [[ $CORE_REPO == "." ]]; then',
+            'if [[ "." == "$CORE_REPO" ]]; then',
+            'case "$CORE_REPO" in .|..) exit 1;; esac',
+            'if [ "$CORE_REPO" = "." ]; then',
+            'echo "$CORE_REPO" | grep -qE \'^[A-Za-z0-9_.-]+$\'',
+            'repo="$CORE_REPO"; [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+$ ]]',
+            'if [[ "$IMAGE_SIGNING_IDENTITY" != "https://github.com/x/y" ]]; then',
+            'EXPECTED_IDENTITY="https://github.com/${CORE_OWNER}/${CORE_REPO}'
+            '/.github/workflows/200-build-images.yml@refs/heads/main"',
+            'if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9-]+$ ]]; then',
+        )
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                self.assertTrue(self.inline_core_source_decisions(shape), "not detected")
+
+    def test_the_inline_sweep_leaves_alone_the_lines_that_only_pass_the_values_on(self):
+        # A sweep that fired on an `env:` binding or a presence check would be
+        # turned off within a week, so prove it does not. The last three are
+        # lines this repository actually holds.
+        innocent = (
+            "          CORE_REPO: ${{ vars.CORE_REPO }}",
+            "          owner: ${{ vars.CORE_OWNER }}",
+            '          check_var "CORE_REPO"              "$CORE_REPO"',
+            '            echo "source_repo=${CORE_OWNER}/${CORE_REPO:-unknown}"',
+            '# if [[ "$CORE_REPO" == "." ]]; then  -- a comment quoting the old code',
+            '            "https://api.github.com/repos/${CORE_OWNER}/${CORE_REPO}/contents/x?ref=main" \\',
+            'CORE_REPO_URL="${IDENTITY%%/.github/*}"',
+            '  if [[ -n "${CORE_OWNER:-}" || -n "${CORE_REPO:-}" ]]; then',
+            '  CORE_OWNER="$guard_owner" CORE_REPO="$guard_repo" \\',
+        )
+        for line in innocent:
+            with self.subTest(line=line):
+                self.assertEqual(self.inline_core_source_decisions(line), [], "false positive")
+
+    def test_every_workflow_that_trusts_the_core_variables_runs_the_guard(self):
+        # Reading vars.CORE_OWNER/CORE_REPO means trusting them. The guard has
+        # to run in the same job, and before the App token that those variables
+        # scope -- a bad value must stop the run, not reach the core's API.
+        checked = []
+        for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+            text = path.read_text(encoding="utf-8")
+            if not CORE_SOURCE_CONSUMER.search(text):
+                continue
+            workflow = yaml.safe_load(text)
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                steps = job.get("steps") or []
+                # `width` defaults to 80 and folds a plain scalar at a space,
+                # which would split `${{ vars.CORE_OWNER }}` across two lines
+                # and hide the job from this sweep.
+                job_text = yaml.safe_dump(job, width=10**9)
+                # Either the job binds the repository variable itself, or it
+                # reads the value as a shell variable -- which is what a
+                # workflow-level `env:` binding looks like from inside a job.
+                if not CORE_SOURCE_CONSUMER.search(job_text) and not SHELL_CORE_READ.search(job_text):
+                    continue
+                if not steps:
+                    continue
+                guard = next(
+                    (n for n, step in enumerate(steps) if invokes_core_source_guard(step)),
+                    None,
+                )
+                self.assertIsNotNone(
+                    guard,
+                    f"{path.name}:{job_name} reads the core variables without running {CORE_SOURCE_GUARD}",
+                )
+                checkout = next(
+                    (n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@")),
+                    None,
+                )
+                self.assertIsNotNone(checkout, f"{path.name}:{job_name} must check out before running the guard")
+                self.assertLess(checkout, guard, f"{path.name}:{job_name} runs the guard before the checkout")
+                token = next(
+                    (n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith(APP_TOKEN_ACTION)),
+                    None,
+                )
+                if token is not None:
+                    self.assertLess(
+                        guard, token, f"{path.name}:{job_name} requests an App token before validating the core variables"
+                    )
+                # The guard reads all three values out of the environment. A
+                # binding it is missing fails closed -- the empty string never
+                # matches -- but it fails for the wrong reason, with an error
+                # that blames the repository variable instead of the workflow.
+                visible = dict((workflow.get("env") or {}), **(job.get("env") or {}))
+                visible.update(steps[guard].get("env") or {})
+                for name in ("CORE_OWNER", "CORE_REPO", "IMAGE_SIGNING_IDENTITY"):
+                    self.assertIn(
+                        name,
+                        visible,
+                        f"{path.name}:{job_name} runs the guard without binding {name}",
+                    )
+                checked.append(f"{path.name}:{job_name}")
+        self.assertEqual(
+            sorted(checked),
+            [
+                "100-validate-prereqs.yml:validate",
+                "230-image-update.yml:detect",
+            ],
+            "exactly these two jobs trust the core variables today. 320-publish-portal "
+            "has no upstream-source guard at all (the separate ARCH-11 gap); when it "
+            "gets one it must call the shared script and join this list, not grow a "
+            "third inline copy",
+        )
+
+    def test_the_shared_guard_rejects_every_illegal_core_repo(self):
+        # The cases AWS ARCH-17 named, plus the real producer, which must pass.
+        # https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-new-repository
+        # : ASCII letters, digits, `.`, `-`, `_`, at most 100 characters. `.`
+        # and `..` match that set but GitHub refuses them as repository names.
+        require_bash(self)
+        cases = (
+            (REAL_CORE_REPO, 0, "the real upstream producer"),
+            ("a", 0, "a one-character name is legal"),
+            ("x" * 100, 0, "100 characters is the documented maximum"),
+            (".", 1, "`.` is not a repository name"),
+            ("..", 1, "`..` is not a repository name"),
+            ("", 1, "an unset or empty variable"),
+            ("core\nextra", 1, "an embedded newline must not be matched line-wise"),
+            ("\n" + REAL_CORE_REPO, 1, "a leading newline in front of a good value"),
+            (REAL_CORE_REPO + "\n", 1, "a trailing newline after a good value"),
+            ("../../etc/passwd", 1, "path traversal"),
+            ("..%2F..%2Fetc", 1, "percent-encoded path traversal"),
+            ("core/sub", 1, "a slash is not legal in a repository name"),
+            ("core repo", 1, "a space is not legal"),
+            ("x" * 101, 1, "101 characters is past the documented maximum"),
+            ("core;rm -rf /", 1, "shell punctuation"),
+            ("$(id)", 1, "a command substitution"),
+        )
+        for repo, expected, why in cases:
+            with self.subTest(repo=repo, why=why):
+                identity = (
+                    f"https://github.com/{REAL_CORE_OWNER}/{repo}"
+                    "/.github/workflows/200-build-images.yml@refs/heads/main"
+                )
+                result = run_core_source_guard(REAL_CORE_OWNER, repo, identity)
+                self.assertEqual(
+                    result.returncode,
+                    expected,
+                    f"{why}: " + result.stdout + result.stderr,
+                )
 
     def test_app_tokens_are_scoped_to_one_repository(self):
         # An unscoped App token spans every repository the App is installed on.
@@ -664,6 +980,9 @@ class WorkflowRegressionTests(unittest.TestCase):
                 )
 
     def test_firewall_negative_assertion_detects_mutation(self):
+        require_bash(self)
+        # runner_firewall_window.sh parses the mocked `az` output with jq.
+        require_jq(self)
         source = (ROOT / "scripts" / "ci" / "test_runner_firewall_window.sh").read_text(encoding="utf-8")
         source = source.replace(
             'ROOT="$(cd "$(dirname "$0")/../.." && pwd)"',
@@ -673,7 +992,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "mutation.sh"
             script.write_text(source, encoding="utf-8")
-            result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30)
+            result = subprocess.run([BASH, str(script)], capture_output=True, text=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unexpected mocked operation matched", result.stderr)
 
@@ -1051,7 +1370,7 @@ class RetiredWorkerTests(unittest.TestCase):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
                 output = Path(directory) / "output"
                 result = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", script.replace("M=/tmp/latest-build.json", f"M='{path.as_posix()}'")],
+                    [BASH, "-e", "-o", "pipefail", "-c", script.replace("M=/tmp/latest-build.json", f"M='{path.as_posix()}'")],
                     capture_output=True,
                     text=True,
                     timeout=20,
@@ -1101,21 +1420,14 @@ class RetiredWorkerTests(unittest.TestCase):
                 self.assertEqual(hits, [])
 
 
-def _bash_runs():
-    """True when `bash` on PATH can actually execute a script.
-
-    On a Windows checkout `bash` usually resolves to the WSL stub, which is on
-    PATH but cannot run anything (`execvpe(/bin/bash) failed`).
-    """
-    if not shutil.which("bash"):
-        return False
-    try:
-        return subprocess.run(["bash", "-c", "exit 0"], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-BASH_RUNS = _bash_runs()
+#: Kept as a name because the board tests read it; `_resolve_bash` above is
+#: now the single probe. The old one asked `bash -c "exit 0"` through PATH,
+#: which on Windows is the WSL stub: it answered 1, so the board tests skipped,
+#: and -- in the tests that assert a NON-zero exit -- a stub that fails without
+#: running anything would have made the assertion pass with the guard never
+#: executed. `_resolve_bash` demands a specific exit code back, which a stub
+#: cannot produce, and keeps looking until it finds a shell that can.
+BASH_RUNS = BASH is not None
 BOARD_URL = "https://github.com/users/synthetic-owner/projects/1"
 BOARD_ITEM_URL = "https://github.com/synthetic-owner/synthetic-repo/issues/1"
 # Not a credential: the step only checks this is non-empty before calling the
@@ -1169,7 +1481,7 @@ class ProjectBoardShellTests(unittest.TestCase):
         gh.chmod(0o755)
         self.argv_file = path / "argv"
         result = subprocess.run(
-            ["bash", "-e", "-c", script],
+            [BASH, "-e", "-c", script],
             capture_output=True,
             text=True,
             timeout=10,

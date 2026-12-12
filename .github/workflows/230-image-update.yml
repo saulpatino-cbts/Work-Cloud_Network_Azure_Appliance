@@ -66,20 +66,10 @@ jobs:
           CORE_OWNER: ${{ vars.CORE_OWNER }}
           CORE_REPO: ${{ vars.CORE_REPO }}
           IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
-        run: |
-          set -euo pipefail
-          # [[ =~ ]] matches the whole value; grep would match one line of a multi-line value.
-          if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ||
-                ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ||
-                "$CORE_REPO" == "." || "$CORE_REPO" == ".." ]]; then
-            echo "::error::Set CORE_OWNER/CORE_REPO to the actual upstream producer, not the client deployment repository."
-            exit 1
-          fi
-          EXPECTED_IDENTITY="https://github.com/${CORE_OWNER}/${CORE_REPO}/.github/workflows/200-build-images.yml@refs/heads/main"
-          if [[ "$IMAGE_SIGNING_IDENTITY" != "$EXPECTED_IDENTITY" ]]; then
-            echo "::error::IMAGE_SIGNING_IDENTITY must be the trusted signing workflow of the upstream producer: ${EXPECTED_IDENTITY}"
-            exit 1
-          fi
+        # One shared guard — scripts/ci/validate_core_source.sh — so that no two
+        # workflows can hold patterns that drift apart (board AWS ARCH-17).
+        # Reads the checkout above.
+        run: bash scripts/ci/validate_core_source.sh
 
       - name: Take the manifest from the dispatch payload
         if: github.event_name == 'repository_dispatch'

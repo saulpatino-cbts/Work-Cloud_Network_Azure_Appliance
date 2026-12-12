@@ -31,6 +31,11 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      # The upstream-source guard below is a file in this repository, so the
+      # job has to have the repository before it can run it.
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
       - name: Check required GitHub Secrets
         env:
           # Map each secret to an env var so we can test for empty values.
@@ -175,24 +180,19 @@ jobs:
           check_secret "AZURE_SUBSCRIPTION_ID" "$AZURE_SUBSCRIPTION_ID"
 
           # T-117: enforce exactly what 230 · Image Update enforces, so a
-          # configuration that passes this preflight cannot fail there. The
-          # identity is built from CORE_OWNER/CORE_REPO at runtime — only the
-          # core ↔ appliance contract's own constants (the 200-build-images
-          # workflow file and its default branch) are fixed. Any other branch,
-          # workflow file, owner or repository is wrong: renaming the core
-          # repository, that workflow file or its default branch changes the
-          # Sigstore identity and silently breaks verification everywhere.
-          # [[ =~ ]] matches the whole value; grep would match one line of a
-          # multi-line value.
-          if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ||
-                ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ||
-                "$CORE_REPO" == "." || "$CORE_REPO" == ".." ]]; then
-            echo "::error::Set CORE_OWNER/CORE_REPO to the actual upstream producer, not the client deployment repository."
-            FAILED=1
-          fi
-          EXPECTED_IDENTITY="https://github.com/${CORE_OWNER}/${CORE_REPO}/.github/workflows/200-build-images.yml@refs/heads/main"
-          if [[ "$IMAGE_SIGNING_IDENTITY" != "$EXPECTED_IDENTITY" ]]; then
-            echo "::error::IMAGE_SIGNING_IDENTITY must be the trusted signing workflow of the upstream producer: ${EXPECTED_IDENTITY}"
+          # configuration that passes this preflight cannot fail there. Both
+          # now call the ONE shared guard, scripts/ci/validate_core_source.sh,
+          # instead of each carrying its own copy of the pattern: the AWS
+          # appliance kept three copies and one of them fell behind (AWS
+          # ARCH-17), and this repository was asked to mirror the structural
+          # fix (issue #77). The expected identity is built inside the guard
+          # from CORE_OWNER/CORE_REPO at runtime — only the core ↔ appliance
+          # contract's own constants (the 200-build-images workflow file and
+          # its default branch) are fixed. Renaming the core repository, that
+          # workflow file or its default branch changes the Sigstore identity
+          # and silently breaks verification everywhere. Reads the checkout
+          # above; the FAILED accumulation keeps the rest of the report.
+          if ! bash scripts/ci/validate_core_source.sh; then
             FAILED=1
           fi
 

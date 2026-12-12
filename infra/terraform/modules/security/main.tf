@@ -272,15 +272,15 @@ resource "azurerm_cdn_frontdoor_firewall_policy" "platform" {
 
   # Signed off per GitHub issue #111 — the narrow, field-specific exclusion
   # set below (rather than a blanket path-based Allow) is the approved
-  # mitigation for the two known Auth.js/DefaultRuleSet 1.0 false-positive
-  # sources on the sign-in path. var.frontdoor_waf_mode defaults to
+  # mitigation for the two known Auth.js/DRS false-positive sources on the
+  # sign-in path. var.frontdoor_waf_mode defaults to
   # "Prevention"; keep monitoring FrontDoorWebApplicationFirewallLog for any
   # Block on /auth/* or /api/auth/* after each deploy.
   mode = var.frontdoor_waf_mode
 
   # Auth.js v5 Server Actions POST to /auth/signin with a Next-Action header
-  # and text/plain body — both of which trigger OWASP anomaly scoring rules in
-  # DefaultRuleSet 1.0. The OAuth callback arrives at /api/auth/callback/* with
+  # and text/plain body — both of which trigger OWASP anomaly scoring rules.
+  # The OAuth callback arrives at /api/auth/callback/* with
   # long JWT-like ?code= and ?state= params that trigger SQLI rules.
   #
   # A prior version of this policy used a blanket "Allow" custom rule on all
@@ -300,9 +300,19 @@ resource "azurerm_cdn_frontdoor_firewall_policy" "platform" {
   # sign-in POST body ever trips a rule in Prevention mode, the fix is a
   # narrowly-scoped managed_rule.override on the specific rule_id that fires —
   # not a reintroduction of the broad path-based Allow rule.
+  # The rule set identifiers are Microsoft-published values that nothing here
+  # resolves before apply — see the AZURE ARCH-26 note in locals.tf for why
+  # they live there with their citations, and why no plan-time lookup exists.
+  #
+  # `action` is the rule set action: on DRS 2.x it is what happens once the
+  # anomaly score reaches 5, not what happens on each rule match (azurerm
+  # `managed_rule.action`: "The action to perform for all default rule set
+  # rules when the managed rule is matched or when the anomaly score is 5 or
+  # greater depending on which version of the default rule set you are
+  # using"). Block is the same intent this policy has always had.
   managed_rule {
-    type    = "DefaultRuleSet"
-    version = "1.0"
+    type    = local.frontdoor_default_rule_set.type
+    version = local.frontdoor_default_rule_set.version
     action  = "Block"
 
     exclusion {

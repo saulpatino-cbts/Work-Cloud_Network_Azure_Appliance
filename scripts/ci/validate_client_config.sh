@@ -23,12 +23,16 @@ required() {
 # (CORE_OWNER / CORE_REPO) and are resolved at runtime, never baked in here.
 CORE_SIGNING_WORKFLOW_FILE=200-build-images.yml
 CORE_SIGNING_REF=refs/heads/main
-CORE_OWNER_PATTERN='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$'
-CORE_REPO_PATTERN='^[A-Za-z0-9_.-]+$'
-core_signing_identity() {
-  printf 'https://github.com/%s/%s/.github/workflows/%s@%s' \
-    "$1" "$2" "$CORE_SIGNING_WORKFLOW_FILE" "$CORE_SIGNING_REF"
-}
+# The owner/repository patterns and the expected-identity string used to be
+# written out here as well. They are not any more: this file held a fourth
+# copy of a rule that three other places also carried, and copies drift --
+# which is exactly how the sibling appliance ended up with two guards on the
+# same value that disagreed (AWS ARCH-17, mirrored here as issue #77).
+# scripts/ci/validate_core_source.sh is now the only place that decides
+# anything about CORE_OWNER, CORE_REPO or IMAGE_SIGNING_IDENTITY, and
+# scripts/ci/test_workflow_regressions.py fails the build if a fifth copy
+# appears anywhere in a workflow or a shell script.
+CORE_SOURCE_GUARD="$(dirname "${BASH_SOURCE[0]}")/validate_core_source.sh"
 uuid() {
   required "$1"
   [[ "${!1}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
@@ -62,26 +66,29 @@ if [[ "$MODE" == refresh || "$MODE" == deploy ]]; then
   required IMAGE_SIGNING_IDENTITY
   # T-117: the identity must be the exact core build-workflow ref that
   # 230 · Image Update derives, not merely something of that shape on some
-  # branch. Owner and repository are recovered from the supplied identity and
-  # the identity is re-rendered from them: only a value this appliance could
-  # also have built from a valid CORE_OWNER / CORE_REPO pair survives.
-  signing_rest="${IMAGE_SIGNING_IDENTITY#https://github.com/}"
-  signing_pair="${signing_rest%%/.github/*}"
-  signing_owner="${signing_pair%%/*}"
-  signing_repo="${signing_pair#*/}"
-  [[ "$signing_owner" =~ $CORE_OWNER_PATTERN && "$signing_repo" =~ $CORE_REPO_PATTERN &&
-     "$signing_repo" != . && "$signing_repo" != .. &&
-     "$IMAGE_SIGNING_IDENTITY" == "$(core_signing_identity "$signing_owner" "$signing_repo")" ]] ||
-    fail "IMAGE_SIGNING_IDENTITY must be the upstream core's ${CORE_SIGNING_WORKFLOW_FILE} workflow on ${CORE_SIGNING_REF}, and nothing else."
-  # The identity and the repository coordinates must not disagree. Only the
-  # workflows that supply CORE_OWNER / CORE_REPO can be held to this; the rest
-  # are already pinned to the exact form above.
+  # branch. The rule is not restated here -- the shared guard decides it.
+  #
+  # 210, 220, 350 and 360 call this script without CORE_OWNER / CORE_REPO, so
+  # when the coordinates are absent they are recovered from the supplied
+  # identity and handed to the guard, which re-renders the identity from them
+  # and compares. Only a value this appliance could also have built from a
+  # valid pair survives -- the same property the inline version had, decided
+  # in one place instead of two.
   if [[ -n "${CORE_OWNER:-}" || -n "${CORE_REPO:-}" ]]; then
     required CORE_OWNER
     required CORE_REPO
-    [[ "$IMAGE_SIGNING_IDENTITY" == "$(core_signing_identity "$CORE_OWNER" "$CORE_REPO")" ]] ||
-      fail "IMAGE_SIGNING_IDENTITY does not name the CORE_OWNER/CORE_REPO upstream producer."
+    guard_owner="$CORE_OWNER"
+    guard_repo="$CORE_REPO"
+  else
+    signing_rest="${IMAGE_SIGNING_IDENTITY#https://github.com/}"
+    signing_pair="${signing_rest%%/.github/*}"
+    guard_owner="${signing_pair%%/*}"
+    guard_repo="${signing_pair#*/}"
   fi
+  CORE_OWNER="$guard_owner" CORE_REPO="$guard_repo" \
+    IMAGE_SIGNING_IDENTITY="$IMAGE_SIGNING_IDENTITY" \
+    bash "$CORE_SOURCE_GUARD" ||
+    fail "IMAGE_SIGNING_IDENTITY must be the upstream core's ${CORE_SIGNING_WORKFLOW_FILE} workflow on ${CORE_SIGNING_REF} for the CORE_OWNER/CORE_REPO upstream producer, and nothing else."
 fi
 if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
   printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -se '

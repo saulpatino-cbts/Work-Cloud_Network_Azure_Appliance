@@ -20,7 +20,7 @@ variable "name_prefix" {
 }
 
 variable "frontdoor_waf_mode" {
-  description = "Azure Front Door WAF policy mode. Signed off as 'Prevention' per GitHub issue #111 — the /auth/* exclusion set (QueryStringArgNames for OAuth callback params, RequestHeaderNames for the Auth.js Next-Action header) is the approved mitigation for the DefaultRuleSet 1.0 false positives on the sign-in path."
+  description = "Azure Front Door WAF policy mode. Signed off as 'Prevention' per GitHub issue #111 — the /auth/* exclusion set (QueryStringArgNames for OAuth callback params, RequestHeaderNames for the Auth.js Next-Action header) is the approved mitigation for the Default Rule Set false positives on the sign-in path. The rule set type and version themselves are pinned, with their Microsoft Learn citations, in locals.tf."
   type        = string
   default     = "Prevention"
 
