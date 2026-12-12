@@ -108,6 +108,23 @@ in front of it. The appliance is configured so that no such route exists:
   compute module's defaults. The compute module also refuses the pairs Azure rejects: an
   Internal virtual IP with public network access `Enabled`, and an Internal virtual IP without
   an `infrastructure_subnet_id`.
+- **Pinning those values is necessary and not sufficient**, so the same guard pins the chain
+  that makes them mean something. Each of these leaves all five literals above intact and
+  still reopens or unprotects the origin, and each now fails the build: a second
+  `azurerm_container_app_environment` anywhere in the tree (resources are discovered, not
+  listed); the security module dropping `var.frontdoor_private_link_enabled`, so the roots'
+  `true` decides nothing; a literal `mode = "Detection"` in the WAF policy, so the roots'
+  `"Prevention"` decides nothing; deleting the `azurerm_cdn_frontdoor_security_policy`,
+  narrowing its `patterns_to_match`, or dropping the azurefd.net endpoint domain from its
+  association, any of which leaves a `Prevention` policy associated with nothing; and an
+  `az containerapp` command in any workflow or shell script that re-opens public ingress
+  after Terraform closed it — a class no assertion that reads Terraform can see.
+- `scripts/ci/test_container_apps_private_origin_mutations.py` is why those are believed. It
+  copies the tree, applies exactly one mutation, and requires the guard to fail **through the
+  named assertion** — a mutation caught by the wrong test is not evidence. It also requires an
+  untouched copy to pass, so no case is green because the harness read nothing, and requires
+  the legitimate `az keyvault update --public-network-access Enabled` firewall lease in
+  `210-deploy` to stay unflagged, so the guard is not one that fires on correct code.
 - That guard is **a required step of `300-validate`, and cannot be switched off in the usual
   ways**, and nor can any other guard in `scripts/ci/`.
   `scripts/ci/test_guard_wiring_contract.py` fails the build if any `scripts/ci/test_*` file

@@ -11,6 +11,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Confirmed the Front Door origin is unbypassable, and hardened the guard that keeps it
+  that way ([#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83),
+  the Azure half of
+  [AWS #82](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/82) /
+  [AWS PR #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/124)).**
+  The AWS appliance closed its equivalent exposure with a generated secret origin header and a
+  fixed ALB `403`. Azure does not need one: both workload roots give the Container Apps
+  environment an **Internal** virtual IP with public network access `Disabled`
+  (`infra/terraform/environments/{dev,prod}/workload/main.tf` lines 86–87), which Microsoft
+  documents as a property of the resource rather than a flippable setting, and Front Door
+  reaches the web app over Private Link. No origin-verify header was introduced, so the core's
+  logging allow-list
+  ([#91](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/91)) is
+  not engaged by this change.
+  The control was already guarded. The guard could be walked around, and now cannot be:
+  1. **Five mutations were confirmed to pass the previous guard** before anything was written
+     against them. `scripts/ci/test_container_apps_private_origin.py` now also pins that the
+     tree declares exactly one Container Apps environment (discovered, not listed); that the
+     Front Door origin's `private_link` block still reads
+     `var.frontdoor_private_link_enabled` and still targets the environment; that the WAF
+     policy's `mode` still reads `var.frontdoor_waf_mode` rather than a literal; and that the
+     `azurerm_cdn_frontdoor_security_policy` still associates that policy with the azurefd.net
+     endpoint domain on `/*`. A `Prevention` policy associated with nothing enforces nothing.
+  2. **Out-of-band re-opening is now a finding.** No workflow or shell script may run an
+     `az containerapp` command that re-enables public ingress (`--public-network-access
+     Enabled`, `--ingress external`, `--internal-only false`, `--type external`) after
+     Terraform has closed it. Commands are read as logical lines, so the backslash-wrapped
+     form this repository writes is covered. The deliberate `az keyvault update
+     --public-network-access Enabled` firewall lease in `210-deploy` is a different resource
+     and stays allowed.
+  3. **The guard is mutation-tested.** New
+     `scripts/ci/test_container_apps_private_origin_mutations.py` injects 18 mutations into a
+     copy of the tree — including the four classes that defeated the first AWS guard — and
+     requires each to fail through the assertion that claims to catch it, plus two cases that
+     must still pass. Wired into `300-validate` as its own step; `300-validate` is a
+     shared-numbered workflow, so the sibling's step list has moved.
+
+  **Not verified:** no Azure subscription is wired up, so nothing here was planned or applied
+  and no request was ever refused by a live Front Door, WAF or Container Apps environment.
+  This is a static read of the Terraform plus offline guards, not live proof.
+
 ### Fixed
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#31](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/31),
