@@ -263,6 +263,7 @@ jobs:
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
         run: |
           [ -n "$TF_VAR_local_admin_password" ] || unset TF_VAR_local_admin_password
           if [ -z "$DOCKERHUB_NAMESPACE" ]; then
@@ -317,6 +318,7 @@ jobs:
           AWS_MCP_ENDPOINT=$(optional_var "${{ vars.CNA_AWS_MCP_ENDPOINT }}")
           AWS_MCP_TRANSPORT=$(optional_var "${{ vars.CNA_AWS_MCP_TRANSPORT }}")
           DRAWIO_MCP_URL=$(optional_var "${{ vars.CNA_DRAWIO_MCP_URL }}")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
           FOUNDRY_PROJECT_ENDPOINT=$(optional_var "${{ vars.FOUNDRY_PROJECT_ENDPOINT }}")
           FOUNDRY_RECOMMENDATION_AGENT_ID=$(optional_var "${{ vars.FOUNDRY_RECOMMENDATION_AGENT_ID }}")
 
@@ -333,6 +335,7 @@ jobs:
             -var="aws_mcp_endpoint=${AWS_MCP_ENDPOINT}" \
             -var="aws_mcp_transport=${AWS_MCP_TRANSPORT:-streamable-http}" \
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
             -var="foundry_recommendation_agent_id=${FOUNDRY_RECOMMENDATION_AGENT_ID}" \
             -var="github_owner=${{ github.repository_owner }}" \

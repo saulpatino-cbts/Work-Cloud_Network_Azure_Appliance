@@ -27,6 +27,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-vacuous against the pre-fix tree: four failures for the unconditioned bootstrap, three
   for the tenant-wide discovery script, and one each for an injected unconditioned `Owner`
   assignment, an expression-named role, and an allow-list that drops a role Terraform assigns.
+- **Azure Monitor alerting, which this appliance had none of** (issue
+  [#80](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/80),
+  mirroring the sibling's AWS ARCH-08 /
+  [AWS #119](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/119)).
+  The audit the issue asked for found none of the three AWS defect shapes here, for one
+  reason: the observability module declared no alert, no action group and no dashboard at
+  all. It shipped diagnostic settings and virtual-network flow logs, which record, and
+  nothing that tells a person. `modules/observability/alerts.tf` now declares an
+  `azurerm_monitor_action_group` and seven `azurerm_monitor_metric_alert` rules —
+  PostgreSQL CPU, storage and availability, Front Door 5XX rate and origin health, and a
+  restart-count alert for each container app — and both workload roots pass the four
+  target ids and the recipient. This is declared configuration: nothing has been applied,
+  so no alert has fired and no delivery has been observed.
+- **`CNA_ALARM_NOTIFICATION_EMAIL`**, the deploy-time repository variable carrying the
+  recipient, named identically to the sibling appliance's so the two are configured the
+  same way. It is wired on *every* workload plan path — both in `210-deploy` and in
+  `350-drift-dev` and `360-drift-prod` — because wiring deploy alone would make every
+  drift run report the address as a change. The default is empty on purpose: the action
+  group is created and every alert points at it either way, so an appliance a customer
+  deploys without an address still applies and still raises alerts, it just delivers none.
+  It must be a role or distribution address; an individual's would be personal data in the
+  CI log and in the plan.
+- **`scripts/ci/test_alarm_delivery.py`** (37 tests), wired into `300-validate`. Ported
+  from the sibling's guard of the same name: the lexer, the `local` / ternary resolution
+  and the reachability evaluator are reused, the resource types, the metric table and the
+  pinned module arguments are Azure's. It fails the build if any alert has no action or an
+  action that can resolve to null or an empty collection, if any alert or the action group
+  is unreachable under a workload root's own defaults, if a root stops passing one of the
+  pinned arguments or passes a literal where a module output belongs, if the receiver
+  becomes a literal address, if an alert's metric namespace, name, aggregation or operator
+  drifts from the table read off the Microsoft metric references on 2026-12-12, or if any
+  of the four workload plan paths stops passing the address. An expression outside its
+  grammar is reported as `CANNOT RESOLVE OFFLINE` and fails; it never passes quietly.
+- **`scripts/ci/test_database_tier_network.py`** (29 tests), wired into `300-validate`
+  (issue [#78](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/78),
+  mirroring
+  [AWS #115](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/115)).
+  It keeps the two techniques of the AWS guard — resolve a value arriving through a
+  variable to that variable's declared default, and report what cannot be resolved offline
+  instead of passing it — and pins Azure's shapes: the database NSG is attached to the
+  database subnet, no Allow rule on it reaches `Internet`, `*`, `0.0.0.0/0`, `::/0` or the
+  `0.0.0.0/1` + `128.0.0.0/1` split, the deny exists below Azure's own 65001 default, the
+  two allows Microsoft documents exist at priorities that beat the deny, no route table is
+  associated with the database subnet, no rule admits the database tier to the
+  private-endpoint subnet, and the private endpoint set matches a table that records the
+  consumer of each.
 - **`scripts/ci/test_workload_root_parity.py`**, wired into `300-validate`, fails CI on the
   two shapes fixed below: a workload root that passes `diagnostic_targets` to the
   `observability` module without `manage_diagnostic_settings` (always wrong — the targets
@@ -156,6 +202,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   widened scope, and the two are mutually exclusive. `README.md` now documents the script, its
   arguments and what the client is being asked to grant, which it did not before. Nothing was
   run against a live tenant.
+- **The database tier had an open path to the internet** (issue
+  [#78](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/78),
+  mirroring
+  [AWS #115](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/115)).
+  The `-nsg-db` network security group carried inbound rules only. An Azure NSG ships with
+  `AllowInternetOutBound` at priority 65001, so a subnet with no outbound rule of its own has
+  an open path — the opposite of an AWS security group, where deleting the egress rule
+  closes the tier. Both platform roots now declare three outbound rules on that NSG,
+  byte-identically: Allow Tcp/5432 within the database subnet, Allow Tcp/443 to the `Storage`
+  service tag, and Deny to `Internet` at priority 400.
+
+  The sibling's conclusion did not transfer and was not assumed to. AWS removed the database
+  egress rule entirely, on the ground that a managed instance is not a client of anything.
+  Microsoft states the opposite for Azure Database for PostgreSQL flexible server with
+  virtual network integration: "High availability and other features [...] require the
+  ability to send and receive traffic to destination port 5432 within the [...] subnet where
+  [it] is deployed and to Azure Storage for log archival. If you create NSGs to deny traffic
+  flow to or from your [server] within the subnet where it's deployed, make sure to allow
+  traffic to destination port 5432 within the subnet, and also to Storage, by using the
+  service tag Storage as a destination. [...] The required destination TCP port for Storage
+  is 443."
+  ([concepts-networking-private](https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-networking-private);
+  the 65001 default is in
+  [network-security-groups-overview](https://learn.microsoft.com/azure/virtual-network/network-security-groups-overview).
+  Both read 2026-12-12.) The two allows are therefore load-bearing, and the guard pins them
+  as firmly as it pins the deny.
+
+  The capability list the issue asked for was worked before anything was closed. Microsoft
+  Entra authentication is not enabled (`modules/database` declares an administrator login and
+  password and no Entra administrator); there is no customer-managed key; log export is
+  service-side rather than a client of this subnet; and the server's `azure.extensions`
+  allowlist is `uuid-ossp,pgcrypto`, so neither `azure_storage` nor `pg_azure_storage` is in
+  use. Each is recorded as a deliberate exception rather than opened speculatively —
+  enabling Entra authentication later needs an outbound allow to the `AzureActiveDirectory`
+  service tag, per the same page. The database subnet keeps no route table, because Microsoft
+  documents a catch-all route to a network virtual appliance on it as unsupported and able to
+  break high availability.
+
+  The private endpoint set was audited for consumers in the same pass (the ARCH-09 half of
+  the issue). All three have one, so none was removed and a `terraform apply` of this change
+  destroys no endpoint: `-pep-blob` serves both container apps' blob access, `-pep-kv` serves
+  every Key Vault secret reference the container apps environment resolves, and `-pep-aif`
+  serves the Foundry calls in `saas` mode and is already gated on `foundry_account_id`, so it
+  is not created in `byo-api` where it would have no consumer. The three AI private DNS zones
+  (`cognitiveservices`, `openai`, `services.ai`) stay unconditional in `byo-api` even though
+  nothing resolves them there; that was a recorded decision before this change and is left
+  alone, noted here rather than silently altered.
+
+  Declared configuration only: nothing has been applied, so none of this describes an
+  observed change in traffic.
 - **Workload diagnostic settings were declared and never created** (board AZURE ARCH-02).
   Both workload roots passed eight diagnostic targets — Front Door, the Container Apps
   environment, the web and api apps, Key Vault, the storage account, PostgreSQL and, when

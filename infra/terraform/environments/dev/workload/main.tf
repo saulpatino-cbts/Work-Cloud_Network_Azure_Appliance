@@ -388,6 +388,19 @@ module "observability" {
   # Without this argument the module's own default (false) wins and every target
   # above is silently dropped, whatever the deploy inputs say — Azure ARCH-02.
   manage_diagnostic_settings = var.manage_diagnostic_settings
+
+  # Issue #80, mirroring AWS ARCH-08. Every alert the module declares is gated
+  # on one of these target ids, so a root that does not pass them gets an action
+  # group and nothing pointing at it. They are passed here, not defaulted in the
+  # module, because the module is also used by the platform root, which owns
+  # none of these resources. scripts/ci/test_alarm_delivery.py fails the build
+  # if either workload root stops passing any of them.
+  enable_alerts                     = true
+  alert_notification_email          = var.alarm_notification_email
+  alert_target_postgres_server_id   = module.database.server_id
+  alert_target_frontdoor_profile_id = module.security.frontdoor_profile_id
+  alert_target_container_app_web_id = module.compute.web_id
+  alert_target_container_app_api_id = module.compute.api_id
 }
 
 
