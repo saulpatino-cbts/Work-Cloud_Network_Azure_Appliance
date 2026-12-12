@@ -98,6 +98,18 @@ jobs:
         # workflow suite above. It needs the same PyYAML the step before
         # installed, and it imports that suite's bash probe.
         run: python3 scripts/ci/test_no_secrets_on_command_lines.py
+      - name: Guard wiring contract (issues #87, #90)
+        # Asserts every scripts/ci/test_* guard still has a real invocation
+        # here, in a step that can still fail the build, and that the job
+        # holding it is not itself neutralized.
+        #
+        # It does NOT protect itself: delete this step and nothing checks
+        # wiring any more, because nothing else in the tree does. What its
+        # self-reference catches is the narrower case where this file
+        # survives and some OTHER guard loses its step. Keep this step.
+        #
+        # Placed after the PyYAML install above, which it needs.
+        run: python3 scripts/ci/test_guard_wiring_contract.py
 
   terraform:
     name: Terraform fmt + validate
