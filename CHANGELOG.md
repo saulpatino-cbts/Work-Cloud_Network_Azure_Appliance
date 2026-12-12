@@ -11,7 +11,160 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Notified
+- The preflight and CI-guard work below edits `100-validate-prereqs.yml` and
+  `300-validate.yml` and adds two `scripts/ci/` guards, which `CLAUDE.md` makes
+  shared surface. Sibling notifications are open and on the CNA Total Workboard:
+  [AWS appliance #130](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/130)
+  — which carries a **confirmed** matching defect, an `::error::` on the AWS deploy-write
+  policy check with no `exit 1`, so that workflow passes while reporting that
+  `terraform apply` will be denied — and
+  [core #224](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/224),
+  notification only. Nothing in this change touches contract items 1–5.
+
+### Fixed
+- **Workflow `100` warned forever about a role the bootstrap grants to nobody** (issue
+  [#47](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/47),
+  AZURE ARCH-04). The Azure access check looked for **User Access Administrator** at
+  subscription scope and warned when it was absent.
+  `scripts/Initialize-CnaGitHubSecrets.ps1` grants that role to no identity — it says so in
+  a comment, and it actively removes any left over from an older run — so every correctly
+  bootstrapped client saw a permanent false warning, which trains an operator to ignore the
+  preflight. The check is gone. In its place, `100` now states the identity model it is
+  testing and tests both halves of it:
+  - The **shared** identity. `100` carries no `environment:` key, so GitHub resolves the
+    repository-level `AZURE_CLIENT_ID` secret, which the bootstrap sets to the
+    "CNA Assessment Tool - Main" service principal and grants exactly one subscription-scope
+    role, `Contributor`. A missing `Contributor` is now **fatal**: it previously printed an
+    `::error::` annotation and fell through with no `exit 1`, so the step reported a failure
+    and passed. Workflow `000` creates the Terraform state resource group, storage account
+    and container as this identity and cannot do any of it without that role.
+  - The **deploy** identity, which nothing checked before and which is the one that actually
+    runs Terraform. `210`'s plan and apply carry an `environment:` key and so resolve the
+    environment-scoped `AZURE_CLIENT_ID` (the Dev or Prod service principal), whose roles
+    the bootstrap grants at the workload resource group, with
+    `Role Based Access Control Administrator` in place of User Access Administrator. `100`
+    cannot read an environment-scoped secret, so it cannot name that principal; it checks
+    the scope instead — that the role exists on `rg-cna-<env>-<region_short>` at all. A
+    resource group that does not exist is an environment nobody has bootstrapped yet, and
+    is reported as a warning, since the bootstrap handles one environment per run.
+  Both failures and the provider check now share one `exit` at the end of the step, so an
+  operator sees every problem in a single run. Role semantics were read off the Microsoft
+  built-in roles reference on 2026-12-12 rather than recalled: `Contributor` excludes
+  `Microsoft.Authorization/*/Write` and `/Delete` but not the reads, so it can run
+  `az role assignment list`; `Role Based Access Control Administrator` carries
+  `roleAssignments/write` and `/delete` and nothing else of `Microsoft.Authorization/*`,
+  which is why the bootstrap prefers it.
+- **The preflight's role lookups no longer depend on Microsoft Graph, which they have no
+  permission for.** An independent review of the fix above caught the defect it would
+  otherwise have introduced: the existing lookup used `az role assignment list --assignee
+  <app id>`, which resolves the assignee through Microsoft Graph, and
+  `Initialize-CnaGitHubSecrets.ps1` states that the deploy pipeline "has no Graph
+  app-management rights" and grants it no Graph permission at all. That lookup therefore
+  returns nothing whether or not the role is assigned — harmless while it only printed a
+  warning, and a hard false failure the moment it became fatal. Microsoft documents the
+  remedy: `--assignee-object-id` "to bypass Microsoft Graph query in case the logged-in
+  account has no permission", with `--fill-principal-name false` for the form that "does
+  not query Microsoft Graph"
+  (<https://learn.microsoft.com/cli/azure/role/assignment>, checked 2026-12-12). So the
+  bootstrap now publishes each deploy principal's **object id** —
+  `AZURE_SHARED_PRINCIPAL_OBJECT_ID`, and `AZURE_DEV_PRINCIPAL_OBJECT_ID` /
+  `AZURE_PROD_PRINCIPAL_OBJECT_ID` for whichever environment the run targets — as GitHub
+  *variables* (an object id is a directory identifier, not a credential), and `100` reads
+  them. Every lookup is by object id and identity-scoped, which also means the deploy
+  identity's resource-group check now tests the principal rather than merely the scope.
+  A variable still at `"none"` means the client has not re-run the bootstrap since this
+  existed: that is reported as **unverified**, never as a failure, because the install may
+  be perfect. `scripts/ci/test_prereq_role_checks.py` fails the build on a bare
+  `--assignee`, on a missing `--fill-principal-name false`, on a variable `100` reads that
+  the bootstrap never writes, and on an unpublished object id being treated as a failure.
+
+  > **Before your first deploy after this change:** re-run
+  > `scripts/Initialize-CnaGitHubSecrets.ps1` once per environment. Until you do, workflow
+  > `100` reports the role checks as unverified rather than green. A client bootstrapped
+  > before the least-privilege refactor — subscription Contributor on the environment
+  > identity, no `Role Based Access Control Administrator` on the workload resource group —
+  > will see that check fail once the object ids are published, which is correct: that
+  > client cannot run `210` apply until the bootstrap is re-run.
+- **`manage_diagnostic_settings` was advertised as a switch that nothing turned** (issue
+  [#85](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/85)).
+  Read against the tree, the Terraform half of the report does not hold and the workflow
+  half does. `modules/observability` is the only module that declares the variable and it
+  does act on it: `local.managed_diagnostic_targets` gates
+  `azurerm_monitor_diagnostic_setting.target` — the repository's only one — and
+  `time_sleep.diagnostic_settle`, and all four roots declare the variable and pass it. That
+  chain has worked since the bootstrap commit, so the variable is kept, not removed. What
+  was genuinely inert sat one layer up: `210-deploy`'s `policy-gates` job exported the ALZ
+  detection decision as a job output that **no job read**, `210` never exports
+  `TF_VAR_manage_diagnostic_settings`, and so `ALZ_DIAGNOSTICS_MANAGE` — which every
+  variable description named as the way to turn diagnostics on — reached nothing. The
+  non-wiring is deliberate: the detection runs as the deploy identity, which cannot read a
+  management-group-scoped ALZ policy assignment and therefore false-negatives, which would
+  re-enable Terraform-managed diagnostics exactly where they must stand down. So the dead
+  job output is removed, the detection step is labelled advisory-only in `210` and in
+  `scripts/ci/detect_alz_diagnostic_policies.sh`, and the five variable descriptions now
+  say the truth: the only way to turn diagnostics on is to export
+  `TF_VAR_manage_diagnostic_settings=true` on that root's plan and apply steps. The
+  platform roots' reasoning for the `false` default — a governed ALZ `setByPolicy-*`
+  DeployIfNotExists assignment owns diagnostics, and managing our own races its
+  remediation — is unchanged and carried into the new wording. The independent review
+  found that the first pass had corrected only the text an agent reads: the detection
+  script's two `::warning::` annotations and its step-summary "Override" row, and
+  `README.md`'s variable table, all still told the operator that
+  `ALZ_DIAGNOSTICS_MANAGE=true` makes Terraform manage diagnostics. Those four are
+  corrected too, and the guard that missed them was rewritten (below).
+
 ### Added
+- **`scripts/ci/test_prereq_role_checks.py`**, wired into `300-validate`, compares the two
+  files that issue #47 shows were never compared. It parses every
+  `az role assignment list` in `100-validate-prereqs.yml` (joining backslash continuations
+  and expanding plain shell assignments, so a scope built from `WORKLOAD_SCOPE="..."` is
+  read rather than silently dropped) and every `New-DeployServicePrincipal` grant in the
+  bootstrap, then asserts: every role checked at subscription scope is one the bootstrap
+  grants the shared identity there; every role checked at a workload resource-group scope
+  is one it grants the deploy identity there; `100` checks at least one role in each scope;
+  User Access Administrator is checked nowhere; every `::error::` about a role assignment
+  sets `ACCESS_FAILED=1` on the next line, per annotation rather than once per file; every
+  scope is classifiable offline; and every role display name is spelled as Azure spells it,
+  since `az role assignment list --role` matches the display name and a misspelling returns
+  nothing and reads as "not assigned"; no lookup uses a Graph-dependent bare `--assignee`;
+  every lookup passes `--fill-principal-name false`; an unpublished object id is reported
+  as unverified rather than failed; the bootstrap writes every object-id variable the
+  workflow reads; and the workflow's `rg-<name>-` derivation still matches the bootstrap's.
+  Mutation-proved against **twelve** injected regressions, each caught, each followed by a
+  clean re-run: re-adding the UAA check, reverting to `--assignee`, dropping
+  `--fill-principal-name false`, failing instead of reporting unverified, downgrading the
+  fatal branch to a warning, dropping `ACCESS_FAILED` from the exit condition, deleting the
+  resource-group check, checking `Owner` there instead, misspelling a role name, making a
+  scope unreadable offline, drifting the resource-group prefix from the bootstrap's, and
+  stopping the bootstrap publishing an object id the workflow reads.
+- **`scripts/ci/test_diagnostic_settings_wiring.py`**, wired into `300-validate`, is the
+  guard issue #85 asked for and the one that would have caught what was actually broken. It
+  asserts that every module declaring `manage_diagnostic_settings` both reads it and
+  declares an `azurerm_monitor_diagnostic_setting` for it to gate; that
+  `local.managed_diagnostic_targets` stays conditional on the flag and that the resource
+  iterates the gated map rather than `var.diagnostic_targets`; that every root declaring the
+  variable passes it on; that no workflow exposes a `manage_diagnostic_settings` job output
+  nothing reads; and that no file presents `ALZ_DIAGNOSTICS_MANAGE` as a way to set the
+  Terraform input while no workflow exports `TF_VAR_manage_diagnostic_settings`. Each
+  assertion is preceded by a discovery check, because all of them pass on an empty file set.
+
+  The last of those assertions was rewritten after the independent review broke it in one
+  attempt. Its first version matched two literal strings — the pre-fix wording of the five
+  variable descriptions — so the same falsehood in new words passed, and three such claims
+  were live in the change set at the time. It now works per **sentence** (these
+  descriptions are single very long lines, so a disclaimer at one end was excusing a false
+  claim at the other), searches `README.md` and `CLAUDE.md` as well as the Terraform,
+  workflows and the detection script, and **fails** rather than `skipTest`s when a workflow
+  starts exporting `TF_VAR_manage_diagnostic_settings` — a skip still exits 0, which would
+  have let the misleading wording return under a green `300-validate`. The job-output scan
+  now resolves `needs.<job>` per workflow file rather than across all of them.
+  Mutation-proved against **nine** injected regressions, each caught, each followed by a
+  clean re-run: an ungated target map, a root that stops passing the flag, the dead job
+  output restored, the old wording restored, the variable renamed out of the only module
+  that declares it, a reworded false claim in a variable description, the same in the
+  detection script's operator warning, the same in `README.md`, and the
+  `TF_VAR_manage_diagnostic_settings` export that used to silence the whole assertion.
 - **`scripts/ci/test_frontdoor_viewer_header_strip.py`** (33 tests), wired into
   `300-validate` as its own step. It asserts that some `azurerm_cdn_frontdoor_rule`
   deletes both `X-Azure-SocketIP` and `X-Azure-ClientIP` from inbound requests, that

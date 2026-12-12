@@ -87,7 +87,7 @@ variable "ai_mode" {
 }
 
 variable "manage_diagnostic_settings" {
-  description = "Whether Terraform manages per-resource diagnostic settings. Defaults FALSE: on an Azure Landing Zone the DeployIfNotExists policy ('setByPolicy-*') already owns diagnostics, and managing our own races the policy's remediation (azurerm 'already exists / needs import'). Set true (TF_VAR_manage_diagnostic_settings / ALZ_DIAGNOSTICS_MANAGE) only on a non-governed subscription, or to dual-ship to a different workspace and accept the create-race."
+  description = "Whether Terraform manages per-resource diagnostic settings. Defaults FALSE: on an Azure Landing Zone the DeployIfNotExists policy ('setByPolicy-*') already owns diagnostics, and managing our own races the policy's remediation (azurerm 'already exists / needs import'). The only way to turn it on is to export TF_VAR_manage_diagnostic_settings=true on this root's plan and apply steps in 210-deploy. The ALZ_DIAGNOSTICS_MANAGE repository variable does NOT reach this input: 210's ALZ detection is advisory only, because it runs as the deploy identity, which cannot read the management-group-scoped policy assignment and so false-negatives. Turn it on only on a non-governed subscription, or to dual-ship to a different workspace and accept the create-race."
   type        = bool
   default     = false
 }

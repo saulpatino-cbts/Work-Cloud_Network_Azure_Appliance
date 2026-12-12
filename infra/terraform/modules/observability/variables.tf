@@ -37,7 +37,7 @@ variable "diagnostic_targets" {
 }
 
 variable "manage_diagnostic_settings" {
-  description = "Whether Terraform manages per-resource diagnostic settings. Defaults FALSE: let an ALZ DeployIfNotExists policy own diagnostics (avoids the azurerm create-race with the policy's 'setByPolicy-*' setting). Set true only on a non-governed subscription, or to dual-ship to a separate workspace."
+  description = "Whether Terraform manages per-resource diagnostic settings. False drops every entry of diagnostic_targets, so azurerm_monitor_diagnostic_setting.target creates nothing and time_sleep.diagnostic_settle has no targets to wait for. Defaults FALSE: let an ALZ DeployIfNotExists policy own diagnostics (avoids the azurerm create-race with the policy's 'setByPolicy-*' setting). Every root passes var.manage_diagnostic_settings here and no workflow overrides that variable, so the effective value is the root default unless an operator exports TF_VAR_manage_diagnostic_settings. Set true only on a non-governed subscription, or to dual-ship to a separate workspace."
   type        = bool
   default     = false
 }

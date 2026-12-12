@@ -153,8 +153,11 @@ jobs:
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      manage_diagnostic_settings: ${{ steps.alz_diag.outputs.manage_diagnostic_settings }}
+    # No job outputs. This job used to export the ALZ diagnostics detection as
+    # `manage_diagnostic_settings`, and no downstream job ever consumed it —
+    # the wiring is deliberately absent, for the reason given above the
+    # "Terraform plan (platform)" step. An output nothing reads reads like a
+    # switch that works, so it is gone (issue #85).
     defaults:
       run:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
@@ -423,10 +426,13 @@ jobs:
           cat "$GATE"
 
       # Pre-flight: detect an Azure Landing Zone DeployIfNotExists diagnostic-
-      # settings policy governing this subscription. On a governed ALZ the policy
-      # ships diagnostics centrally; our module dual-ships uniquely-named settings
-      # with a stabilization delay. This step records the decision so a future
-      # environment can stand our settings down entirely if ever required.
+      # settings policy governing this subscription, and say so in the step
+      # summary. ADVISORY ONLY — this step changes nothing about the deploy. Its
+      # decision is not exported and no job reads it, because the detection runs
+      # as the deploy service principal, which cannot read a management-group-
+      # scoped ALZ policy assignment and therefore false-negatives; see the
+      # comment above "Terraform plan (platform)". Terraform's own behaviour is
+      # decided solely by var.manage_diagnostic_settings, whose default is false.
       - name: Detect ALZ diagnostic-settings governance
         id: alz_diag
         env:

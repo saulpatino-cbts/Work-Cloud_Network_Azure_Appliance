@@ -71,6 +71,10 @@ jobs:
         run: python3 scripts/ci/test_workload_root_parity.py
       - name: Least-privilege RBAC guard
         run: python3 scripts/ci/test_least_privilege_rbac.py
+      - name: Prerequisite role-check guard (issue #47)
+        run: python3 scripts/ci/test_prereq_role_checks.py
+      - name: Diagnostic settings wiring guard (issue #85)
+        run: python3 scripts/ci/test_diagnostic_settings_wiring.py
       - name: Alert delivery and reachability guard (issue #80)
         run: python3 scripts/ci/test_alarm_delivery.py
       - name: Database tier egress and private endpoint guard (issue #78)
