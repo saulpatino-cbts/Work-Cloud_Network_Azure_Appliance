@@ -34,8 +34,11 @@ DEPLOY path only.** On the teardown path Terraform plans a real `delete`, and
 the object is destroyed.
 
 What that means here. `refuse_destructive_plan.py` runs on the two saved plans
-in `210-deploy` (platform and workload) and nowhere else; `330-teardown` runs
-`terraform destroy` and this guard never sees that plan. So:
+in `210-deploy` (platform and workload) and nowhere else. `330-teardown` runs
+NO Terraform at all — it deletes the whole resource group with
+`az group delete` (issue #94), which destroys the object whether or not it is
+still in state, and is above every Terraform resource-level protection. There
+is no teardown plan for this guard to see, in either sense. So:
 
 * `test_protected_type_forget_allowed` below is correct — a `forget` on the
   deploy path must not be refused — but it is NOT evidence that a `removed`
@@ -158,10 +161,12 @@ def removed_block_findings(sources):
                 "comment beside it stating that the protection covers the "
                 "deploy path only. On Terraform v1.17.2 the same address plans "
                 "as `forget` under `terraform plan` and as `delete` under "
-                "`terraform plan -destroy`, and 330-teardown runs the latter, "
-                "where refuse_destructive_plan.py never sees it. Say so beside "
-                "the block (mention `330-teardown`, `plan -destroy`, "
-                '"deploy path only" or "does not protect a teardown").'
+                "`terraform plan -destroy`; and 330-teardown is worse than "
+                "either, deleting the whole resource group with "
+                "`az group delete`, which no Terraform protection survives. "
+                "Say so beside the block (mention `330-teardown`, "
+                '`plan -destroy`, "deploy path only" or "does not protect a '
+                'teardown").'
             )
     return findings
 
@@ -212,8 +217,9 @@ class DestructivePlanTests(unittest.TestCase):
         # This is NOT evidence that the object is safe. Reproduced on Terraform
         # v1.17.2 against a hand-written state, the same address plans as
         # ["forget"] under `terraform plan` and ["delete"] under
-        # `terraform plan -destroy` — and 330-teardown runs the latter, which
-        # this guard never sees. The module docstring has the full table; the
+        # `terraform plan -destroy`; and 330-teardown does not plan at all —
+        # it deletes the resource group (issue #94), taking the object with it
+        # whatever state says. The module docstring has the full table; the
         # comment here previously said only "the object leaves state and
         # survives", which read as a promise the block does not make.
         for address, resource_type in (

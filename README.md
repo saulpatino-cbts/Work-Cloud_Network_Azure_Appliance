@@ -67,7 +67,7 @@ Three documents plus the board; everything long-form is in the core's Wiki.
 ├── 230-image-update.yml        Picks up new core images: auto-deploys dev, opens the prod request
 ├── 300-validate.yml            CI for this repository: secrets scan, docs guard, terraform fmt/validate
 ├── 320-publish-portal.yml      Publish an engagement's client portal to Azure Blob Storage
-├── 330-teardown.yml            Destroy an environment (typed confirmation required)
+├── 330-teardown.yml            Delete an environment's resource group with `az group delete` (typed confirmation, reviewed inventory)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
 ├── 360-drift-prod.yml          Drift detection for prod (manual until prod exists)
 └── 380-project-board.yml       Adds new issues and PRs to the shared project board (inert until core R-012; see the `PROJECT_BOARD_TOKEN` row under Secrets)
@@ -478,6 +478,13 @@ An environment that has never been deployed is never touched by `230`.
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
+  It runs **no Terraform**: the preflight job lists every resource in the target
+  resource group into the run summary and digests that list, then
+  `az group delete` removes the group only if it still matches the digest the
+  approver saw. A resource-group delete is above `prevent_destroy` and every
+  other Terraform resource-level protection, so that inventory, not a plan, is
+  what a reviewer reads. The job succeeds only when the group is observably
+  gone, never on the deletion request merely being accepted.
 - **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage.
 
 ---

@@ -55,18 +55,35 @@ env:
   # Bind dispatch inputs to env so no run: block interpolates them into shell.
   ENVIRONMENT: ${{ github.event.inputs.environment }}
   CONFIRM: ${{ github.event.inputs.confirm }}
+  # Resource types whose deletion destroys DATA rather than compute. The
+  # inventory below calls them out separately so an approver reading the run
+  # summary sees the database, the vault, the state-bearing storage and the AI
+  # accounts as a named list rather than finding them in a table of thirty
+  # rows. Declared here, never at the call site, so one edit covers every job.
+  STATEFUL_RESOURCE_TYPE_PATTERN: "Microsoft.DBforPostgreSQL/|Microsoft.Storage/storageAccounts|Microsoft.KeyVault/vaults|Microsoft.CognitiveServices/accounts|Microsoft.DocumentDB/|Microsoft.RecoveryServices/"
+  # How the workflow waits for an asynchronous resource-group deletion to reach
+  # a terminal state. 90 polls of 30s = 45 minutes, inside the job timeout.
+  RG_DELETE_POLL_INTERVAL_SECONDS: "30"
+  RG_DELETE_TIMEOUT_SECONDS: "2700"
 
 concurrency:
   group: azure-environment-${{ inputs.environment }}
   cancel-in-progress: false
 
 jobs:
-  # ── Safety gate ──────────────────────────────────────────────────────────────
+  # ── Safety gate and deletion inventory ────────────────────────────────────────
+  # This job finishes BEFORE the deletion job's environment gate opens, so the
+  # resource list it writes to the run summary is already on screen when a
+  # reviewer is asked to approve the delete. It reads; it deletes nothing.
   preflight:
-    name: Preflight safety check
+    name: Preflight safety check and deletion inventory
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    outputs:
+      workload_rg: ${{ steps.names.outputs.workload_rg }}
+      inventory_digest: ${{ steps.inventory.outputs.inventory_digest }}
+      resource_count: ${{ steps.inventory.outputs.resource_count }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
       - name: Validate client target before cloud login
@@ -93,17 +110,114 @@ jobs:
             exit 1
           fi
 
-  # ── Terraform destroy ────────────────────────────────────────────────────────
-  terraform-destroy:
-    name: "terraform destroy (${{ github.event.inputs.environment }})"
+      # The workload resource-group name is derived HERE and nowhere else, and
+      # every later job reads this output. The sibling appliance's teardown
+      # carried a second, hand-written copy of the same fact and it drifted
+      # (AWS #134): one derivation cannot disagree with itself.
+      - name: Derive workload resource group name
+        id: names
+        env:
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+          INPUT_REGION_SHORT: ${{ github.event.inputs.region_short }}
+          TFSTATE_RG: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+        run: |
+          RS="${INPUT_REGION_SHORT:-$REGION_SHORT}"
+          if [[ -n "$TFSTATE_RG" && "$TFSTATE_RG" == *-tfstate ]]; then
+            WORKLOAD_RG="${TFSTATE_RG%-tfstate}"
+          elif [[ -n "$RS" ]]; then
+            WORKLOAD_RG="rg-cna-${ENVIRONMENT}-${RS}"
+          else
+            echo "::error::AZURE_REGION_SHORT is required to derive workload resource group name."
+            exit 1
+          fi
+          echo "workload_rg=${WORKLOAD_RG}" >> "$GITHUB_OUTPUT"
+
+      - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Read-only. The deletion job verifies the subscription before it deletes
+      # anything and both jobs authenticate with the same credentials, so this
+      # listing is of the same subscription the delete will act on.
+      - name: Inventory every resource the teardown will delete
+        id: inventory
+        env:
+          WORKLOAD_RG: ${{ steps.names.outputs.workload_rg }}
+        run: |
+          set -euo pipefail
+          RG="${WORKLOAD_RG}"
+          INVENTORY=""
+          if [[ "$(az group exists --name "$RG")" == "false" ]]; then
+            echo "Resource group $RG does not exist — there is nothing to delete."
+          else
+            # Sorted so the digest depends on the SET of resources and not on
+            # the order the API happened to return them in.
+            INVENTORY="$(az resource list --resource-group "$RG" \
+              --query "[].[type,name]" -o tsv | LC_ALL=C sort)"
+          fi
+          COUNT="$(printf '%s' "$INVENTORY" | grep -c . || true)"
+          # The digest is what the deletion job re-checks immediately before it
+          # deletes, so that what runs is what a human reviewed.
+          DIGEST="$(printf '%s\n' "$INVENTORY" | sha256sum | cut -d' ' -f1)"
+          STATEFUL="$(printf '%s\n' "$INVENTORY" | grep -E "$STATEFUL_RESOURCE_TYPE_PATTERN" || true)"
+          {
+            echo "## Teardown inventory — \`$RG\` ($ENVIRONMENT)"
+            echo ""
+            echo "This teardown runs \`az group delete\`, not Terraform. It removes"
+            echo "**every** resource listed below, including any resource Terraform"
+            echo "never knew about. Terraform resource-level protections"
+            echo "(\`prevent_destroy\`, \`removed\` blocks) do not apply on this path."
+            echo ""
+            echo "**$COUNT resource(s).** Reviewed inventory digest: \`$DIGEST\`"
+            echo ""
+            if [[ -n "$STATEFUL" ]]; then
+              echo "### Data-bearing resources in this deletion"
+              echo ""
+              while IFS=$'\t' read -r TYPE NAME; do
+                if [[ -n "$TYPE" ]]; then
+                  echo "- \`$NAME\` (\`$TYPE\`)"
+                fi
+              done <<< "$STATEFUL"
+              echo ""
+            fi
+            if [[ "$COUNT" == "0" ]]; then
+              echo "_No resources found._"
+            else
+              echo "| Resource type | Name |"
+              echo "|---|---|"
+              while IFS=$'\t' read -r TYPE NAME; do
+                if [[ -n "$TYPE" ]]; then
+                  echo "| \`$TYPE\` | \`$NAME\` |"
+                fi
+              done <<< "$INVENTORY"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Inventoried $COUNT resource(s) in $RG; digest $DIGEST."
+          {
+            echo "inventory_digest=$DIGEST"
+            echo "resource_count=$COUNT"
+          } >> "$GITHUB_OUTPUT"
+
+  # ── Delete the workload resource group ────────────────────────────────────────
+  # TERRAFORM IS NOT IN THIS PATH. The teardown is `az group delete`, which
+  # removes the resource group and everything in it, including resources
+  # Terraform never managed. A resource-group delete sits ABOVE every
+  # Terraform resource-level protection, so `prevent_destroy` and a `removed`
+  # block's `lifecycle { destroy = false }` are bypassed, not honoured (#94).
+  # This job was named `terraform destroy` until #94; the name alone made two
+  # readers, one of them the author of #94, look for a plan gate that has
+  # never existed here. What stands in for a plan is the preflight job's
+  # inventory, re-checked below in the same step as the delete.
+  delete-resource-group:
+    name: "az group delete — workload resource group (${{ github.event.inputs.environment }})"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: preflight
     # Prod teardown destroys every resource in the environment, so it runs under
     # the human-gated `hub` environment (required reviewers); dev runs under dev.
     environment: ${{ github.event.inputs.environment == 'prod' && 'hub' || github.event.inputs.environment }}
-    outputs:
-      workload_rg: ${{ steps.names.outputs.workload_rg }}
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
@@ -133,37 +247,60 @@ jobs:
             exit 1
           fi
 
-      - name: Derive workload resource group name
-        id: names
+      - name: Re-check the reviewed inventory, then delete the resource group
         env:
-          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
-          INPUT_REGION_SHORT: ${{ github.event.inputs.region_short }}
-          TFSTATE_RG: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+          WORKLOAD_RG: ${{ needs.preflight.outputs.workload_rg }}
+          APPROVED_DIGEST: ${{ needs.preflight.outputs.inventory_digest }}
+          APPROVED_COUNT: ${{ needs.preflight.outputs.resource_count }}
         run: |
-          RS="${INPUT_REGION_SHORT:-$REGION_SHORT}"
-          if [[ -n "$TFSTATE_RG" && "$TFSTATE_RG" == *-tfstate ]]; then
-            WORKLOAD_RG="${TFSTATE_RG%-tfstate}"
-          elif [[ -n "$RS" ]]; then
-            WORKLOAD_RG="rg-cna-${ENVIRONMENT}-${RS}"
-          else
-            echo "::error::AZURE_REGION_SHORT is required to derive workload resource group name."
+          set -euo pipefail
+          RG="${WORKLOAD_RG}"
+          if [[ -z "$RG" ]]; then
+            echo "::error::No workload resource group name from the preflight job."
             exit 1
           fi
-          echo "workload_rg=${WORKLOAD_RG}" >> "$GITHUB_OUTPUT"
-
-      - name: Delete workload resource group and wait before clearing state
-        env:
-          WORKLOAD_RG: ${{ steps.names.outputs.workload_rg }}
-        run: |
-          RG="${WORKLOAD_RG}"
-          if [[ "$(az group exists --name "$RG")" == false ]]; then
+          if [[ "$(az group exists --name "$RG")" == "false" ]]; then
             echo "Resource group $RG does not exist — nothing to delete."
             exit 0
           fi
-          echo "Deleting resource group $RG asynchronously..."
+
+          # What is deleted must be what the approver saw. The inventory is
+          # re-listed here, in the same step as the delete, so there is no
+          # window between the check and the deletion. A mismatch means the
+          # group changed after the summary was written, and the operator
+          # re-runs 330 to get a fresh list reviewed.
+          INVENTORY="$(az resource list --resource-group "$RG" \
+            --query "[].[type,name]" -o tsv | LC_ALL=C sort)"
+          DIGEST="$(printf '%s\n' "$INVENTORY" | sha256sum | cut -d' ' -f1)"
+          if [[ -z "$APPROVED_DIGEST" ]]; then
+            echo "::error::No reviewed inventory digest from the preflight job; refusing to delete $RG unreviewed."
+            exit 1
+          fi
+          if [[ "$DIGEST" != "$APPROVED_DIGEST" ]]; then
+            echo "::error::$RG no longer matches the reviewed inventory (approved $APPROVED_DIGEST over $APPROVED_COUNT resource(s), now $DIGEST). Refusing to delete resources nobody reviewed. Re-run workflow 330 to produce a fresh inventory."
+            echo "Resources found now:"
+            printf '%s\n' "$INVENTORY"
+            exit 1
+          fi
+          echo "Inventory matches the reviewed digest $DIGEST ($APPROVED_COUNT resource(s))."
+
+          echo "Deleting resource group $RG..."
           az group delete --name "$RG" --yes --no-wait
-          az group wait --name "$RG" --deleted --interval 30 --timeout 2700
-          echo "Workload resource group deletion completed; state may now be cleared."
+          # `--no-wait` returns as soon as the REQUEST is accepted, which says
+          # nothing about whether the deletion succeeded; that is the whole of
+          # issue #94 item 3. Poll to a terminal state, and do not treat the
+          # poller's own exit status as the success criterion either: the job
+          # succeeds only when the group is observably gone.
+          if ! az group wait --name "$RG" --deleted \
+            --interval "$RG_DELETE_POLL_INTERVAL_SECONDS" \
+            --timeout "$RG_DELETE_TIMEOUT_SECONDS"; then
+            echo "::warning::az group wait returned non-zero for $RG; checking the group directly."
+          fi
+          if [[ "$(az group exists --name "$RG")" != "false" ]]; then
+            echo "::error::$RG still exists after ${RG_DELETE_TIMEOUT_SECONDS}s. The deletion did not complete; Terraform state has NOT been cleared. Check resource locks and any resource that refuses deletion, then re-run."
+            exit 1
+          fi
+          echo "Resource group $RG is gone; state may now be cleared."
 
       - name: Clear Terraform state blobs (platform + workload)
         env:
@@ -197,7 +334,7 @@ jobs:
     name: "Remove drifted resources (${{ github.event.inputs.environment }})"
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: terraform-destroy
+    needs: delete-resource-group
     # Prod drift deletion is human-gated under `hub`; dev runs under dev.
     environment: ${{ github.event.inputs.environment == 'prod' && 'hub' || github.event.inputs.environment }}
     # Cleanup failures stay visible and block optional backend deletion.
@@ -245,7 +382,7 @@ jobs:
   # AIServices accounts soft-delete on RG deletion and keep their name reserved
   # (subscription+region scoped), so the next deploy 409s with
   # "FlagMustBeSetForRestore" unless the tombstone is purged. The provider-level
-  # purge_soft_delete_on_destroy only fires on `terraform destroy`; the
+  # purge_soft_delete_on_destroy only fires on a `terraform destroy`; the
   # `az group delete` path above bypasses it, so this job is the backstop that
   # infra/terraform/**/providers.tf refers to.
   #
@@ -256,7 +393,7 @@ jobs:
     name: "Purge soft-deleted AI accounts (${{ github.event.inputs.environment }})"
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: terraform-destroy
+    needs: [preflight, delete-resource-group]
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     # Workload deletion already completed; missing purge rights must stay visible.
     steps:
@@ -268,14 +405,16 @@ jobs:
 
       - name: Wait for RG deletion, then purge
         run: |
-          RG="${{ needs.terraform-destroy.outputs.workload_rg }}"
+          RG="${{ needs.preflight.outputs.workload_rg }}"
           if [[ -z "$RG" ]]; then
             echo "::warning::Workload RG name unavailable — skipping purge backstop."
             exit 0
           fi
 
           # Accounts only enter the soft-deleted list once the async
-          # `az group delete --no-wait` above actually finishes.
+          # `az group delete --no-wait` above actually finishes. The delete job
+          # already waits for that and fails if the group survives; this second
+          # wait is this job's own precondition, not a substitute for it.
           echo "Waiting for resource group $RG deletion to complete..."
           for i in $(seq 1 90); do
             if [[ "$(az group exists --name "$RG")" == "false" ]]; then
@@ -342,11 +481,54 @@ jobs:
             exit 1
           fi
 
+      # The same rule as the workload group: nothing is deleted before the run
+      # summary says what is in it (issue #94). This group normally holds the
+      # state storage account alone, but it is a resource group like any other
+      # and a `--yes` delete takes whatever else has been put in it.
+      - name: Inventory the state backend resource group
+        id: backend_inventory
+        env:
+          VAR_TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+        run: |
+          set -euo pipefail
+          RG="$VAR_TFSTATE_RESOURCE_GROUP"
+          if [[ -z "$RG" ]]; then
+            echo "::error::TFSTATE_RESOURCE_GROUP is not set; refusing to delete an unnamed resource group."
+            exit 1
+          fi
+          INVENTORY=""
+          if [[ "$(az group exists --name "$RG")" == "false" ]]; then
+            echo "Resource group $RG does not exist."
+          else
+            INVENTORY="$(az resource list --resource-group "$RG" \
+              --query "[].[type,name]" -o tsv | LC_ALL=C sort)"
+          fi
+          COUNT="$(printf '%s' "$INVENTORY" | grep -c . || true)"
+          {
+            echo "## State backend teardown inventory — \`$RG\`"
+            echo ""
+            echo "**$COUNT resource(s).** All Terraform state in them is permanently lost."
+            echo ""
+            if [[ "$COUNT" == "0" ]]; then
+              echo "_No resources found._"
+            else
+              echo "| Resource type | Name |"
+              echo "|---|---|"
+              while IFS=$'\t' read -r TYPE NAME; do
+                if [[ -n "$TYPE" ]]; then
+                  echo "| \`$TYPE\` | \`$NAME\` |"
+                fi
+              done <<< "$INVENTORY"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Inventoried $COUNT resource(s) in $RG."
+
       - name: Delete Terraform state backend resources
         env:
           VAR_TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
           VAR_TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
         run: |
+          set -euo pipefail
           echo "WARNING: Deleting Terraform state backend RG. All state will be permanently lost."
           TF_STATE_RG="$VAR_TFSTATE_RESOURCE_GROUP"
 
@@ -355,8 +537,15 @@ jobs:
             --resource-group "${TF_STATE_RG}" \
             --yes --output none
 
+          # No `--no-wait` here, so this call blocks; the check below is what
+          # makes "the group is gone" the success criterion rather than "the
+          # request was accepted" (issue #94 item 3).
           az group delete \
             --name "${TF_STATE_RG}" \
             --yes --output none
 
+          if [[ "$(az group exists --name "${TF_STATE_RG}")" != "false" ]]; then
+            echo "::error::${TF_STATE_RG} still exists after az group delete returned. The deletion did not complete."
+            exit 1
+          fi
           echo "State backend RG deletion completed. Run 000-bootstrap-backend only for an approved rebuild."

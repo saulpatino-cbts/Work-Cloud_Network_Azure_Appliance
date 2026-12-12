@@ -704,7 +704,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
         block = workflow.split("      - name: Wait for RG deletion, then purge\n        run: |\n", 1)[1]
         script = textwrap.dedent(block.split("\n  #", 1)[0]).replace(
-            "${{ needs.terraform-destroy.outputs.workload_rg }}", "rg-synthetic"
+            "${{ needs.preflight.outputs.workload_rg }}", "rg-synthetic"
         )
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as directory:
@@ -2581,6 +2581,510 @@ class RollbackDecisionPathTests(unittest.TestCase):
         )
         self.assertIn("keep byte-identical across both", source)
         self.assertIn("latest.json", source)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Issue #94: the teardown deletes whole resource groups with the Azure CLI.
+#
+# `330-teardown` had a job NAMED `terraform destroy (<env>)` that ran
+# `az group delete --name "$RG" --yes --no-wait` and no Terraform at all. Three
+# separate defences were missing and each is pinned below:
+#
+#   1. The name. A reviewer who reads "terraform destroy" looks for a plan
+#      gate. The author of #94 did exactly that and filed an issue against a
+#      mechanism this repository has never had.
+#   2. The review. A resource-group delete has no plan, so nothing enumerated
+#      what was about to go. The replacement is an inventory written to the run
+#      summary by a job that finishes BEFORE the deletion job's environment
+#      gate opens, digested, and re-checked inside the deleting step.
+#   3. The result. `--no-wait` returns when the REQUEST is accepted, so the
+#      step went green whether or not the deletion happened. Success must mean
+#      the group is observably gone.
+#
+# WHAT THESE TESTS DO NOT PROVE: nothing about a real run. No teardown has
+# been dispatched, no Azure API called. The shell bodies below are executed
+# against a mock `az`, which proves the control flow and nothing about how the
+# Azure CLI or ARM behaves.
+
+TEARDOWN_WORKFLOW = "330-teardown.yml"
+
+#: A tool a job name may claim, and what actually running it looks like in a
+#: step body. Keyed on a word that appears in the job id or display name.
+#: `uses:` counts too -- an action can be the thing that runs the tool.
+JOB_NAME_TOOL_CLAIMS = {
+    "terraform": re.compile(r"(?<![\w./-])terraform\s+[a-z]"),
+    "cosign": re.compile(r"(?<![\w./-])cosign\s+[a-z]"),
+    "docker": re.compile(r"(?<![\w./-])docker\s+[a-z]"),
+    "az group delete": re.compile(r"(?<![\w./-])az\s+group\s+delete\b"),
+}
+
+#: Every whole-resource-group deletion in this repository. Anchored at the
+#: start of a command so that a comment explaining the path, and an `echo`
+#: telling the operator what the path is, are not read as deletions -- the
+#: first draft of this guard reported the inventory step itself.
+AZ_GROUP_DELETE = re.compile(
+    r"(?:^|[;&|(]\s*)[ \t]*az[ \t]+group[ \t]+delete\b", re.MULTILINE
+)
+#: The asynchronous form: the command returns on request acceptance.
+NO_WAIT_FLAG = re.compile(r"--no-wait\b")
+#: Polling the long-running operation towards a terminal state.
+AZ_GROUP_WAIT = re.compile(r"(?<![\w./-])az\s+group\s+wait\b[^\n]*--deleted")
+#: Reading the group's existence back, which is the only terminal FACT here.
+AZ_GROUP_EXISTS = re.compile(r"(?<![\w./-])az\s+group\s+exists\b")
+#: An enumeration of what a delete will take.
+AZ_RESOURCE_LIST = re.compile(r"(?<![\w./-])az\s+resource\s+list\b")
+STEP_SUMMARY = "$GITHUB_STEP_SUMMARY"
+#: The shape of "and fail if it is still there": an existence read compared
+#: against `false`, and a non-zero exit within the branch that opens. Both
+#: halves matter -- a comparison whose branch only warns leaves the run green.
+SURVIVING_GROUP_IS_A_FAILURE = re.compile(
+    r"az\s+group\s+exists[^\n]*!=\s*\"?false[^\n]*\n(?:[^\n]*\n){0,3}?[ \t]*exit 1",
+    re.MULTILINE,
+)
+
+
+def shell_commands(body):
+    """A run body with its comment lines removed.
+
+    A comment that NAMES a dangerous command is documentation, and an `echo`
+    that prints the command name is a message to the operator. Neither runs
+    anything, and reading either as an execution is how a sweep ends up
+    reporting the step that writes the inventory.
+    """
+    return "\n".join(
+        line for line in body.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def parsed_workflow(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+def job_steps(job):
+    return job.get("steps") or []
+
+
+def job_text(job):
+    """Everything a job executes or invokes, as one string."""
+    parts = []
+    for step in job_steps(job):
+        if "run" in step:
+            parts.append(shell_commands(step["run"]))
+        if "uses" in step:
+            parts.append(step["uses"])
+    return "\n".join(parts)
+
+
+def needs_of(job):
+    needs = job.get("needs") or []
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def upstream_closure(jobs, job_id):
+    """Every job that must finish before `job_id` starts."""
+    seen, frontier = set(), list(needs_of(jobs[job_id]))
+    while frontier:
+        current = frontier.pop()
+        if current in seen or current not in jobs:
+            continue
+        seen.add(current)
+        frontier.extend(needs_of(jobs[current]))
+    return seen
+
+
+def steps_with(workflow_name, pattern):
+    """(job id, step index, step) for every step whose run body matches."""
+    workflow = parsed_workflow(workflow_name)
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        for index, step in enumerate(job_steps(job)):
+            if "run" in step and pattern.search(shell_commands(step["run"])):
+                yield job_id, index, step
+
+
+def all_workflow_names():
+    return sorted(path.name for path in WORKFLOWS.glob("*.y*ml"))
+
+
+class JobNamesTellTheTruthTests(unittest.TestCase):
+    """A job must not be named for a tool it does not run (issue #94 item 1)."""
+
+    def claims_in(self, job_id, job):
+        label = f"{job_id} {job.get('name') or ''}".lower()
+        return [tool for tool in JOB_NAME_TOOL_CLAIMS if tool in label]
+
+    def test_no_job_is_named_for_a_tool_it_does_not_run(self):
+        findings = []
+        for name in all_workflow_names():
+            workflow = parsed_workflow(name)
+            for job_id, job in (workflow.get("jobs") or {}).items():
+                body = job_text(job)
+                for tool in self.claims_in(job_id, job):
+                    if not JOB_NAME_TOOL_CLAIMS[tool].search(body):
+                        findings.append(f"{name}:{job_id} claims {tool!r}")
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_the_teardown_deletion_job_says_what_it_runs(self):
+        workflow = parsed_workflow(TEARDOWN_WORKFLOW)
+        jobs = workflow["jobs"]
+        deleting = [
+            job_id
+            for job_id, job in jobs.items()
+            if AZ_GROUP_DELETE.search(job_text(job))
+        ]
+        self.assertTrue(deleting, "no job in 330 deletes a resource group any more")
+        for job_id in deleting:
+            label = f"{job_id} {jobs[job_id].get('name') or ''}".lower()
+            self.assertNotIn(
+                "terraform",
+                label,
+                f"330's {job_id} deletes with the Azure CLI; naming it for "
+                "Terraform tells a reviewer a plan gated it (issue #94).",
+            )
+
+    def test_the_claim_detector_catches_a_job_that_names_the_wrong_tool(self):
+        # Mutation in miniature: the shape the guard must refuse.
+        liar = {"name": "terraform destroy (dev)", "steps": [{"run": "az group delete -n x --yes"}]}
+        self.assertEqual(self.claims_in("destroy", liar), ["terraform"])
+        self.assertFalse(JOB_NAME_TOOL_CLAIMS["terraform"].search(job_text(liar)))
+        honest = {"name": "terraform destroy (dev)", "steps": [{"run": "terraform destroy"}]}
+        self.assertTrue(JOB_NAME_TOOL_CLAIMS["terraform"].search(job_text(honest)))
+        # A path is not a command: `scripts/terraform destroy.sh` is not a run.
+        self.assertFalse(
+            JOB_NAME_TOOL_CLAIMS["terraform"].search("bash ./scripts/terraform destroy")
+        )
+
+
+class WholeGroupDeletionIsReviewableTests(unittest.TestCase):
+    """Issue #94 items 2 and 3, over every `az group delete` in the tree."""
+
+    def deleting_steps(self):
+        found = []
+        for name in all_workflow_names():
+            found.extend(
+                (name, job_id, index, step)
+                for job_id, index, step in steps_with(name, AZ_GROUP_DELETE)
+            )
+        return found
+
+    def test_there_is_at_least_one_whole_group_delete_to_police(self):
+        # Without this the three tests below pass vacuously the day someone
+        # moves the deletion somewhere the sweep cannot see.
+        self.assertTrue(self.deleting_steps(), "no `az group delete` found at all")
+
+    def test_every_whole_group_delete_ends_in_a_terminal_state_check(self):
+        for name, job_id, index, step in self.deleting_steps():
+            body = shell_commands(step["run"])
+            where = f"{name}:{job_id} step {index} ({step.get('name', 'unnamed')})"
+            self.assertRegex(
+                body,
+                SURVIVING_GROUP_IS_A_FAILURE,
+                f"{where}: deletes a resource group without reading back "
+                "whether it is gone AND failing when it is not. 'the request "
+                "was accepted' is not success (issue #94 item 3).",
+            )
+
+    def test_an_asynchronous_delete_also_polls_the_operation(self):
+        for name, job_id, index, step in self.deleting_steps():
+            body = shell_commands(step["run"])
+            if not NO_WAIT_FLAG.search(body):
+                continue
+            where = f"{name}:{job_id} step {index}"
+            self.assertRegex(
+                body,
+                AZ_GROUP_WAIT,
+                f"{where}: `--no-wait` with nothing polling the operation to a "
+                "terminal state (issue #94 item 3).",
+            )
+
+    def test_every_whole_group_delete_is_enumerated_before_it_runs(self):
+        for name, job_id, index, step in self.deleting_steps():
+            workflow = parsed_workflow(name)
+            jobs = workflow["jobs"]
+            earlier = []
+            for upstream in upstream_closure(jobs, job_id):
+                earlier.extend(
+                    s["run"] for s in job_steps(jobs[upstream]) if "run" in s
+                )
+            earlier.extend(
+                s["run"]
+                for position, s in enumerate(job_steps(jobs[job_id]))
+                if "run" in s and position < index
+            )
+            inventories = [
+                body
+                for body in earlier
+                if AZ_RESOURCE_LIST.search(shell_commands(body)) and STEP_SUMMARY in body
+            ]
+            self.assertTrue(
+                inventories,
+                f"{name}:{job_id} step {index} deletes a whole resource group "
+                "with nothing listing its contents into the run summary first. "
+                "An approver sees a group name, not what they are destroying "
+                "(issue #94 item 2).",
+            )
+
+
+class TeardownInventoryContractTests(unittest.TestCase):
+    """The inventory is produced where a reviewer can see it, and is binding."""
+
+    def setUp(self):
+        self.workflow = parsed_workflow(TEARDOWN_WORKFLOW)
+        self.jobs = self.workflow["jobs"]
+
+    def deleting_job_id(self):
+        for job_id, job in self.jobs.items():
+            if any(
+                AZ_GROUP_DELETE.search(step["run"])
+                for step in job_steps(job)
+                if "run" in step
+            ) and "workload" in (job.get("name") or "").lower():
+                return job_id
+        self.fail("330 has no workload resource-group deletion job")
+
+    def test_the_inventory_job_finishes_before_the_deletion_gate_opens(self):
+        # The point of the whole design: a GitHub environment approval is
+        # requested when the JOB starts, so an inventory inside the gated job
+        # is written after the approval it was meant to inform.
+        deleting = self.deleting_job_id()
+        self.assertIn("preflight", upstream_closure(self.jobs, deleting))
+        inventory_job = self.jobs["preflight"]
+        self.assertTrue(
+            any(
+                AZ_RESOURCE_LIST.search(step["run"]) and STEP_SUMMARY in step["run"]
+                for step in job_steps(inventory_job)
+                if "run" in step
+            ),
+            "preflight no longer writes the inventory the approver reads",
+        )
+        self.assertFalse(
+            any(
+                AZ_GROUP_DELETE.search(step["run"])
+                for step in job_steps(inventory_job)
+                if "run" in step
+            ),
+            "the job that produces the inventory must not also delete",
+        )
+
+    def test_the_inventory_is_published_as_outputs_the_delete_consumes(self):
+        self.assertEqual(
+            self.jobs["preflight"]["outputs"].get("inventory_digest"),
+            "${{ steps.inventory.outputs.inventory_digest }}",
+        )
+        deleting = self.jobs[self.deleting_job_id()]
+        step = next(
+            s for s in job_steps(deleting) if "run" in s and AZ_GROUP_DELETE.search(s["run"])
+        )
+        self.assertEqual(
+            step["env"].get("APPROVED_DIGEST"),
+            "${{ needs.preflight.outputs.inventory_digest }}",
+        )
+
+    def test_the_digest_is_checked_in_the_same_step_that_deletes(self):
+        # A check in an earlier step leaves a window in which the group can
+        # change. This is the Azure analogue of the sibling's "apply the saved
+        # plan, never a fresh destroy" (AWS PR #137).
+        step = next(
+            s
+            for s in job_steps(self.jobs[self.deleting_job_id()])
+            if "run" in s and AZ_GROUP_DELETE.search(s["run"])
+        )
+        body = step["run"]
+        self.assertLess(
+            body.index("$APPROVED_DIGEST"),
+            AZ_GROUP_DELETE.search(body).start(),
+            "the reviewed digest is compared after the delete, not before",
+        )
+        self.assertIn('if [[ "$DIGEST" != "$APPROVED_DIGEST" ]]; then', body)
+
+    def test_the_resource_group_name_is_derived_exactly_once(self):
+        # The sibling's teardown kept a second hand-written copy of a fact the
+        # module already declared and it drifted silently (AWS #134). One
+        # derivation cannot disagree with itself.
+        derivations = [
+            (job_id, index)
+            for job_id, index, _ in steps_with(TEARDOWN_WORKFLOW, re.compile(r"WORKLOAD_RG=\""))
+        ]
+        self.assertEqual(len(derivations), 1, derivations)
+        self.assertEqual(derivations[0][0], "preflight")
+
+    def test_no_dispatch_input_reaches_the_deleting_shell_body(self):
+        for job_id, _, step in steps_with(TEARDOWN_WORKFLOW, AZ_GROUP_DELETE):
+            self.assertNotIn("${{", step["run"], job_id)
+
+
+class TeardownDeletionBehaviourTests(unittest.TestCase):
+    """Execute the deleting step against a mock `az` and prove what it does.
+
+    NOT a live test. The mock answers the four `az` calls the step makes; it
+    says nothing about how the real CLI or ARM behaves.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = parsed_workflow(TEARDOWN_WORKFLOW)
+        cls.env = workflow["env"]
+        jobs = workflow["jobs"]
+        cls.delete_script = next(
+            step["run"]
+            for job in jobs.values()
+            for step in job_steps(job)
+            if "run" in step
+            and AZ_GROUP_DELETE.search(step["run"])
+            and "APPROVED_DIGEST" in (step.get("env") or {})
+        )
+        cls.inventory_script = next(
+            step["run"]
+            for step in job_steps(jobs["preflight"])
+            if "run" in step and AZ_RESOURCE_LIST.search(step["run"])
+        )
+
+    def digest_of(self, resources):
+        import hashlib
+
+        lines = sorted("\t".join(row) for row in resources)
+        payload = ("\n".join(lines) + "\n") if lines else "\n"
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def run_script(self, script, *, resources, exists="true", after_delete="false",
+                   wait_status=0, approved_digest=None, approved_count="0"):
+        require_bash(self)
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            state = path / "state"
+            state.write_text(exists, encoding="utf-8")
+            calls = path / "calls"
+            az = path / "az"
+            az.write_text(
+                "#!/usr/bin/env bash\n"
+                'case "$1 $2" in\n'
+                '  "group exists") cat "$MOCK_STATE" ;;\n'
+                '  "resource list") printf "%s" "$MOCK_RESOURCES" ;;\n'
+                '  "group delete") printf "delete\\n" >> "$MOCK_CALLS";'
+                ' printf "%s" "$MOCK_AFTER_DELETE" > "$MOCK_STATE" ;;\n'
+                '  "group wait") exit "$MOCK_WAIT_STATUS" ;;\n'
+                "  *) exit 99 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            summary = path / "summary.md"
+            outputs = path / "outputs.txt"
+            summary.write_text("", encoding="utf-8")
+            outputs.write_text("", encoding="utf-8")
+            listing = "".join("\t".join(row) + "\n" for row in resources)
+            result = subprocess.run(
+                [BASH, "-c", textwrap.dedent(script)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "MOCK_STATE": str(state),
+                    "MOCK_CALLS": str(calls),
+                    "MOCK_RESOURCES": listing,
+                    "MOCK_AFTER_DELETE": after_delete,
+                    "MOCK_WAIT_STATUS": str(wait_status),
+                    "WORKLOAD_RG": "rg-synthetic",
+                    "ENVIRONMENT": "dev",
+                    "APPROVED_DIGEST": (
+                        self.digest_of(resources)
+                        if approved_digest is None
+                        else approved_digest
+                    ),
+                    "APPROVED_COUNT": approved_count,
+                    "STATEFUL_RESOURCE_TYPE_PATTERN": self.env[
+                        "STATEFUL_RESOURCE_TYPE_PATTERN"
+                    ],
+                    "RG_DELETE_POLL_INTERVAL_SECONDS": self.env[
+                        "RG_DELETE_POLL_INTERVAL_SECONDS"
+                    ],
+                    "RG_DELETE_TIMEOUT_SECONDS": self.env["RG_DELETE_TIMEOUT_SECONDS"],
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "GITHUB_OUTPUT": str(outputs),
+                },
+            )
+            return (
+                result,
+                calls.read_text(encoding="utf-8") if calls.exists() else "",
+                summary.read_text(encoding="utf-8"),
+                github_output(outputs.read_text(encoding="utf-8")),
+            )
+
+    RESOURCES = [
+        ("Microsoft.App/containerApps", "ca-cna-dev-api"),
+        ("Microsoft.DBforPostgreSQL/flexibleServers", "psql-cna-dev"),
+        ("Microsoft.KeyVault/vaults", "kv-cna-dev"),
+    ]
+
+    def test_the_inventory_lists_every_resource_and_names_the_data_bearing_ones(self):
+        result, _, summary, outputs = self.run_script(
+            self.inventory_script, resources=self.RESOURCES
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for _, name in self.RESOURCES:
+            self.assertIn(name, summary)
+        self.assertIn("Data-bearing resources in this deletion", summary)
+        self.assertIn("psql-cna-dev", summary.split("Data-bearing")[1])
+        self.assertIn("kv-cna-dev", summary.split("| Resource type")[0])
+        self.assertNotIn("ca-cna-dev-api", summary.split("| Resource type")[0])
+        self.assertEqual(outputs["resource_count"], "3")
+        self.assertEqual(outputs["inventory_digest"], self.digest_of(self.RESOURCES))
+
+    def test_an_empty_group_still_produces_a_digest_and_a_zero_count(self):
+        result, _, summary, outputs = self.run_script(
+            self.inventory_script, resources=[], exists="false"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["resource_count"], "0")
+        self.assertIn("_No resources found._", summary)
+
+    def test_the_delete_runs_when_the_group_matches_what_was_reviewed(self):
+        result, calls, _, _ = self.run_script(
+            self.delete_script, resources=self.RESOURCES, approved_count="3"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, "delete\n")
+        self.assertIn("is gone", result.stdout)
+
+    def test_a_group_that_changed_since_the_review_is_refused(self):
+        result, calls, _, _ = self.run_script(
+            self.delete_script,
+            resources=self.RESOURCES + [("Microsoft.Storage/storageAccounts", "stnew")],
+            approved_digest=self.digest_of(self.RESOURCES),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no longer matches the reviewed inventory", result.stdout)
+        self.assertEqual(calls, "", "it deleted something nobody reviewed")
+
+    def test_a_missing_reviewed_digest_is_refused_rather_than_ignored(self):
+        result, calls, _, _ = self.run_script(
+            self.delete_script, resources=self.RESOURCES, approved_digest=""
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to delete", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_a_deletion_that_did_not_happen_fails_the_job(self):
+        # The defect issue #94 called the worst part: `--no-wait` reports that
+        # the REQUEST was accepted, and the run went green either way.
+        result, calls, _, _ = self.run_script(
+            self.delete_script,
+            resources=self.RESOURCES,
+            after_delete="true",
+            wait_status=1,
+        )
+        self.assertNotEqual(result.returncode, 0, "a surviving group reported success")
+        self.assertEqual(calls, "delete\n")
+        self.assertIn("still exists", result.stdout)
+
+    def test_a_group_that_is_already_gone_is_not_an_error(self):
+        result, calls, _, _ = self.run_script(
+            self.delete_script, resources=[], exists="false"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, "")
 
 
 if __name__ == "__main__":

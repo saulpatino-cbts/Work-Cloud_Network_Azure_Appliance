@@ -12,6 +12,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`330-teardown` deleted whole resource groups unreviewed, under a job named
+  for a tool it never ran
+  ([#94](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/94),
+  the Azure half of
+  [AWS #134](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/134)
+  / [AWS PR #137](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/137)).**
+  The teardown job was called `terraform destroy (<env>)` and ran
+  `az group delete --name "$RG" --yes --no-wait`. No Terraform, therefore no
+  plan, therefore nothing for a reviewer to read before an entire resource
+  group went; and the name itself told two readers — one of them the author of
+  #94 — that a plan had gated it.
+  1. **The job is now `az group delete — workload resource group (<env>)`**
+     (id `delete-resource-group`), with the reason written beside it: a
+     resource-group delete sits above `prevent_destroy` and a `removed` block's
+     `lifecycle { destroy = false }`, so Terraform's resource-level protections
+     are bypassed on this path, not honoured.
+  2. **The deletion is enumerated before it is approved.** The preflight job,
+     which finishes *before* the deletion job's environment gate opens, lists
+     every resource in the group into the run summary, names the data-bearing
+     ones separately, and publishes a SHA-256 digest of the list. An approver
+     now reads the resources, not a group name. The deleting step re-lists the
+     group and refuses on any difference from the reviewed digest — in the
+     same step as the delete, so there is no window between the check and the
+     deletion. This is the Azure analogue of the sibling's "apply the saved
+     plan, never a fresh destroy"; an inventory was chosen over converting the
+     path to a real `terraform destroy` because the teardown must also work
+     when the state is partial or gone (it clears the state blobs itself) and
+     must take resources Terraform never managed, which the drift-cleanup job
+     in this same workflow exists to prove.
+  3. **A deletion that did not happen now fails.** `--no-wait` returns when the
+     *request* is accepted. The step still starts the delete asynchronously,
+     but polls `az group wait --deleted` and then reads the group back: the job
+     succeeds only when the group is observably gone, and `az group wait`'s own
+     exit status is not the success criterion. The same read-back was added to
+     the optional state-backend deletion, which also got an inventory.
+  4. **The resource-group name is derived once**, in preflight, and consumed
+     downstream — the sibling's teardown kept a second hand-written copy of a
+     fact its module already declared and it drifted silently (AWS #134).
+  5. **A guard with negative tests.** `scripts/ci/test_workflow_regressions.py`
+     gains 19 tests: no job may be named for a tool it does not run; every
+     `az group delete` in the repository must be enumerated into the run
+     summary beforehand and must read the group back afterwards and fail if it
+     survives; `--no-wait` must be polled to a terminal state; the reviewed
+     digest must be checked in the deleting step itself. Six of them execute
+     the real shell bodies against a mock `az`. Twelve mutations were applied
+     to a throwaway clone and all twelve were caught.
+  Also corrected: `scripts/ci/test_refuse_destructive_plan.py` stated in three
+  places that `330-teardown` runs `terraform destroy` or `terraform plan
+  -destroy`. It never has in this repository. The conclusion it draws — that a
+  `removed` block does not protect anything on the teardown path — holds for a
+  stronger reason, now written down.
+  **Not verified:** no teardown has been dispatched or simulated against Azure;
+  there is no subscription wired to this checkout. Everything above is static
+  reading plus shell executed against a mock CLI.
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#31](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/31),
   mirror of
