@@ -11,6 +11,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The dispatch dialog's rollback could not reach the rollback-target resolver
+  ([#31](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/31),
+  mirror of
+  [AWS #53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)
+  fixed in
+  [AWS PR #135](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/135)).**
+  `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
+  promotion-ready release out of `.deployment-catalog/<env>/`, and
+  `scripts/ci/test_resolve_rollback_target.py` tested it — but the script only
+  ran in the `plan` job, and the `policy-gates` job, which runs first, rejected
+  a rollback whose `previous_api_image` / `previous_web_image` inputs were
+  empty. The resolver was therefore unreachable from the dispatch dialog:
+  well-tested dead code. Nothing was testing *reachability*, which is why the
+  defect survived a tested script.
+  1. **The resolver now runs in `policy-gates` too**, before the gate that used
+     to reject the run, under a condition identical to the `plan` job's. The
+     gate reads `${EFFECTIVE_*_IMAGE:-$PREVIOUS_*_IMAGE}` rather than the
+     inputs alone, so a catalog-resolved target satisfies it.
+  2. **A half-filled dialog is refused, not half-resolved.** The pre-existing
+     condition fired when *either* reference was empty, so pasting one and
+     leaving the other blank would have let the resolver overwrite the pasted
+     one. Both jobs now resolve only when **both** are empty; one without the
+     other is a hard error naming the valid forms.
+  3. **The release that is currently deployed is no longer a rollback target.**
+     The resolver reads `latest.json` and keeps only records older than the
+     running `workflow_run_id`; "roll back" to the thing already running is a
+     no-op dressed as a recovery.
+  4. **The chosen target is printed before the apply gate**, as a run-summary
+     table naming each pinned digest reference and whether it came from the
+     catalog or from the inputs. On `prod` the `policy-gates` job itself runs
+     under the `hub` environment, so its reviewer approves before that summary
+     exists; the table is read by the *apply* reviewer.
+  5. **An Azure-only second cause, found while porting.** The `plan` job set
+     `CATALOG_DIR: $GITHUB_WORKSPACE/.deployment-catalog/<env>`. A workflow
+     `env:` value is expanded by the expression evaluator, never by a shell, so
+     the resolver received those literal characters, globbed a directory that
+     does not exist and exited 1 on every record. It is
+     `${{ github.workspace }}` now — matching the AWS copy — and a new guard
+     asserts it in both jobs. The defect was unobservable before this change,
+     because `policy-gates` rejected the run before `plan` ever started.
+  6. `scripts/ci/resolve_rollback_target.py` is byte-identical with the AWS
+     appliance's copy again, as its docstring requires. Both copies hashed
+     `51bb045c4482c7292fdecbbc4cf14304ff8e0241408cee6d1ed2daa15cf34607` before
+     AWS PR #135 and
+     `920871d3e007b94b0f38b4bd2982b1a288e842c12578a2f252967685037f0a29` after
+     this change. Nothing in CI compares the two repositories; it is a human
+     step at merge time.
+- **The 210 rollback decision path was not exercised at all
+  ([#63](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/63),
+  AZURE ARCH-20, from CORE T-716; mirror of
+  [AWS #102](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/102)).**
+  A real rollback cannot be driven against Azure from CI and must not be, so
+  what is covered is the *decision*: which references a rollback resolves,
+  which it refuses, and whether the guards can be reached.
+  `scripts/ci/test_resolve_rollback_target.py` goes from 4 cases to 20, and a
+  new `RollbackDecisionPathTests` in
+  `scripts/ci/test_workflow_regressions.py` (28 cases) executes 210's two
+  image-resolution steps **as written**, under `bash`, with `jq` stubbed on
+  `PATH` — not by grepping them. Twelve mutations were applied one at a time
+  and each makes the named tests fail; three of them were found only because an
+  independent review noticed the first nine all drove the `plan` job's copy of
+  `validate_image_ref` and left the `policy-gates` copy unguarded.
+  **This proves the resolver and the guards behave; it does not prove a
+  rollback succeeds against Azure.** The execution half of `210` — Terraform,
+  the Container Apps update and the post-deploy probes — stays unexercised and
+  needs a deployed environment plus its own authorization.
+
 ### Security
 - **The secrets-on-a-command-line guard's safe-value exemption read the whole command, not
   the flag's value** (issue

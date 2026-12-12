@@ -56,6 +56,14 @@ on:
       # refused rather than half-resolved: the resolver's result takes
       # precedence over the inputs, so resolving on a half-filled dialog would
       # silently discard the reference the operator did paste.
+      #
+      # That refusal covers previous_api_image and previous_web_image only. A
+      # workflow_call rollback must pass all three previous_* references or
+      # none: passing previous_migrator_image alone satisfies the resolver's
+      # condition, and the resolver's migrator then displaces the caller's.
+      # No caller does this today (230 calls 210 in release mode only). Shared
+      # with the sibling appliance — raised there as well, not fixed
+      # unilaterally.
       deploy_mode:
         description: Deployment mode
         required: true
@@ -248,7 +256,6 @@ jobs:
 
       - name: Resolve rollback targets from release catalog
         if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
-        working-directory: ${{ github.workspace }}
         env:
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py
@@ -629,7 +636,6 @@ jobs:
       # now, which the expression evaluator does expand.
       - name: Resolve rollback targets from release catalog
         if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
-        working-directory: ${{ github.workspace }}
         env:
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py

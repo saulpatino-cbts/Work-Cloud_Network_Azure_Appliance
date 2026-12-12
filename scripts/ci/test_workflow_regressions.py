@@ -2182,37 +2182,87 @@ class RollbackDecisionPathTests(unittest.TestCase):
         self.assertEqual(outputs["api_image"], pinned("api", "c"))
 
     # --- what a rollback refuses -------------------------------------------
+    #
+    # Each case runs in BOTH jobs. An independent review of this change found
+    # that driving them through the plan job alone left the policy-gates copy
+    # of validate_image_ref unguarded: deleting its three calls, or its
+    # floating-tag branch, survived the whole suite. policy-gates is the job
+    # this change newly makes the deciding gate for a catalog-resolved
+    # reference, so it is the copy that most needs the guard.
+
+    def refused_by_both_jobs(self, **inputs):
+        for job in ("policy-gates", "plan"):
+            with self.subTest(job=job):
+                step = self.POLICY_STEP if job == "policy-gates" else self.PLAN_STEP
+                result, written, outputs = self.resolve(step, job, **inputs)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("::error::", result.stdout)
+                self.assertEqual(written, {})
+                self.assertEqual(outputs, {})
 
     def test_a_rollback_refuses_a_floating_previous_reference(self):
-        result, _, outputs = self.plan(
+        self.refused_by_both_jobs(
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=f"docker.io/{FIXTURE_NAMESPACE}/cna:api-latest",
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
         )
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("::error::", result.stdout)
-        self.assertEqual(outputs, {})
 
     def test_a_rollback_refuses_a_reference_for_the_wrong_role(self):
         # An api reference pasted into the web field would redeploy the wrong
         # container behind the right ingress name.
-        result, _, _ = self.plan(
+        self.refused_by_both_jobs(
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("api", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
         )
-        self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_a_rollback_refuses_a_reference_from_another_namespace(self):
-        result, _, _ = self.plan(
+        self.refused_by_both_jobs(
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=pinned("api", "b").replace(FIXTURE_NAMESPACE, "someone-else"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
         )
-        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_a_rollback_with_an_empty_resolved_reference_is_refused_by_both_jobs(self):
+        # The emptiness check and validate_image_ref overlap deliberately: the
+        # check names the rollback-shaped mistake, the function refuses an
+        # empty reference whatever produced it. Disabling either one alone
+        # survived the suite before this case existed.
+        self.refused_by_both_jobs(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE="",
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+
+    def test_both_jobs_validate_image_references_with_the_same_function(self):
+        # Both copies carry a "keep byte-identical" comment and nothing
+        # compared them. A relaxed copy in one job is a gate that passes a
+        # reference the other would refuse.
+        bodies = {}
+        for job, step in (
+            ("policy-gates", self.POLICY_STEP),
+            ("plan", self.PLAN_STEP),
+        ):
+            script = workflow_step(DEPLOY_WORKFLOW, job, step)["run"]
+            start = script.index("validate_image_ref() {")
+            end = script.index("\n}\n", start) + len("\n}\n")
+            bodies[job] = script[start:end]
+            for role in ("api", "web", "migrator"):
+                self.assertRegex(
+                    script,
+                    r"validate_image_ref %s " % role,
+                    "%s never validates its %s reference" % (job, role),
+                )
+        self.assertEqual(
+            bodies["policy-gates"],
+            bodies["plan"],
+            "the two copies of validate_image_ref have drifted, so one job "
+            "accepts a reference the other refuses",
+        )
 
     # --- the migrator a rollback has to find for itself --------------------
 
@@ -2276,6 +2326,16 @@ class RollbackDecisionPathTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("::error::", result.stdout)
         self.assertEqual(written, {})
+        # The rollback-shaped message, not the generic "reference is empty"
+        # that validate_image_ref would emit if the check above it were
+        # removed. Both refuse the run; only one tells an operator mid-
+        # incident which of the three dialog forms to use.
+        self.assertIn(
+            "Rollback could not determine a complete target",
+            result.stdout,
+            "the rollback emptiness check no longer names the valid forms; an "
+            "operator is left with a bare empty-reference error",
+        )
 
     def test_the_policy_gates_accept_a_rollback_the_resolver_filled_in(self):
         """Board AZURE #31 (AZURE T-110) / AWS #53 (AWS T-119).
@@ -2509,11 +2569,12 @@ class RollbackDecisionPathTests(unittest.TestCase):
                 f"${{{{ needs.plan.outputs.{role}_image }}}}",
             )
 
-    def test_the_shared_resolver_is_the_script_both_appliances_run(self):
-        # resolve_rollback_target.py is shared with the AWS appliance and its
-        # own docstring says to keep the two copies byte-identical. Nothing
-        # here can compare the repositories, so what is asserted is the
-        # marker that tells the next editor the file is shared, plus the
+    def test_the_shared_resolver_still_carries_its_byte_identity_marker(self):
+        # NOT a parity check, and it must not be read as one: nothing in this
+        # repository can see the AWS appliance's copy, so this would pass
+        # against a resolver whose logic had fully diverged. Comparing the two
+        # files is a human step at merge time. All this asserts is that the
+        # marker telling the next editor the file is shared survives, plus the
         # property the AWS review added: the running release is excluded.
         source = (ROOT / "scripts" / "ci" / "resolve_rollback_target.py").read_text(
             encoding="utf-8"
