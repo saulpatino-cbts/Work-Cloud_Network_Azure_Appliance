@@ -174,6 +174,99 @@ resource "azurerm_network_security_rule" "database_deny_other_vnet_inbound" {
   network_security_group_name = azurerm_network_security_group.database.name
 }
 
+# ─── Database tier egress (issue #78, mirroring AWS ARCH-07) ────────────────
+# An Azure NSG carries a default AllowInternetOutBound rule at priority 65001,
+# so a subnet with no outbound rule of its own has an OPEN path to the internet.
+# That is the opposite of an AWS security group, where deleting the egress rule
+# closes the tier, and it is why the AWS decision does not transfer: closing
+# this tier takes a rule, not the absence of one.
+# https://learn.microsoft.com/azure/virtual-network/network-security-groups-overview
+# ("Default security rules" -> Outbound -> AllowInternetOutBound, 65001,
+# destination Internet, Allow; read 2026-12-12)
+#
+# The AWS finding was that a managed database instance is not a client of
+# anything, so it needs no outbound rule at all. Azure Database for PostgreSQL
+# flexible server with virtual network integration IS a client of two paths,
+# and Microsoft states both:
+#
+#   "High availability and other features of Azure Database for PostgreSQL
+#    server require the ability to send and receive traffic to destination port
+#    5432 within the Azure virtual network subnet where an Azure Database for
+#    PostgreSQL flexible server is deployed and to Azure Storage for log
+#    archival. If you create NSGs to deny traffic flow to or from your Azure
+#    Database for PostgreSQL flexible server within the subnet where it's
+#    deployed, make sure to allow traffic to destination port 5432 within the
+#    subnet, and also to Storage, by using the service tag Storage as a
+#    destination. [...] The required destination TCP port for Storage is 443."
+#   https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-networking-private
+#   (read 2026-12-12)
+#
+# So the two allows below are load-bearing, not defensive: without them a
+# write-ahead-log archive or a high-availability failover fails. Everything else
+# this tier could want is not in use here and is deliberately NOT opened:
+#
+#   * Microsoft Entra authentication - not enabled. modules/database declares
+#     administrator_login / administrator_password and no Entra administrator.
+#     Turning it on later needs an outbound allow to the AzureActiveDirectory
+#     service tag, per the same page; until then the rule would be dead.
+#   * Customer-managed key - not enabled, so the server needs no Key Vault path.
+#   * Log export - the diagnostic setting on the server is service-side; the
+#     logs do not leave through this subnet.
+#   * azure_storage / pg_azure_storage - not enabled. The server's
+#     azure.extensions allowlist is "uuid-ossp,pgcrypto".
+#
+# The database subnet deliberately has NO route table association. Microsoft
+# documents that a catch-all 0.0.0.0/0 route to a network virtual appliance on
+# this subnet is unsupported and can break high availability, so the egress
+# control here is the NSG alone, not the Azure Firewall the Container Apps
+# subnet uses.
+resource "azurerm_network_security_rule" "database_to_database_postgres_outbound" {
+  name                        = "allow-db-to-db-5432"
+  priority                    = 100
+  direction                   = "Outbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_port_range           = "*"
+  destination_port_range      = "5432"
+  source_address_prefix       = azurerm_subnet.database.address_prefixes[0]
+  destination_address_prefix  = azurerm_subnet.database.address_prefixes[0]
+  resource_group_name         = azurerm_resource_group.this.name
+  network_security_group_name = azurerm_network_security_group.database.name
+}
+
+resource "azurerm_network_security_rule" "database_to_storage_outbound" {
+  name                        = "allow-db-to-storage-443"
+  priority                    = 110
+  direction                   = "Outbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_port_range           = "*"
+  destination_port_range      = "443"
+  source_address_prefix       = azurerm_subnet.database.address_prefixes[0]
+  destination_address_prefix  = "Storage"
+  resource_group_name         = azurerm_resource_group.this.name
+  network_security_group_name = azurerm_network_security_group.database.name
+}
+
+# The rule the tier was missing. "Internet" is every address outside the virtual
+# network and the service tags matched above it, so AllowVnetOutBound (65000)
+# still carries intra-VNet traffic and the two allows above still carry 5432 and
+# Storage; everything else the server might try to reach is dropped here instead
+# of being permitted by AllowInternetOutBound at 65001.
+resource "azurerm_network_security_rule" "database_deny_internet_outbound" {
+  name                        = "deny-internet-outbound"
+  priority                    = 400
+  direction                   = "Outbound"
+  access                      = "Deny"
+  protocol                    = "*"
+  source_port_range           = "*"
+  destination_port_range      = "*"
+  source_address_prefix       = azurerm_subnet.database.address_prefixes[0]
+  destination_address_prefix  = "Internet"
+  resource_group_name         = azurerm_resource_group.this.name
+  network_security_group_name = azurerm_network_security_group.database.name
+}
+
 resource "azurerm_public_ip" "firewall" {
   name                = "${local.name_prefix}-pip-afw"
   location            = azurerm_resource_group.this.location
@@ -419,4 +512,12 @@ module "observability" {
   # Stand down when an ALZ DeployIfNotExists policy already governs diagnostics
   # (the policy-gates pre-flight sets this false via TF_VAR_manage_diagnostic_settings).
   manage_diagnostic_settings = var.manage_diagnostic_settings
+
+  # Issue #80. The alerts this module declares watch the database, the Front
+  # Door profile and the container apps, all of which live in the workload
+  # state. The platform root owns none of them, so it would create an action
+  # group with nothing pointing at it - an orphan of exactly the kind the issue
+  # is about. Passed explicitly rather than left to the module default, so that
+  # standing alerts down here is a decision in the file and not an omission.
+  enable_alerts = false
 }
