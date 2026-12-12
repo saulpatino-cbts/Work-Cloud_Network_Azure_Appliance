@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`scripts/ci/test_least_privilege_rbac.py`**, wired into `300-validate`, fails CI on the two
+  shapes fixed below. It rejects any `azurerm_role_assignment` granting a role that can itself
+  create role assignments (Owner, User Access Administrator, Role Based Access Control
+  Administrator) without a `condition`; it asserts that the bootstrap sends a condition, a
+  `--condition-version "2.0"`, and clauses for **both** the create and the delete action; it
+  compares the role definition IDs in that condition against the roles the Terraform in this
+  repository actually assigns, in both directions, so adding a fifth `azurerm_role_assignment`
+  fails the build here instead of failing an apply with `AuthorizationFailed`; and it asserts
+  that the discovery script's tenant-wide enumeration sits behind an explicit switch. A role
+  named by an expression rather than a literal cannot be judged offline, so it is reported
+  rather than passed, and a deliberate case is stated with a
+  `# rbac-condition-exception(<resource name>): <reason>` comment. Every assertion was proved
+  non-vacuous against the pre-fix tree: four failures for the unconditioned bootstrap, three
+  for the tenant-wide discovery script, and one each for an injected unconditioned `Owner`
+  assignment, an expression-named role, and an allow-list that drops a role Terraform assigns.
 - **`scripts/ci/test_workload_root_parity.py`**, wired into `300-validate`, fails CI on the
   two shapes fixed below: a workload root that passes `diagnostic_targets` to the
   `observability` module without `manage_diagnostic_settings` (always wrong — the targets
@@ -25,6 +40,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing flag, and the chat deployment).
 
 ### Fixed
+- **The deploy identity's Role Based Access Control Administrator grant had no condition**
+  (board AZURE ARCH-10). `Initialize-CnaGitHubSecrets.ps1` assigned that role to each
+  environment's deploy service principal on the appliance resource group with nothing
+  constraining it. The role carries `Microsoft.Authorization/roleAssignments/write` and
+  `/delete`, so unconditioned it could grant any role — Owner included — to any principal in
+  that resource group: a path from deploy rights to ownership of the RG. The assignment now
+  carries Microsoft's "constrain roles" ABAC condition, condition version 2.0, built by a new
+  `Get-ConstrainedRoleAssignmentCondition` from a declared table
+  (`$script:CnaTerraformAssignableRoles`) holding exactly the four roles this repository's
+  Terraform assigns: Key Vault Secrets Officer (`b86a8fe4-…cd7`), Key Vault Secrets User
+  (`4633458b-…e6`), Storage Blob Data Contributor (`ba92f5b4-…fe`) and Cognitive Services User
+  (`a97b65f3-…08`). Both actions are constrained — the create clause reads the role id from
+  `@Request`, the delete clause from `@Resource` — because a write-only condition would still
+  let the identity delete any role assignment in scope. `New-DeployServicePrincipal` now takes
+  a `-RoleConditions` map and treats a live assignment as current only when it carries the
+  expected condition, so re-running the bootstrap replaces an older unconditioned assignment
+  rather than skipping it. This is declared configuration only: nothing was executed, no
+  identity was created or changed, and no condition was applied to a live tenant. On an
+  existing environment the replacement briefly deletes and re-creates the assignment, and Azure
+  RBAC propagation means a deploy started in that window can fail and need a re-run.
+- **The discovery setup script defaulted to Reader on every subscription in the tenant** (board
+  AZURE ARCH-09). Run with no arguments, `New-CnaAssessmentServicePrincipal.ps1` enumerated
+  every enabled subscription in the signed-in tenant and granted the scanner Reader on each, so
+  an operator who supplied nothing gave the appliance read access to far more than the
+  engagement may cover. The subscription scope is now always stated: `-SubscriptionIds` names
+  the engagement's subscriptions, and the new `-AllSubscriptions` switch is the explicit opt-in
+  for the tenant-wide case, which prints the full list and passes the whole grant through one
+  `ShouldProcess` gate (so `-WhatIf` shows the list and grants nothing, `-Confirm` prompts).
+  Supplying neither is an error that names both options, rather than a silently narrowed or
+  widened scope, and the two are mutually exclusive. `README.md` now documents the script, its
+  arguments and what the client is being asked to grant, which it did not before. Nothing was
+  run against a live tenant.
 - **Workload diagnostic settings were declared and never created** (board AZURE ARCH-02).
   Both workload roots passed eight diagnostic targets — Front Door, the Container Apps
   environment, the web and api apps, Key Vault, the storage account, PostgreSQL and, when
