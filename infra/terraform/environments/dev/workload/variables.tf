@@ -322,3 +322,10 @@ variable "deploy_runner_ip" {
   default     = ""
   nullable    = false
 }
+
+variable "alarm_notification_email" {
+  description = "Address added to the Azure Monitor alert action group. Empty (the default) creates the action group and points every alert at it, but adds no receiver: a customer deployment that supplies no address still raises alerts, it just does not deliver them. Supplied through the CNA_ALARM_NOTIFICATION_EMAIL repository variable, the same name the AWS appliance uses. Must be a role or distribution address, never a person's: the value reaches CI logs and the Terraform plan."
+  type        = string
+  default     = ""
+  nullable    = false
+}

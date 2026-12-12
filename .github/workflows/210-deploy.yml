@@ -802,6 +802,7 @@ jobs:
           # region_short has no default and is used by the workload root (name_prefix).
           TF_VAR_region_short: ${{ vars.AZURE_REGION_SHORT }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
           VAR_AWS_MCP_TRANSPORT: ${{ vars.CNA_AWS_MCP_TRANSPORT }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
@@ -844,6 +845,7 @@ jobs:
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
           AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
           DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
           FOUNDRY_PROJECT_ENDPOINT=$(optional_var "$VAR_FOUNDRY_PROJECT_ENDPOINT")
           FOUNDRY_RECOMMENDATION_AGENT_ID=$(optional_var "$VAR_FOUNDRY_RECOMMENDATION_AGENT_ID")
           SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
@@ -863,6 +865,7 @@ jobs:
             -var="aws_mcp_endpoint=${AWS_MCP_ENDPOINT}" \
             -var="aws_mcp_transport=${AWS_MCP_TRANSPORT:-streamable-http}" \
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
             -var="foundry_recommendation_agent_id=${FOUNDRY_RECOMMENDATION_AGENT_ID}" \
             -var="secret_expiration_date=${SECRET_EXPIRY}"
@@ -1233,6 +1236,7 @@ jobs:
           # `terraform init` as -backend-config, not as variables.
           TF_VAR_region_short: ${{ vars.AZURE_REGION_SHORT }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
           VAR_AWS_MCP_TRANSPORT: ${{ vars.CNA_AWS_MCP_TRANSPORT }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
@@ -1275,6 +1279,7 @@ jobs:
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
           AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
           DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
           FOUNDRY_PROJECT_ENDPOINT=$(optional_var "$VAR_FOUNDRY_PROJECT_ENDPOINT")
           FOUNDRY_RECOMMENDATION_AGENT_ID=$(optional_var "$VAR_FOUNDRY_RECOMMENDATION_AGENT_ID")
           SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
@@ -1294,6 +1299,7 @@ jobs:
             -var="aws_mcp_endpoint=${AWS_MCP_ENDPOINT}" \
             -var="aws_mcp_transport=${AWS_MCP_TRANSPORT:-streamable-http}" \
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
             -var="foundry_recommendation_agent_id=${FOUNDRY_RECOMMENDATION_AGENT_ID}" \
             -var="secret_expiration_date=${SECRET_EXPIRY}"
