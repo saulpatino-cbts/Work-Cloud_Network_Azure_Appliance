@@ -65,6 +65,8 @@ jobs:
         run: bash -n scripts/ci/validate_core_source.sh
       - name: Front Door managed rule-set guard (AZURE ARCH-26 class)
         run: python3 scripts/ci/test_frontdoor_managed_rule_sets.py
+      - name: Front Door viewer client-IP header strip guard (issue #60)
+        run: python3 scripts/ci/test_frontdoor_viewer_header_strip.py
       - name: Workload root diagnostics and parity guard
         run: python3 scripts/ci/test_workload_root_parity.py
       - name: Least-privilege RBAC guard
@@ -87,6 +89,11 @@ jobs:
           pip install "pyyaml==6.0.3"
           python3 scripts/ci/test_workflow_regressions.py
           python3 scripts/ci/test_signing_identity_preflight.py
+      - name: Secrets-on-a-command-line guard (issue #62)
+        # Its own step, so a failure names this guard rather than the
+        # workflow suite above. It needs the same PyYAML the step before
+        # installed, and it imports that suite's bash probe.
+        run: python3 scripts/ci/test_no_secrets_on_command_lines.py
 
   terraform:
     name: Terraform fmt + validate

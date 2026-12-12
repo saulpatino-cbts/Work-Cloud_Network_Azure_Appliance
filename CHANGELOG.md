@@ -12,6 +12,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`scripts/ci/test_frontdoor_viewer_header_strip.py`** (33 tests), wired into
+  `300-validate` as its own step. It asserts that some `azurerm_cdn_frontdoor_rule`
+  deletes both `X-Azure-SocketIP` and `X-Azure-ClientIP` from inbound requests, that
+  nothing Appends or Overwrites either header, that no rule at or before the strip's
+  `order` stops evaluation, that **every** `azurerm_cdn_frontdoor_route` binds the rule
+  set carrying the strip, and that the two Microsoft Learn pages the Delete decision
+  rests on are still cited next to the code with the date they were read. It is
+  whitespace- and layout-insensitive (a brace-matching lexer that ignores comments,
+  strings and heredocs), and it fails rather than passing vacuously on a tree with no
+  route. Twenty-six negative self-tests prove each assertion fires, including the
+  Overwrite-with-`{socket_ip}` near-miss, a commented-out Delete, and a second rule set
+  whose name merely *prefixes* the real one's; the remaining seven are acceptance cases
+  over the tree as it stands.
+- **`scripts/ci/test_no_secrets_on_command_lines.py`** (44 tests: 34 negative, 10
+  acceptance), wired into
+  `300-validate` as its own step. Over every `run:` body in `.github/workflows` it
+  rejects a credential-shaped `${{ secrets.* }}` interpolation (`AZURE_SUBSCRIPTION_ID`
+  and `AZURE_CLIENT_ID` are identifiers, not credentials, and are not matched) and any
+  of the `az` flags that carry a credential — `--registry-password`, `--password`,
+  `--secrets`, `--client-secret`, `--account-key`, `--sas-token`, `--admin-password`,
+  `--certificate-password`, `--connection-string`, and `--value` on
+  `az keyvault secret set` — while accepting the safe `--password-stdin` and the
+  indirection forms `keyvaultref:`, `secretref:` and `identityref:`, which name a secret
+  rather than carry one. It also asserts the migration job is created from a quoted
+  `--yaml` `mktemp` manifest with both a trap and an explicit removal. Beyond the static
+  checks it **executes** the real manifest-building shell sliced out of `210-deploy`
+  with a password containing a single quote, a double quote, a backslash, a space, a
+  `#` and a `:`, parses the YAML back, and asserts every secret round-trips byte for
+  byte and that no value is written as a plain `env` entry. Scope is stated in the
+  docstring: `scripts/Initialize-CnaGitHubSecrets.ps1` still passes `--account-key`, and
+  is recorded there as out of scope rather than silently excused, because it runs on the
+  operator's own machine.
 - **`scripts/ci/test_least_privilege_rbac.py`**, wired into `300-validate`, fails CI on the two
   shapes fixed below. It rejects any `azurerm_role_assignment` granting a role that can itself
   create role assignments (Owner, User Access Administrator, Role Based Access Control
@@ -100,6 +132,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing flag, and the chat deployment).
 
 ### Fixed
+- **A viewer could supply the header the core's break-glass rate limiter trusts**
+  (AZURE ARCH-17, issue
+  [#60](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/60);
+  the Azure half of the class the AWS sibling closed as ARCH-27 by pinning
+  `xff_header_processing_mode = "append"` on its ALB). The core keys its local-admin
+  rate-limit bucket on `X-Azure-SocketIP` when `CNA_APPLIANCE_CLOUD` is `azure` — the
+  only header it reads for a client address on this cloud
+  (`apps/cna-web/lib/trusted-client-ip.ts`, `TRUSTED_EDGE_BY_CLOUD.azure`). Front Door
+  strips only `X-FD-*` from a viewer request
+  ([protocol support for HTTP headers](https://learn.microsoft.com/azure/frontdoor/front-door-http-headers-protocol),
+  read 2026-12-12), so a viewer could contribute to that header and manufacture a fresh
+  bucket per request. `modules/security` now declares an
+  `azurerm_cdn_frontdoor_rule_set` with one rule that **deletes** `X-Azure-SocketIP` and
+  `X-Azure-ClientIP` from every inbound request, and the route binds it. Delete, not
+  Overwrite with `{socket_ip}`: Microsoft does not document whether a rule set runs
+  before or after Front Door appends its own value, and Delete is the only action that
+  cannot leave a viewer-influenced value either way — the reasoning for both orderings is
+  written out above the resource.
+  **Read this before the first deploy.** Delete is safe but not free. If Front Door's
+  rule sets run *after* it sets `X-Azure-SocketIP`, the header reaches the origin absent,
+  the core falls into its `edge-absent` bucket, and every break-glass attempt from
+  everyone shares one 3-per-hour key — a control that is hard to use and trivial for an
+  outsider to exhaust. If they run *before*, Front Door re-adds the header and the
+  trusted 5-per-15-minutes-per-address path works as intended. Which of the two happens
+  is an observation nobody has made yet, so the first deployment of this change must
+  check an origin request for the header and, if it is missing, move to an Overwrite rule
+  (`{socket_ip}`) placed after whatever sets it. Issue
+  [#88](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/88)
+  carries that step, with the exact observation to make and both outcomes written out.
+  **Not verified:** no request has been made through a real Front Door; this appliance has
+  never been deployed.
+  **Issue #60 is only partly answered by this change.** Its action 1 (strip the
+  viewer-suppliable client-IP headers) is done. Action 2 — validating `X-Azure-FDID` at
+  the origin so a request that bypasses this Front Door profile is refused — is not, and
+  belongs with ARCH-11 / issue
+  [#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/54).
+  Action 3 — treating `CNA_APPLIANCE_CLOUD` as security-relevant input now that it selects
+  which header is trusted — is not addressed here either; it is a core concern
+  (`apps/cna-web/lib/trusted-client-ip.ts`) rather than an appliance one, and is filed as
+  core issue
+  [Core #223](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/223).
+  Do not read this issue's closure as covering either.
+- **`210-deploy` passed the Docker Hub token and the database URL on the `az` command
+  line** (AZURE ARCH-19, issue
+  [#62](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/62)).
+  The migration job was created with `--secrets db-url=$DB_URL` (unquoted, so a password
+  containing a space or a glob character silently split) and
+  `--registry-password "${{ secrets.DOCKERHUB_TOKEN }}"`, which GitHub substitutes
+  textually before the shell runs: both values ended up in `az`'s argv. What that costs,
+  stated precisely: `/proc/<pid>/cmdline` is world-readable, so the values were visible
+  to any uid on the host for the life of the process, and they are what a `ps` snapshot,
+  a process-auditing agent or a diagnostic collector captures. A manifest does not stop a
+  process running as the *same* uid — that one can read the environment and a 0600 file
+  too — so this closes the cross-uid and snapshot exposure, not a hostile step in the
+  same job. Managed identity was checked and
+  does not apply — `--registry-identity` authenticates to an **Azure Container Registry**
+  with `acrpull`
+  ([az containerapp job registry](https://learn.microsoft.com/cli/azure/containerapp/job/registry),
+  read 2026-12-12) and Docker Hub is not one. The job is now created from a `--yaml`
+  manifest built by the step, the pattern the connectivity probe above it already used:
+  the credentials travel in `configuration.secrets` and reach the container through
+  `secretRef`, the file comes from `mktemp` and is removed by an EXIT trap as well as
+  explicitly. The same change fixes a third defect found on the way —
+  `--registry-username "$DOCKERHUB_NAMESPACE"` read a variable the step never defines
+  (its `env:` binds `DOCKERHUB_USERNAME`), so the registry username was always empty.
+- **`000-bootstrap-backend` passed the storage account key on the `az` command line.**
+  Same class, found by the new guard. `az storage container show`/`create` document
+  `AZURE_STORAGE_KEY` as the environment form of `--account-key`
+  ([az storage container](https://learn.microsoft.com/cli/azure/storage/container), read
+  2026-12-12), so the key is exported for those two calls instead. Same authentication,
+  no argv exposure. `scripts/Initialize-CnaGitHubSecrets.ps1` still passes
+  `--account-key` and is deliberately out of scope — it runs on the operator's own
+  machine, not a shared runner — which the guard's docstring records rather than
+  silently excusing.
+  The guard itself is mirrored to the sibling as
+  [AWS #127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127),
+  on the CNA Total Workboard. That repository has no instance of the defect today —
+  every `${{ secrets.* }}` there is an `env:` binding, checked while preparing this
+  change — so the mirror is preventive, and the issue says so to stop a future reader
+  inferring a fixed defect.
 - **The Front Door WAF ran a Default Rule Set that could no longer create the policy**
   (board issue #75; the Azure half of the class the AWS sibling calls ARCH-26/ARCH-27).
   `modules/security` carried `type = "DefaultRuleSet"` with `version = "1.0"`. Microsoft's

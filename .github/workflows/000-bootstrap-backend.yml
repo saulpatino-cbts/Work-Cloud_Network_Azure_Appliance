@@ -243,25 +243,40 @@ jobs:
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --only-show-errors
 
-          ACCOUNT_KEY=$(az storage account keys list \
+          # The storage account key reaches `az` through AZURE_STORAGE_KEY, not
+          # through `--account-key`. Same rule as AZURE ARCH-19 (issue #62): a
+          # credential on a command line sits in `/proc/<pid>/cmdline`, which
+          # is world-readable, and in whatever `ps`, a process-auditing agent
+          # or a diagnostic collector captures. It does not stop a process
+          # running as the same uid — that one can read the environment too —
+          # but it removes the cross-uid and the snapshot exposure, which the
+          # environment variable does not have. `az storage container show`
+          # and `create` both document the variable — "--account-key: Storage
+          # account key. Must be used in conjunction with storage account name
+          # or service endpoint. Environment variable: AZURE_STORAGE_KEY"
+          # (https://learn.microsoft.com/cli/azure/storage/container,
+          # read 2026-12-12) — so this is the same authentication, not a
+          # weaker one. `scripts/ci/test_no_secrets_on_command_lines.py` fails
+          # the build if `--account-key` comes back.
+          AZURE_STORAGE_KEY=$(az storage account keys list \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --query "[0].value" \
             --output tsv)
+          export AZURE_STORAGE_KEY
           if az storage container show \
             --name "${TFSTATE_CONTAINER}" \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --account-key "$ACCOUNT_KEY" >/dev/null 2>&1; then
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" >/dev/null 2>&1; then
             echo "Blob container '${TFSTATE_CONTAINER}' already exists; skipping creation."
           else
             az storage container create \
               --name "${TFSTATE_CONTAINER}" \
               --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-              --account-key "$ACCOUNT_KEY"
+              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           fi
+          unset AZURE_STORAGE_KEY
 
       - name: Assign Storage Blob Data Contributor to CI identity
         run: |

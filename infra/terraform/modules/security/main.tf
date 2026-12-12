@@ -361,6 +361,163 @@ resource "azurerm_cdn_frontdoor_firewall_policy" "platform" {
   }
 }
 
+# =============================================================================
+# AZURE ARCH-17 (board issue #60) — strip viewer-supplied client-IP headers
+# =============================================================================
+#
+# The core's break-glass admin rate limiter keys its bucket on the trusted
+# edge header for the appliance's cloud. On Azure that header is
+# `X-Azure-SocketIP`, read in the core's
+# apps/cna-web/lib/trusted-client-ip.ts (TRUSTED_EDGE_BY_CLOUD.azure), and it
+# is the ONLY header the core reads for a client address on this cloud. If a
+# viewer can contribute to it, the limiter buckets whoever the caller claims
+# to be and the control is worthless.
+#
+# Microsoft Learn, "Protocol support for HTTP headers in Azure Front Door"
+# (https://learn.microsoft.com/azure/frontdoor/front-door-http-headers-protocol,
+# read 2026-12-12):
+#
+#   "Azure Front Door accepts most headers for the incoming request without
+#    modifying them. Some reserved headers are removed from the incoming
+#    request if sent, including headers with the `X-FD-*` prefix."
+#
+#   X-Azure-SocketIP: "Represents the socket IP address associated with the
+#    TCP connection that the current request originated from. A request's
+#    client IP address might not be equal to its socket IP address because the
+#    client IP can be arbitrarily overwritten by a user."
+#
+#   X-Azure-ClientIP: "Represents the client IP address associated with the
+#    request being processed. For example, a request coming from a proxy might
+#    add the X-Forwarded-For header to indicate the IP address of the original
+#    caller."
+#
+# So: Front Door strips only `X-FD-*` from the viewer request, and the client
+# IP is explicitly documented as user-overwritable. Neither `X-Azure-SocketIP`
+# nor `X-Azure-ClientIP` is on the list of reserved headers a rule set may not
+# modify — that list, on
+# https://learn.microsoft.com/azure/frontdoor/front-door-rules-engine-actions
+# (read 2026-12-12), is: Accept-Ranges, Host, Connection, Content-Length,
+# Transfer-Encoding, TE, Last-Modified, Keep-Alive, Expect, Upgrade,
+# If-Modified-Since, If-Unmodified-Since, If-None-Match, If-Match, Range,
+# If-Range, X-Ms-Via, X-Ms-Force-Refresh, X-MSEdge-Ref, Warning, Forwarded,
+# Via, X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host,
+# X-Azure-RequestChain, X-Azure-FDID, X-Azure-RequestChainv2, X-Azure-Ref,
+# plus anything prefixed `x-ec` or `x-fd`. The two headers below are absent
+# from it, so this Delete is a documented, supported action on them.
+#
+# WHY `Delete` AND NOT `Overwrite` WITH `{socket_ip}`.
+# The same page defines Delete as "If the header specified in the rule is
+# present, the header gets deleted from the request", and Overwrite as "the
+# specified value overwrites the existing value". A server variable
+# `{socket_ip}` exists and would carry the right address
+# (https://learn.microsoft.com/azure/frontdoor/rule-set-server-variables,
+# read 2026-12-12). It is still the wrong choice here, because Microsoft does
+# not document whether a rule set runs before or after Front Door appends its
+# own `X-Azure-SocketIP`. The routing article
+# (https://learn.microsoft.com/azure/frontdoor/front-door-routing-architecture,
+# read 2026-12-12) orders the edge as: evaluate WAF -> match a route ->
+# evaluate rule sets -> return cached response -> select origin -> "Finally,
+# the request is forwarded to the origin", and the header table above is
+# described as what Front Door "appends" on the way to the backend — which
+# reads as rule set first, append second, but the pages never say so. Work out
+# both orderings:
+#
+#   Delete, rule set first:  viewer value removed, Front Door then adds its
+#                            own -> exactly one value -> core trusts it.
+#   Delete, append first:    both removed -> header absent -> core's
+#                            `header-missing` -> "edge-absent" bucket
+#                            (3/hour). Never spoofable, but NOT harmless:
+#                            read the warning below.
+#   Overwrite, rule 1st:     Front Door appends -> "<socket>, <socket>" ->
+#                            core's `header-not-single-value` -> every
+#                            legitimate break-glass login lands in the
+#                            "edge-rejected" bucket (2/hour).
+#
+# Delete is the only one of the two that can never leave a viewer-influenced
+# value at the origin, so Delete it is. "Safe" means not spoofable; it does
+# NOT mean without consequence.
+#
+# WHAT THE append-first ORDERING WOULD COST, stated plainly. The core gives
+# `header-missing` its own bucket, `edge-absent`, deliberately separate from
+# `edge-rejected`, so that the budget an operator needs during an edge outage
+# cannot be drained by someone coming through the edge. If Azure appends
+# after the rule set runs, EVERY request through Front Door — the operator's
+# and an anonymous caller's alike — lands in that one shared key with its
+# 3-attempts-per-hour budget. Break-glass admin login would then be close to
+# unusable in normal operation and deniable by anyone who can reach the
+# endpoint: exactly the failure the core's split was built to prevent. It
+# fails closed rather than open, which is why this is still the right action,
+# but it is a conditional loss of the break-glass path, not a free fallback.
+#
+# So: which ordering Azure implements is NOT established here. Nothing in
+# this repository has ever been deployed and no request has been made through
+# a real Front Door; the Learn routing-architecture page does not state it.
+# FIRST-DEPLOY ACCEPTANCE STEP, which is the only thing that settles it: send
+# one request through the deployed endpoint and confirm the origin receives
+# exactly one `X-Azure-SocketIP` carrying the caller's address. If it receives
+# none, this rule must be removed and the control redesigned with the core
+# (a separate, appliance-set header the rules engine Overwrites would do it).
+# Tracked as the follow-up issue linked from #60.
+#
+# `X-Azure-ClientIP` is deleted alongside it even though the core no longer
+# reads it (it did, wrongly, before CORE T-712): nothing downstream should be
+# able to pick up a viewer-authored address under an Azure-looking name.
+resource "azurerm_cdn_frontdoor_rule_set" "platform" {
+  # Rule set names are alphanumeric only, the same constraint the WAF policy
+  # name above carries, so the prefix's hyphens are stripped the same way.
+  name                     = "${replace(var.name_prefix, "-", "")}rules"
+  cdn_frontdoor_profile_id = azurerm_cdn_frontdoor_profile.platform.id
+}
+
+resource "azurerm_cdn_frontdoor_rule" "strip_viewer_client_ip_headers" {
+  name                      = "stripViewerClientIpHeaders"
+  cdn_frontdoor_rule_set_id = azurerm_cdn_frontdoor_rule_set.platform.id
+  # azurerm's own guidance for this resource (provider docs at v4.81.0, read
+  # 2026-12-12): "The order value should be sequential and begin at `1`", and
+  # "A Front Door Rule with a lesser order value will be applied before a rule
+  # with a greater order value." So 1 is the first conventional slot, NOT an
+  # absolute guarantee of running first: a rule added later at `0` would sort
+  # ahead of it (the docs give 0 its own meaning — such a rule "do[es] not
+  # require any conditions and the actions will always be applied"). What
+  # actually keeps this rule effective is
+  # scripts/ci/test_frontdoor_viewer_header_strip.py, which fails the build on
+  # any rule in this set that sorts at or before it and stops evaluation, and
+  # on any Append or Overwrite of these two headers anywhere in the tree.
+  order = 1
+  # Never stop here: a later rule must still run. Continue is also the
+  # provider's default; it is written out because the value is load-bearing.
+  behavior_on_match = "Continue"
+
+  # Required by the provider, not optional style. azurerm v4.81.0's docs for
+  # this resource carry an error-level note: "The Rules resource **must**
+  # include a `depends_on` meta-argument which references the
+  # `azurerm_cdn_frontdoor_origin` and the `azurerm_cdn_frontdoor_origin_group`."
+  # Without it Terraform may create the rule alongside or before them, because
+  # the only implicit edge this resource has runs through the rule set to the
+  # profile. No environment here has ever been applied, so the first apply is
+  # the one that would hit it.
+  depends_on = [
+    azurerm_cdn_frontdoor_origin_group.web,
+    azurerm_cdn_frontdoor_origin.web,
+  ]
+
+  # No `conditions` block: the headers are stripped from every request on this
+  # route, not only from the break-glass path. A condition is one more thing
+  # that can be wrong, and there is no request for which a viewer-authored
+  # X-Azure-SocketIP is wanted at the origin.
+  actions {
+    request_header_action {
+      header_action = "Delete"
+      header_name   = "X-Azure-SocketIP"
+    }
+
+    request_header_action {
+      header_action = "Delete"
+      header_name   = "X-Azure-ClientIP"
+    }
+  }
+}
+
 resource "azurerm_cdn_frontdoor_route" "web" {
   name                          = local.frontdoor_route_name
   cdn_frontdoor_endpoint_id     = azurerm_cdn_frontdoor_endpoint.platform.id
@@ -374,6 +531,10 @@ resource "azurerm_cdn_frontdoor_route" "web" {
   # This enables synthetic monitors/appliances to target the stable default hostname.
   link_to_default_domain          = true
   cdn_frontdoor_custom_domain_ids = local.use_custom_domain ? [azurerm_cdn_frontdoor_custom_domain.platform[0].id] : []
+  # AZURE ARCH-17 (#60). A rule set does nothing until a route references it.
+  # This route is the only one on the profile and matches "/*", so binding it
+  # here covers every request that reaches the origin through Front Door.
+  cdn_frontdoor_rule_set_ids = [azurerm_cdn_frontdoor_rule_set.platform.id]
 }
 
 resource "azurerm_cdn_frontdoor_security_policy" "platform" {
