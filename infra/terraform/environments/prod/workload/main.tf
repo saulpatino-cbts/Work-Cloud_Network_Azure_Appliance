@@ -214,6 +214,16 @@ module "ai" {
   foundry_location     = var.foundry_location
   foundry_account_name = local.foundry_account_name
   foundry_project_name = local.foundry_project_name
+
+  # Azure ARCH-01: prod declared no chat deployment, so in saas mode the Foundry
+  # account came up with zero model deployments and every AI call 404s/503s —
+  # the same failure dev hit. Declared here exactly as dev declares it. The
+  # model, version, SKU and capacity are deliberately NOT restated at this call
+  # site: they resolve from modules/ai/variables.tf (chat_model_name,
+  # chat_model_version, chat_deployment_sku_name, chat_deployment_capacity), the
+  # single place both environments take them from.
+  chat_deployment_enabled = true
+  chat_deployment_name    = var.azure_openai_deployment
 }
 
 # Adding count re-addresses every resource in the module (module.ai ->
@@ -376,6 +386,12 @@ module "observability" {
     },
     local.foundry_account_id != null ? { foundry_account = local.foundry_account_id } : {},
   )
+
+  # Stand down when an ALZ DeployIfNotExists policy already governs diagnostics
+  # (the policy-gates pre-flight sets this false via TF_VAR_manage_diagnostic_settings).
+  # Without this argument the module's own default (false) wins and every target
+  # above is silently dropped, whatever the deploy inputs say — Azure ARCH-02.
+  manage_diagnostic_settings = var.manage_diagnostic_settings
 }
 
 
