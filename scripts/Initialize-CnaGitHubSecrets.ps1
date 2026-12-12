@@ -1263,16 +1263,59 @@ function Add-GitHubFederatedCredential {
     }
 }
 
+# Role definition IDs the deploy identity is allowed to assign and remove. This
+# is exactly the set of roles the Terraform in this repository assigns —
+# azurerm_role_assignment in modules/identity, modules/runtime and both workload
+# roots — and nothing else. Declared here, not spelled out at the call site, so
+# the condition and the guard read one list.
+#   scripts/ci/test_least_privilege_rbac.py fails the build when Terraform
+#   assigns a role that is not in this table, or when the table drifts from the
+#   condition the bootstrap actually sends.
+# IDs confirmed against learn.microsoft.com/azure/role-based-access-control/built-in-roles
+# on 2026-12-12.
+$script:CnaTerraformAssignableRoles = [ordered]@{
+    "Key Vault Secrets Officer"     = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"
+    "Key Vault Secrets User"        = "4633458b-17de-408a-b874-0445c86b69e6"
+    "Storage Blob Data Contributor" = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+    "Cognitive Services User"       = "a97b65f3-24c7-4388-baec-2e87135dc908"
+}
+
+function Get-ConstrainedRoleAssignmentCondition {
+    # The ABAC condition that turns "can assign any role, Owner included" into
+    # "can assign only these roles" (Azure ARCH-10). Shape and operators are
+    # Microsoft's "Constrain roles" delegation example, condition version 2.0:
+    # learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-examples
+    # (checked 2026-12-12). Two clauses, because the attribute source differs:
+    # the create action reads the role id from the @Request, the delete action
+    # from the @Resource. Without the delete clause the identity could still
+    # remove any role assignment in scope, including its own constraints.
+    [CmdletBinding()]
+    param([string[]]$RoleDefinitionIds)
+
+    if (-not $RoleDefinitionIds -or @($RoleDefinitionIds).Count -eq 0) {
+        throw "Get-ConstrainedRoleAssignmentCondition needs at least one role definition ID."
+    }
+    $ids = ($RoleDefinitionIds -join ", ")
+    return "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$ids})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$ids}))"
+}
+
 function New-DeployServicePrincipal {
     # Ensures (idempotently, by display name) an Entra app registration + service
     # principal used purely as a GitHub OIDC DEPLOY identity, and assigns the given
     # roles at the given scope. Returns the app (client) id. Separate from the
     # NextAuth OAuth app — these never hold a client secret.
+    #
+    # -RoleConditions maps a role name to an ABAC condition string. A role with a
+    # condition is only considered already-assigned when the live assignment
+    # carries that exact condition; an existing unconditioned assignment is
+    # replaced, so re-running the bootstrap remediates clients installed before
+    # the condition existed.
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [string]$DisplayName,
         [string[]]$Roles,
-        [string]$Scope
+        [string]$Scope,
+        [hashtable]$RoleConditions = @{}
     )
 
     $existingApp = & az ad app list --display-name $DisplayName --query "[0].appId" -o tsv 2>$null
@@ -1302,16 +1345,48 @@ function New-DeployServicePrincipal {
     }
 
     foreach ($role in $Roles) {
-        $assignment = & az role assignment list --assignee $deployAppId --role $role --scope $Scope --query "[0].id" -o tsv 2>$null
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($assignment)) {
-            Write-Ok "Role already assigned to ${DisplayName}: $role"
-            continue
+        $condition = if ($RoleConditions.ContainsKey($role)) { [string]$RoleConditions[$role] } else { $null }
+
+        $existing = & az role assignment list --assignee $deployAppId --role $role --scope $Scope `
+            --query "[0].{id:id, condition:condition}" -o json 2>$null
+        $existingAssignment = if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existing)) {
+            $existing | ConvertFrom-Json
+        } else { $null }
+
+        if ($null -ne $existingAssignment -and -not [string]::IsNullOrWhiteSpace([string]$existingAssignment.id)) {
+            if ([string]::IsNullOrWhiteSpace($condition)) {
+                Write-Ok "Role already assigned to ${DisplayName}: $role"
+                continue
+            }
+            # Whitespace is not significant in an ABAC condition and Azure echoes
+            # it back reformatted, so compare on the collapsed, case-folded text.
+            $liveCondition = ([string]$existingAssignment.condition) -replace '\s', ''
+            if ($liveCondition -ieq ($condition -replace '\s', '')) {
+                Write-Ok "Role already assigned to ${DisplayName} with the expected condition: $role"
+                continue
+            }
+            $state = if ([string]::IsNullOrWhiteSpace($liveCondition)) { "no condition" } else { "a different condition" }
+            Write-Warn "${DisplayName} holds $role with $state; replacing it with the constrained assignment."
+            if ($PSCmdlet.ShouldProcess($Scope, "replace the unconstrained $role assignment for $DisplayName ($deployAppId)")) {
+                & az role assignment delete --ids ([string]$existingAssignment.id) --output none
+                if ($LASTEXITCODE -ne 0) { throw "Failed to remove the existing $role assignment for $DisplayName before re-adding it with a condition." }
+            }
         }
+
         if ($PSCmdlet.ShouldProcess($Scope, "assign $role to $DisplayName ($deployAppId)")) {
-            & az role assignment create --role $role --assignee $deployAppId --scope $Scope --output none
+            if ([string]::IsNullOrWhiteSpace($condition)) {
+                & az role assignment create --role $role --assignee $deployAppId --scope $Scope --output none
+            } else {
+                & az role assignment create --role $role --assignee $deployAppId --scope $Scope `
+                    --condition $condition --condition-version "2.0" --output none
+            }
             if ($LASTEXITCODE -ne 0) { throw "Failed to assign $role to $DisplayName." }
         }
-        Write-Ok "Assigned role to ${DisplayName}: $role"
+        if ([string]::IsNullOrWhiteSpace($condition)) {
+            Write-Ok "Assigned role to ${DisplayName}: $role"
+        } else {
+            Write-Ok "Assigned role to ${DisplayName} with a constrained-roles condition: $role"
+        }
     }
 
     return $deployAppId
@@ -1891,6 +1966,13 @@ if (-not $SkipAzureSetup) {
     # wire up its own managed identities' RBAC) but, unlike User Access
     # Administrator, has no access to the rest of Microsoft.Authorization/*
     # (policy assignments, locks, etc).
+    #
+    # It is assigned WITH an ABAC condition (Azure ARCH-10). Unconditioned, the
+    # role can grant any role to any principal in the resource group — Owner
+    # included — which is a path from deploy rights to ownership of the
+    # appliance RG. The condition narrows it to the four roles Terraform
+    # actually assigns ($script:CnaTerraformAssignableRoles) for both the create
+    # and the delete action.
     $cnaCustomRoleName = "CNA Terraform Workload Extras"
     Confirm-CnaCustomRole -Name $cnaCustomRoleName `
         -Description "PostgreSQL Flexible Server control plane + workload RG tag updates for CNA Terraform deploy identities. Azure has no built-in role granular to PostgreSQL Flexible Server management." `
@@ -1926,9 +2008,15 @@ if (-not $SkipAzureSetup) {
         "Role Based Access Control Administrator"
     )
 
+    $cnaWorkloadDeployRoleConditions = @{
+        "Role Based Access Control Administrator" = Get-ConstrainedRoleAssignmentCondition `
+            -RoleDefinitionIds @($script:CnaTerraformAssignableRoles.Values)
+    }
+
     $envDisplayName = if ($Environment -eq "prod") { "Prod" } else { "Dev" }
     $envAppId = New-DeployServicePrincipal -DisplayName "CNA Assessment Tool - $envDisplayName" `
-        -Roles $cnaWorkloadDeployRoles -Scope $workloadResourceGroupScope
+        -Roles $cnaWorkloadDeployRoles -Scope $workloadResourceGroupScope `
+        -RoleConditions $cnaWorkloadDeployRoleConditions
 
     # Subscription-scope Reader on top of the RG-scoped write roles: enabling
     # Traffic Analytics on the VNet flow log validates the enabling principal
