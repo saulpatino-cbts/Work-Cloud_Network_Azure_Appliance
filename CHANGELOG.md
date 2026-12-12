@@ -11,6 +11,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Four holes in the workflow-number reference guard**, found by an adversarial review of the
+  port of this guard into the AWS sibling and each proved by mutation. The same defects were
+  here, because the sibling's copy came from this one.
+  1. **A bare number excused a named workflow.** `200` was in the allow-list — this appliance
+     tells operators to "Run workflow 200, then workflow 210" — and the allowance applied to
+     every shape, so `200-build-everything.yml`, a workflow in no repository of the platform,
+     passed in silence. The code's own comment and the original CHANGELOG entry both said this
+     must never happen. Matches are now split: a reference that **names** a workflow (filename
+     or slug) is excused only by an exactly-matched slug, while a reference to a **bare** number
+     may also be excused by number. "Run workflow 200" stays clean; the named form is a finding.
+  2. **The slug allowance was a prefix test**, so `390-scan-images-v2.yml` inherited the
+     excuse — the exact shape a rename takes. It is anchored at both ends now.
+  3. **A file that failed to decode was skipped without a word.** A tracked UTF-16 file (and
+     PowerShell 5.1 writes those with `>`; this repository tracks `.ps1` files) took itself out
+     of coverage silently, and the non-vacuity test could not see it because it counted the
+     `git ls-files` listing rather than what was read. Undecodable files are a failure now, and
+     non-vacuity additionally requires the scan to have found real references.
+  4. **The backticked-bare-number shape read ports, statuses, file modes and exit codes as
+     workflows** — `` `443` ``, `` `404` ``, `` `503` ``, `` `600` ``, `` `127` `` all matched.
+     That is a false CI failure whose natural fix is to widen the allow-list, i.e. to punch more
+     holes of the first kind. A census over every tracked file here and in the sibling found the
+     shape contributing no real detection in either: its one unique match was the README band
+     label (`` `200` `` deploy/update), itself a false positive. The shape is removed.
+
+  `999` also leaves the bare-number list. The negative fixtures in
+  `scripts/ci/test_validate_client_config.sh` and `scripts/ci/test_signing_identity_preflight.py`
+  need `999-build-images`, so the **slug** is allowed instead and the hole is exactly the size of
+  the fixture. `.terraform.lock.hcl` is excluded by name rather than every `.hcl`, which would
+  have silently dropped a future `.tflint.hcl` or policy file.
+
+  The scratch-tree test now also covers an undecodable file and the named-`200` case end to end.
+  Verified by re-running every exploit: the two planted references and the UTF-16 file are each
+  reported, and a planted `` `443` `` correctly is not.
+
 ### Security
 - **cosign `v3.1.3` → `v3.1.6` in `210-deploy` and `220-fast-redeploy`.** These two workflows
   verify every image signature and SLSA provenance before a deploy, so they run the cosign
