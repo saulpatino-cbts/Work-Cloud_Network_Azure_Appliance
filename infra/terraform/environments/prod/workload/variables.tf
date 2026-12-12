@@ -147,6 +147,12 @@ variable "ai_mode" {
   }
 }
 
+variable "manage_diagnostic_settings" {
+  description = "Whether Terraform manages per-resource diagnostic settings. Defaults FALSE: on an Azure Landing Zone the DeployIfNotExists policy ('setByPolicy-*') already owns diagnostics, and managing our own races the policy's remediation (azurerm 'already exists / needs import'). Set true (TF_VAR_manage_diagnostic_settings / ALZ_DIAGNOSTICS_MANAGE) only on a non-governed subscription, or to dual-ship to a different workspace and accept the create-race."
+  type        = bool
+  default     = false
+}
+
 variable "byo_ai_providers" {
   description = "Client-approved BYO providers, shared by API/web runtime policy and platform egress. Required in byo-api; ignored in saas."
   type        = set(string)
@@ -217,9 +223,12 @@ variable "foundry_recommendation_agent_id" {
 }
 
 # ─── Azure OpenAI (default engine) ────────────────────────────────────────────
-# Auth is AAD/managed-identity only. NOTE: prod needs its own model deployment on
-# cna-prod-eus2-aif before this engine works — dev's gpt-chat-latest deployment is
-# not shared. Verify the deployment exists (and the name matches) before prod cutover.
+# Auth is AAD/managed-identity only. Prod needs its own model deployment — dev's
+# gpt-chat-latest deployment is not shared — and since Azure ARCH-01 the workload
+# root declares it (module "ai", chat_deployment_enabled = true) using this name.
+# A deployment created in the portal under this name must be imported, or the plan
+# will try to create it a second time; model quota in the prod region is not
+# checked by Terraform and a shortfall surfaces only at apply.
 variable "azure_openai_endpoint" {
   description = "Azure OpenAI base endpoint host for the web app (no /openai/v1 suffix; the SDK appends it)."
   type        = string

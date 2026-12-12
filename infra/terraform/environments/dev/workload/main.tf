@@ -382,6 +382,12 @@ module "observability" {
     },
     local.foundry_account_id != null ? { foundry_account = local.foundry_account_id } : {},
   )
+
+  # Stand down when an ALZ DeployIfNotExists policy already governs diagnostics
+  # (the policy-gates pre-flight sets this false via TF_VAR_manage_diagnostic_settings).
+  # Without this argument the module's own default (false) wins and every target
+  # above is silently dropped, whatever the deploy inputs say — Azure ARCH-02.
+  manage_diagnostic_settings = var.manage_diagnostic_settings
 }
 
 

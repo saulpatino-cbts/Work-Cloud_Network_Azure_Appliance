@@ -256,17 +256,24 @@ jobs:
 
           # Deploy-by-digest leaves no floating tag to probe (T-701). Verify pull
           # access with the Docker registry v2 API instead: fetch a pull-scoped
-          # bearer token, then list one tag. The token is never printed.
+          # bearer token, then list one tag. The credential is used, never
+          # printed and never placed on a command line, where argv is
+          # world-readable through /proc: both curl calls read their credential
+          # from a config file that mktemp creates mode 600 and the trap removes.
           set -euo pipefail
-          TOKEN=$(curl -sS -u "${DOCKERHUB_NAMESPACE}:${DOCKERHUB_TOKEN}" \
+          CURL_CONFIG=$(mktemp "${RUNNER_TEMP}/curl-headers-XXXXXXXX.conf")
+          trap 'rm -f "$CURL_CONFIG"' EXIT
+          printf 'user = "%s:%s"\n' "$DOCKERHUB_NAMESPACE" "$DOCKERHUB_TOKEN" > "$CURL_CONFIG"
+          TOKEN=$(curl -sS --config "$CURL_CONFIG" \
             "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${DOCKERHUB_NAMESPACE}/cna:pull" \
             | jq -r '.token // empty')
           if [ -z "$TOKEN" ]; then
             echo "::error::Could not obtain a Docker Hub pull token for ${DOCKERHUB_NAMESPACE}/cna — check DOCKERHUB_NAMESPACE and DOCKERHUB_TOKEN."
             exit 1
           fi
+          printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$CURL_CONFIG"
           STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer ${TOKEN}" \
+            --config "$CURL_CONFIG" \
             "https://registry-1.docker.io/v2/${DOCKERHUB_NAMESPACE}/cna/tags/list?n=1")
           if [ "$STATUS" != "200" ]; then
             echo "::error::Docker Hub pull access check failed for ${DOCKERHUB_NAMESPACE}/cna (HTTP ${STATUS})."

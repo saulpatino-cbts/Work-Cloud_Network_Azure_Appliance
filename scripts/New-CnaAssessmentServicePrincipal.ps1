@@ -21,9 +21,16 @@ form's "Import CSV" expects (subscription_name,subscription_id,tenant_id).
 Entra display name for the assessment app registration.
 
 .PARAMETER SubscriptionIds
-Subscription IDs the assessment SP should be able to read. When omitted,
-defaults to EVERY enabled subscription in the tenant you are logged into —
-the assessment covers the whole tenant unless you narrow it explicitly.
+Subscription IDs the assessment SP should be able to read. Required unless
+-AllSubscriptions is given: the scanner reads only the subscriptions the
+engagement actually covers, and the script never picks that scope for you
+(Azure ARCH-09).
+
+.PARAMETER AllSubscriptions
+Opt in, explicitly, to EVERY enabled subscription in the tenant you are
+logged into. The full list is printed, and the whole grant goes through one
+ShouldProcess gate before any assignment: -WhatIf shows the list and grants
+nothing, -Confirm prompts. Cannot be combined with -SubscriptionIds.
 
 .PARAMETER SecretYears
 Client secret lifetime in years.
@@ -38,22 +45,25 @@ Where to write the subscription import CSV. Defaults to
 scripts/.reports/assessment/<timestamp>-subscriptions.csv.
 
 .EXAMPLE
-# Tenant-wide scanner (all enabled subscriptions in the current tenant):
-./scripts/New-CnaAssessmentServicePrincipal.ps1
-
-.EXAMPLE
-# Narrow to specific subscriptions:
+# The normal case — the subscriptions this engagement covers:
 ./scripts/New-CnaAssessmentServicePrincipal.ps1 -SubscriptionIds @("<sub-id-1>", "<sub-id-2>")
 
 .EXAMPLE
+# Tenant-wide scanner, chosen deliberately. Preview the list first:
+./scripts/New-CnaAssessmentServicePrincipal.ps1 -AllSubscriptions -WhatIf
+./scripts/New-CnaAssessmentServicePrincipal.ps1 -AllSubscriptions
+
+.EXAMPLE
 # Extend an existing scanner to newly added subscriptions without rotating its secret:
-./scripts/New-CnaAssessmentServicePrincipal.ps1 -SkipSecret
+./scripts/New-CnaAssessmentServicePrincipal.ps1 -SubscriptionIds @("<new-sub-id>") -SkipSecret
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$DisplayName = "CNA Assessment Scanner",
 
     [string[]]$SubscriptionIds = @(),
+
+    [switch]$AllSubscriptions,
 
     [ValidateRange(1, 2)]
     [int]$SecretYears = 1,
@@ -80,10 +90,24 @@ Write-Ok "Logged in as $($account.user.name) (tenant $tenantId)"
 
 Write-Step "Resolving target subscriptions"
 $subscriptions = @()
-if ($SubscriptionIds.Count -eq 0) {
-    # Default: the whole tenant. The scanner is expected to see every enabled
-    # subscription the assessment could target; narrowing is the explicit
-    # opt-in (-SubscriptionIds), not the default.
+if ($AllSubscriptions -and $SubscriptionIds.Count -gt 0) {
+    throw "-AllSubscriptions and -SubscriptionIds are mutually exclusive. Pass -SubscriptionIds with the engagement's subscriptions, or -AllSubscriptions on its own for the whole tenant."
+}
+if ($SubscriptionIds.Count -eq 0 -and -not $AllSubscriptions) {
+    # Azure ARCH-09: the scope is never chosen for the operator. Reader on
+    # every subscription in the tenant is a real grant, so it is an explicit
+    # opt-in, not what pressing Enter does.
+    throw @"
+No subscription scope given. The assessment scanner is granted Reader on whatever you name here, so this script will not choose that scope for you.
+
+  Pass the engagement's subscriptions:
+    -SubscriptionIds @("<sub-id-1>", "<sub-id-2>")
+
+  Or opt in to EVERY enabled subscription in tenant $tenantId, deliberately:
+    -AllSubscriptions          (add -WhatIf first to see the list without granting)
+"@
+}
+if ($AllSubscriptions) {
     $tenantSubs = az account list --query "[?tenantId=='$tenantId' && state=='Enabled'].{id:id, name:name, tenantId:tenantId}" -o json | ConvertFrom-Json
     if (-not $tenantSubs -or @($tenantSubs).Count -eq 0) {
         throw "No enabled subscriptions visible in tenant $tenantId. Run 'az login' with an account that can see the target subscriptions."
@@ -92,7 +116,13 @@ if ($SubscriptionIds.Count -eq 0) {
         $subscriptions += [pscustomobject]@{ Id = [string]$sub.id; Name = [string]$sub.name; TenantId = [string]$sub.tenantId }
         Write-Ok "$($sub.name) ($($sub.id))"
     }
-    Write-Ok "Tenant-wide: $(@($subscriptions).Count) enabled subscription(s) in $tenantId"
+    Write-Warn "Tenant-wide (-AllSubscriptions): $(@($subscriptions).Count) enabled subscription(s) in $tenantId will each receive Reader."
+    if (-not $PSCmdlet.ShouldProcess(
+            "$(@($subscriptions).Count) enabled subscription(s) in tenant $tenantId",
+            "assign Reader tenant-wide to $DisplayName")) {
+        Write-Warn "Tenant-wide Reader grant not confirmed; nothing was created or assigned. Re-run with -SubscriptionIds to narrow the scope."
+        return
+    }
 } else {
     foreach ($subId in $SubscriptionIds) {
         $sub = az account show --subscription $subId -o json 2>$null | ConvertFrom-Json

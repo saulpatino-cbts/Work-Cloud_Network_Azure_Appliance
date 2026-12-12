@@ -179,7 +179,13 @@ a new producer or registry needs a separately reviewed signing/provenance contra
    fallbacks containing dev identifiers.
 4. Review the identities' exact permissions with the client. Steady-state deployment needs
    resource management only on its workload RG, narrowly scoped role-assignment management for
-   declared runtime roles, network-watcher operations as required by the platform root, backend
+   declared runtime roles — the bootstrap assigns Role Based Access Control Administrator **with
+   an ABAC condition** limiting it to the four roles Terraform actually assigns (Key Vault
+   Secrets Officer and User, Storage Blob Data Contributor, Cognitive Services User), for both
+   the create and the delete action, so the identity cannot grant itself or anyone else Owner;
+   re-running the bootstrap replaces an older unconditioned assignment, and
+   `scripts/ci/test_least_privilege_rbac.py` fails the build if the condition and the Terraform
+   drift apart — network-watcher operations as required by the platform root, backend
    blob data access/locking, and Key Vault data access for Terraform-managed secrets. Runtime
    managed identities are distinct from CI identities. The shared runtime identity now receives
    Key Vault Secrets User only, not Secrets Officer; Terraform retains Secrets Officer on the
@@ -198,6 +204,24 @@ a new producer or registry needs a separately reviewed signing/provenance contra
    repository access; generated tokens are job-local and revoked by the action. Supply a
    pull-only Docker Hub token with access to the producer's private images. Never grant the
    deployment path registry push rights.
+
+**The assessment scanner identity (what the client grants the appliance to read).** The app's
+"Add Cloud Connection" form needs its own read-only service principal, separate from every
+deploy identity. `scripts/New-CnaAssessmentServicePrincipal.ps1` creates it, grants it **Reader
+on the subscriptions you name**, and writes the import CSV the form expects. The scope is never
+chosen for you:
+
+- `-SubscriptionIds @("<sub-id-1>", "<sub-id-2>")` — the engagement's subscriptions. This is the
+  normal path; run with no scope at all and the script refuses and names both arguments.
+- `-AllSubscriptions` — every enabled subscription in the signed-in tenant, as a deliberate
+  opt-in. The script prints the full list and asks before it assigns anything; add `-WhatIf` to
+  see that list and grant nothing.
+- `-SkipSecret` extends an existing scanner to more subscriptions without rotating its secret;
+  `-DisplayName`, `-SecretYears` and `-CsvPath` are the remaining knobs. The client secret is
+  printed once and saved nowhere by the script.
+
+Review the subscription list with the client before running it: Reader is read-only, but a
+subscription outside the engagement is still data the appliance can see.
 
 **Required configuration before `000` / `210`.** Set values separately for each target environment
 (`dev` or production `hub`); the read-only `100` also needs its own repo-level preflight identity

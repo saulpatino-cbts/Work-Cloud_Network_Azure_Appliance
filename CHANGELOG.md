@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`scripts/ci/test_least_privilege_rbac.py`**, wired into `300-validate`, fails CI on the two
+  shapes fixed below. It rejects any `azurerm_role_assignment` granting a role that can itself
+  create role assignments (Owner, User Access Administrator, Role Based Access Control
+  Administrator) without a `condition`; it asserts that the bootstrap sends a condition, a
+  `--condition-version "2.0"`, and clauses for **both** the create and the delete action; it
+  compares the role definition IDs in that condition against the roles the Terraform in this
+  repository actually assigns, in both directions, so adding a fifth `azurerm_role_assignment`
+  fails the build here instead of failing an apply with `AuthorizationFailed`; and it asserts
+  that the discovery script's tenant-wide enumeration sits behind an explicit switch. A role
+  named by an expression rather than a literal cannot be judged offline, so it is reported
+  rather than passed, and a deliberate case is stated with a
+  `# rbac-condition-exception(<resource name>): <reason>` comment. Every assertion was proved
+  non-vacuous against the pre-fix tree: four failures for the unconditioned bootstrap, three
+  for the tenant-wide discovery script, and one each for an injected unconditioned `Owner`
+  assignment, an expression-named role, and an allow-list that drops a role Terraform assigns.
+- **`scripts/ci/test_workload_root_parity.py`**, wired into `300-validate`, fails CI on the
+  two shapes fixed below: a workload root that passes `diagnostic_targets` to the
+  `observability` module without `manage_diagnostic_settings` (always wrong — the targets
+  cannot take effect), and a divergence between the workload roots on a flag that decides
+  whether a resource is created at all. The second check is narrow on purpose: it compares
+  only the flags named in the script's `PARITY_FLAGS` (today `chat_deployment_enabled`),
+  because the roots differ by design on size, retention and naming, and a general "dev must
+  equal prod" rule would be false. A deliberate divergence is still allowed when a
+  `# parity-exception(<flag>): <reason>` comment states why. Both checks were proved
+  non-vacuous against the pre-fix tree, where they report all three defects (each root's
+  missing flag, and the chat deployment).
+
 ### Fixed
 - **The Front Door WAF ran a Default Rule Set that could no longer create the policy**
   (board issue #75; the Azure half of the class the AWS sibling calls ARCH-26/ARCH-27).
@@ -96,6 +124,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to none.
 
 ### Fixed
+- **The deploy identity's Role Based Access Control Administrator grant had no condition**
+  (board AZURE ARCH-10). `Initialize-CnaGitHubSecrets.ps1` assigned that role to each
+  environment's deploy service principal on the appliance resource group with nothing
+  constraining it. The role carries `Microsoft.Authorization/roleAssignments/write` and
+  `/delete`, so unconditioned it could grant any role — Owner included — to any principal in
+  that resource group: a path from deploy rights to ownership of the RG. The assignment now
+  carries Microsoft's "constrain roles" ABAC condition, condition version 2.0, built by a new
+  `Get-ConstrainedRoleAssignmentCondition` from a declared table
+  (`$script:CnaTerraformAssignableRoles`) holding exactly the four roles this repository's
+  Terraform assigns: Key Vault Secrets Officer (`b86a8fe4-…cd7`), Key Vault Secrets User
+  (`4633458b-…e6`), Storage Blob Data Contributor (`ba92f5b4-…fe`) and Cognitive Services User
+  (`a97b65f3-…08`). Both actions are constrained — the create clause reads the role id from
+  `@Request`, the delete clause from `@Resource` — because a write-only condition would still
+  let the identity delete any role assignment in scope. `New-DeployServicePrincipal` now takes
+  a `-RoleConditions` map and treats a live assignment as current only when it carries the
+  expected condition, so re-running the bootstrap replaces an older unconditioned assignment
+  rather than skipping it. This is declared configuration only: nothing was executed, no
+  identity was created or changed, and no condition was applied to a live tenant. On an
+  existing environment the replacement briefly deletes and re-creates the assignment, and Azure
+  RBAC propagation means a deploy started in that window can fail and need a re-run.
+- **The discovery setup script defaulted to Reader on every subscription in the tenant** (board
+  AZURE ARCH-09). Run with no arguments, `New-CnaAssessmentServicePrincipal.ps1` enumerated
+  every enabled subscription in the signed-in tenant and granted the scanner Reader on each, so
+  an operator who supplied nothing gave the appliance read access to far more than the
+  engagement may cover. The subscription scope is now always stated: `-SubscriptionIds` names
+  the engagement's subscriptions, and the new `-AllSubscriptions` switch is the explicit opt-in
+  for the tenant-wide case, which prints the full list and passes the whole grant through one
+  `ShouldProcess` gate (so `-WhatIf` shows the list and grants nothing, `-Confirm` prompts).
+  Supplying neither is an error that names both options, rather than a silently narrowed or
+  widened scope, and the two are mutually exclusive. `README.md` now documents the script, its
+  arguments and what the client is being asked to grant, which it did not before. Nothing was
+  run against a live tenant.
+- **Workload diagnostic settings were declared and never created** (board AZURE ARCH-02).
+  Both workload roots passed eight diagnostic targets — Front Door, the Container Apps
+  environment, the web and api apps, Key Vault, the storage account, PostgreSQL and, when
+  present, Foundry — to the `observability` module and never passed
+  `manage_diagnostic_settings`. The module drops every target when that flag is false and
+  false is its default, so the targets were dead code in both environments and no deploy
+  input could switch them on. Both roots now declare the variable with the platform roots'
+  name, type, description and default, verbatim, and pass it to the module the way the
+  platform roots do. **The default stays `false`**, as on the platform side, because on a
+  governed Azure Landing Zone a `setByPolicy-*` DeployIfNotExists assignment owns diagnostics
+  and managing our own races its remediation; what changes is that
+  `TF_VAR_manage_diagnostic_settings=true` now reaches the workload roots at all, where
+  before it was silently ignored. Nothing here was planned or applied against an Azure
+  account, and whether the target tenants carry that policy is still unknown.
+- **prod declared no chat model deployment** (board AZURE ARCH-01). The dev workload root set
+  `chat_deployment_enabled = true`; the prod root never set it and the module default is
+  false, so in `saas` mode the prod Foundry account would come up with zero model deployments
+  and every AI call would fail — the failure dev already hit when a name bump orphaned its
+  portal-created deployment. The prod root now declares the deployment exactly as dev does:
+  the flag, and `chat_deployment_name = var.azure_openai_deployment`. The model, version, SKU
+  and capacity are deliberately not restated at the call site; both environments take them
+  from `modules/ai/variables.tf`, so no new model id or capacity number was invented here. A
+  deployment already created in the portal under this name must be imported before a prod
+  apply, model quota in the prod region was not checked, and no plan was run.
 - **Four holes in the workflow-number reference guard**, found by an adversarial review of the
   port of this guard into the AWS sibling and each proved by mutation. The same defects were
   here, because the sibling's copy came from this one.
@@ -131,6 +215,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported, and a planted `` `443` `` correctly is not.
 
 ### Security
+- **Three workflow credential and input-handling defects, fixed the way the AWS sibling already
+  fixed them** (board issues AZURE ARCH-13, ARCH-14, ARCH-15), each with a guard in
+  `scripts/ci/test_workflow_regressions.py` that fails against the pre-fix file.
+  1. **`230-image-update` validated the core's manifest one line at a time.**
+     `printf '%s' "$V" | grep -Eq '^...$'` matches a *line*, so a manifest value whose first
+     line was well formed passed the check and carried its remaining lines into
+     `$GITHUB_OUTPUT` as extra `KEY=VALUE` pairs. Every value is now matched whole with bash's
+     `[[ =~ ]]` against a pattern declared once as an `RE_*` variable, and every write goes
+     through an `emit` helper that refuses a line break outright and writes a heredoc with a
+     random delimiter, so a value can neither forge a second key nor close its own block.
+     Reproduced end to end before and after: a `digests.api` value ending `\nINJECTED=yes`
+     previously exited 0 and wrote an `INJECTED` key into `$GITHUB_OUTPUT`; it now exits 1 and
+     writes nothing.
+  2. **Every `actions/create-github-app-token` step minted a full-permission installation
+     token.** All five call sites now declare the least they need: `permission-contents: read`
+     in `230` (it reads one file from the core), and `permission-metadata: read` plus
+     `permission-environments` — `read` in `210`'s plan job and in `350`/`360` drift, `write`
+     only in `210`'s apply job — for the `github` Terraform provider, which exists here solely
+     to manage the workload's two `github_actions_environment_variable` resources. Unlike the
+     AWS sibling, this appliance genuinely needs one write; it is the only one, and the guard
+     holds it in an explicit allow-list.
+  3. **The App token travelled on `curl`'s command line**, where `argv` is readable through
+     `/proc` by every process in the job, against this repository's stated rule. Both `230`
+     call sites and `100-validate-prereqs` now pass the credential through `curl --config` on a
+     file `mktemp` creates mode 600 and a `trap` removes. `100`'s Docker Hub `-u` credential
+     moved the same way.
+
 - **`320-publish-portal` no longer runs the CLI image by the floating `latest` tag** (board
   AZURE ARCH-08). The workflow took an `image_tag` input that defaulted to `latest`, pulled by
   that tag, and ran `cna publish` in the resulting container with the workflow's Azure login

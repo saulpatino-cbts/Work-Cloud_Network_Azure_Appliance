@@ -146,6 +146,88 @@ def run_core_source_guard(owner, repo, identity):
         },
     )
 
+APP_TOKEN_ACTION = "actions/create-github-app-token@"
+# A credential on a command line is visible in /proc/<pid>/cmdline to every
+# process in the job; CLAUDE.md forbids it. Both forms below put one there.
+# The `(` lets the guard see a header built inside a bash array: H=(-H "...").
+CURL_HEADER_ARGUMENT = re.compile(r"(?:^|[\s(])(?:-H|--header)\s+[\"']?Authorization:")
+CURL_USER_ARGUMENT = re.compile(r"(?:^|[\s(])(?:-u|--user)\s+[\"']?[^\s\"']*\$")
+# `RE_NAME='...'` declarations inside a workflow's shell body.
+SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILINE)
+INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
+
+#: The only `permission-*` grants above `read` this repository allows, as
+#: (workflow, job, permission) — every other App token must be read-only.
+#: 210's apply job creates and updates the workload's two
+#: `github_actions_environment_variable` resources; nothing else writes.
+ALLOWED_APP_TOKEN_WRITES = frozenset(
+    {
+        ("210-deploy.yml", "apply", "permission-environments"),
+    }
+)
+
+
+def github_output(text):
+    """Parse a $GITHUB_OUTPUT file the way the Actions runner does.
+
+    Two forms are legal and 230 writes the second: `KEY=VALUE` on one line, and
+    a heredoc `KEY<<DELIMITER` whose value runs until a line equal to DELIMITER.
+    230's `emit` helper uses the heredoc with a random delimiter so a value can
+    neither forge a second key nor close its own block (AZURE ARCH-13); a parser
+    that only understood `KEY=VALUE` would read the delimiter line as a key and
+    miss the value entirely, which is how this parser came to exist.
+    """
+    values = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not line:
+            continue
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            key, delimiter = line.split("<<", 1)
+            body = []
+            while index < len(lines) and lines[index] != delimiter:
+                body.append(lines[index])
+                index += 1
+            if index >= len(lines):
+                raise AssertionError(f"heredoc for {key!r} is never closed by {delimiter!r}")
+            index += 1
+            values[key] = "\n".join(body)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+        else:
+            raise AssertionError(f"line is neither KEY=VALUE nor KEY<<DELIMITER: {line!r}")
+    return values
+
+
+def top_level_alternatives(pattern):
+    """Split an ERE on its top-level `|`, leaving groups and classes intact."""
+    parts, depth, current = [], 0, ""
+    for character in pattern:
+        if character in "([":
+            depth += 1
+        elif character in ")]":
+            depth -= 1
+        if character == "|" and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += character
+    parts.append(current)
+    return parts
+
+
+def step_scripts(workflow):
+    """Every shell body in a parsed workflow, as (job, step name, script)."""
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            if "run" in step:
+                yield job_name, step.get("name", step.get("id", "")), step["run"]
+
+
 
 class _NoDuplicateKeysLoader(yaml.SafeLoader):
     """SafeLoader that records a repeated mapping key instead of silently keeping the last."""
@@ -941,6 +1023,59 @@ class WorkflowRegressionTests(unittest.TestCase):
                     expected,
                     f"{why}: " + result.stdout + result.stderr,
                 )
+    def test_app_tokens_narrow_their_permissions(self):
+        # AZURE ARCH-14: without a `permission-*` input create-github-app-token
+        # mints a token holding every permission the App installation has, for
+        # the whole job — in 210, 350 and 360 that job also holds the Azure
+        # session. Each call site declares the least it needs: 230 reads one
+        # file from the core, and the `github` Terraform provider reads (plan,
+        # drift) or writes (apply) this repository's environment variables.
+        found = 0
+        writes = set()
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if not str(step.get("uses", "")).startswith(APP_TOKEN_ACTION):
+                        continue
+                    found += 1
+                    with self.subTest(workflow=path.name, job=job_name, step=step.get("name", "")):
+                        inputs = step.get("with") or {}
+                        granted = {
+                            key: str(value)
+                            for key, value in inputs.items()
+                            if key.startswith("permission-")
+                        }
+                        self.assertTrue(
+                            granted,
+                            "declare the permissions this token needs; the default is all of them",
+                        )
+                        self.assertEqual(
+                            sorted(set(granted.values()) - {"read", "write"}),
+                            [],
+                            f"{granted} grants a level this guard does not know",
+                        )
+                        for key, value in granted.items():
+                            if value == "write":
+                                writes.add((path.name, job_name, key))
+        self.assertGreaterEqual(found, 5)
+        # A new write must be added to the allow-list deliberately, with the
+        # comment at the call site saying why the step cannot do with a read.
+        self.assertEqual(writes, set(ALLOWED_APP_TOKEN_WRITES))
+
+    def test_no_workflow_puts_a_credential_on_a_curl_command_line(self):
+        # AZURE ARCH-15: argv is readable by every process in the job through
+        # /proc. Credentials reach curl through a config file instead.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job_name, step_name, script in step_scripts(workflow):
+                for number, line in enumerate(script.splitlines(), 1):
+                    if line.lstrip().startswith("#"):
+                        continue
+                    where = f"{path.name} / {job_name} / {step_name} line {number}"
+                    with self.subTest(where=where):
+                        self.assertIsNone(CURL_HEADER_ARGUMENT.search(line), line.strip())
+                        self.assertIsNone(CURL_USER_ARGUMENT.search(line), line.strip())
 
     def test_app_tokens_are_scoped_to_one_repository(self):
         # An unscoped App token spans every repository the App is installed on.
@@ -995,6 +1130,126 @@ class WorkflowRegressionTests(unittest.TestCase):
             result = subprocess.run([BASH, str(script)], capture_output=True, text=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unexpected mocked operation matched", result.stderr)
+
+
+class ManifestValueInjectionTests(unittest.TestCase):
+    """AZURE ARCH-13: no value out of the core's manifest may forge a workflow key."""
+
+    #: The environments the compare step loops over when it emits per-environment outputs.
+    LOOPED_ENVIRONMENTS = ("dev", "prod")
+    #: The per-environment output suffixes that loop writes.
+    LOOPED_SUFFIXES = ("_behind", "_ai_mode")
+    #: The outputs written once, by name.
+    DIRECT_OUTPUTS = (
+        "sha_tag",
+        "api_image",
+        "web_image",
+        "migrator_image",
+        "source_repo",
+        "source_run_id",
+    )
+
+    def setUp(self):
+        self.workflow = yaml.safe_load(
+            (WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8")
+        )
+        self.script = next(
+            step for step in self.workflow["jobs"]["detect"]["steps"] if step.get("id") == "compare"
+        )["run"]
+        self.code = [
+            line for line in self.script.splitlines() if not line.lstrip().startswith("#")
+        ]
+
+    def test_manifest_values_are_matched_whole_not_line_by_line(self):
+        # `printf '%s' "$V" | grep -Eq '^...$'` matches one LINE: a value whose
+        # first line is well formed passed, carrying its remaining lines into
+        # $GITHUB_OUTPUT as extra keys. Bash's [[ =~ ]] matches the whole value.
+        code = "\n".join(self.code)
+        self.assertNotIn("grep -Eq", code)
+        self.assertNotIn("grep -q", code)
+        self.assertIn('if [[ ! "$VALUE" =~ $PATTERN ]]; then', code)
+
+    def test_every_workflow_file_write_in_the_compare_step_goes_through_emit(self):
+        writes = [
+            line.strip()
+            for line in self.code
+            if "GITHUB_OUTPUT" in line or "GITHUB_ENV" in line
+        ]
+        self.assertTrue(writes)
+        for line in writes:
+            with self.subTest(line=line):
+                self.assertTrue(line.startswith('emit "$GITHUB_OUTPUT"'), line)
+        for key in self.DIRECT_OUTPUTS:
+            with self.subTest(key=key):
+                self.assertIn(f'emit "$GITHUB_OUTPUT" {key}', self.script)
+        for suffix in self.LOOPED_SUFFIXES:
+            with self.subTest(key=suffix):
+                self.assertIn(f'emit "$GITHUB_OUTPUT" "${{ENV_NAME}}{suffix}"', self.script)
+        loop = "for ENV_NAME in " + " ".join(self.LOOPED_ENVIRONMENTS) + "; do"
+        self.assertIn(loop, self.script)
+        # Every declared job output is written, and nothing else is.
+        emitted = {
+            *self.DIRECT_OUTPUTS,
+            *(
+                environment + suffix
+                for environment in self.LOOPED_ENVIRONMENTS
+                for suffix in self.LOOPED_SUFFIXES
+            ),
+        }
+        self.assertEqual(emitted, set(self.workflow["jobs"]["detect"]["outputs"]))
+        self.assertEqual(len(writes), len(self.DIRECT_OUTPUTS) + len(self.LOOPED_SUFFIXES))
+
+    def test_emit_refuses_a_line_break_and_writes_a_random_delimited_heredoc(self):
+        self.assertIn("*$'\\n'* | *$'\\r'*", self.script)
+        self.assertIn("refusing to write it to a workflow file", self.script)
+        self.assertIn('DELIMITER="cna_$(openssl rand -hex 16)"', self.script)
+        self.assertIn(
+            """printf '%s<<%s\\n%s\\n%s\\n' "$KEY" "$DELIMITER" "$VALUE" "$DELIMITER" >> "$FILE\"""",
+            self.script,
+        )
+
+    def test_every_expected_form_is_declared_once_and_anchored_end_to_end(self):
+        code = "\n".join(self.code)
+        declared = {}
+        for name, raw in SHELL_PATTERN_DECLARATION.findall(code):
+            self.assertNotIn(name, declared, f"{name} is declared twice")
+            declared[name] = raw.strip().strip('"').strip("'")
+        self.assertTrue(declared, "the expected forms must be declared, not spelled out inline")
+        # The one shell variable a pattern may interpolate is the namespace,
+        # and only after it has been matched against its own declared form.
+        namespace_check = 'if [[ ! "$DOCKERHUB_NAMESPACE" =~ $RE_NAMESPACE ]]; then'
+        self.assertIn(namespace_check, code)
+        interpolating = [
+            index
+            for index, line in enumerate(self.code)
+            if SHELL_PATTERN_DECLARATION.match(line) and INTERPOLATED_NAMESPACE in line
+        ]
+        self.assertTrue(interpolating)
+        self.assertLess(
+            next(index for index, line in enumerate(self.code) if namespace_check in line),
+            min(interpolating),
+            "the namespace must be validated before a pattern interpolates it",
+        )
+        for name, pattern in declared.items():
+            with self.subTest(pattern=name):
+                resolved = pattern.replace(INTERPOLATED_NAMESPACE, "namespace")
+                for other, value in declared.items():
+                    resolved = resolved.replace(
+                        "${" + other + "}", value.replace(INTERPOLATED_NAMESPACE, "namespace")
+                    )
+                self.assertNotIn("${", resolved, "unresolved reference in a pattern")
+                for branch in top_level_alternatives(resolved):
+                    self.assertTrue(branch.startswith("^"), branch)
+                    self.assertTrue(branch.endswith("$"), branch)
+        # Every emit call must name one of the declared forms; no call site
+        # spells a pattern out again (CLAUDE.md: never hardcode at a call site).
+        used = re.findall(
+            r'emit "\$GITHUB_OUTPUT"[^\n]*"(\$RE_[A-Z0-9_]+)"\s*$', self.script, re.MULTILINE
+        )
+        self.assertTrue(used)
+        for reference in used:
+            with self.subTest(reference=reference):
+                self.assertIn(reference.lstrip("$"), declared)
 
 
 #: Interpreters each published CNA image actually provides, read from the core
@@ -1386,7 +1641,7 @@ class RetiredWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected == 0:
-                    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+                    outputs = github_output(output.read_text(encoding="utf-8"))
                     self.assertEqual(outputs["api_image"], image("api") + "@sha256:" + "1" * 64)
                     self.assertEqual(outputs["web_image"], image("web") + "@sha256:" + "2" * 64)
                     self.assertEqual(outputs["migrator_image"], image("migrator") + "@sha256:" + "3" * 64)

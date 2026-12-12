@@ -65,6 +65,10 @@ jobs:
         run: bash -n scripts/ci/validate_core_source.sh
       - name: Front Door managed rule-set guard (AZURE ARCH-26 class)
         run: python3 scripts/ci/test_frontdoor_managed_rule_sets.py
+      - name: Workload root diagnostics and parity guard
+        run: python3 scripts/ci/test_workload_root_parity.py
+      - name: Least-privilege RBAC guard
+        run: python3 scripts/ci/test_least_privilege_rbac.py
       - name: Check the database probe script parses
         # scripts/ci/probe_db_reachable.js is the only JavaScript here and there is
         # no package.json, so nothing else in CI would ever load it. Without this a
