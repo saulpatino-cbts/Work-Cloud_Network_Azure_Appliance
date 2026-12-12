@@ -168,7 +168,7 @@ variable "alert_frontdoor_origin_health_threshold_percent" {
 }
 
 variable "alert_container_app_restart_threshold" {
-  description = "RestartCount total in the window above which a container app restart alert fires. Above zero so that a single replica recycle is not an alert."
+  description = "Lifetime RestartCount above which a container app restart alert fires. RestartCount is cumulative per replica and the alert aggregates it with Maximum, so this reads as 'a replica has restarted more than N times since it was created', not 'N restarts in the window'. Above zero so that a single replica recycle is not an alert; the alert clears when Container Apps replaces the replica rather than on a timer."
   type        = number
   default     = 3
   nullable    = false

@@ -56,6 +56,23 @@ resource "azurerm_subnet" "database" {
   virtual_network_name = azurerm_virtual_network.platform.name
   address_prefixes     = var.subnet_database_prefixes
 
+  # Declared, not left to Azure. Microsoft: "The Microsoft.Storage service
+  # endpoint is automatically configured on the delegated subnet when the first
+  # server is provisioned in that subnet. This configuration ensures reliable
+  # routing of traffic to the Azure Storage accounts used for uploading
+  # Write-Ahead Log (WAL) files. Removing this endpoint may disrupt
+  # connectivity and can lead to unintended consequences for core service
+  # operations."
+  # https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-networking-private
+  # (read 2026-12-12)
+  #
+  # The hazard is that the service adds it behind Terraform's back. Left out of
+  # the configuration, a later apply can send an empty list and take it away,
+  # which would break WAL archival - the very path the deny-internet rule below
+  # makes load-bearing. Stating it here makes the value Terraform's, and the
+  # apply a no-op on an environment where the service already enabled it.
+  service_endpoints = ["Microsoft.Storage"]
+
   delegation {
     name = "postgres-flexible-delegation"
 
@@ -160,6 +177,28 @@ resource "azurerm_network_security_rule" "database_from_container_apps_postgres"
   network_security_group_name = azurerm_network_security_group.database.name
 }
 
+# The receive half of the 5432 path Microsoft documents (issue #78 review).
+# `database_deny_other_vnet_inbound` below has source_address_prefix
+# "VirtualNetwork", and the delegated subnet is inside the virtual network, so
+# without this rule the deny at 400 drops traffic BETWEEN the primary and the
+# zone-redundant standby, which share this subnet. Microsoft's wording is "send
+# and receive traffic to destination port 5432 within the [...] subnet": the
+# outbound allow alone is not the requirement. prod runs
+# high_availability_enabled = true, so this is the path a failover uses.
+resource "azurerm_network_security_rule" "database_from_database_postgres" {
+  name                        = "allow-db-to-db-5432-inbound"
+  priority                    = 110
+  direction                   = "Inbound"
+  access                      = "Allow"
+  protocol                    = "Tcp"
+  source_port_range           = "*"
+  destination_port_range      = "5432"
+  source_address_prefix       = azurerm_subnet.database.address_prefixes[0]
+  destination_address_prefix  = azurerm_subnet.database.address_prefixes[0]
+  resource_group_name         = azurerm_resource_group.this.name
+  network_security_group_name = azurerm_network_security_group.database.name
+}
+
 resource "azurerm_network_security_rule" "database_deny_other_vnet_inbound" {
   name                        = "deny-other-vnet-inbound"
   priority                    = 400
@@ -197,11 +236,26 @@ resource "azurerm_network_security_rule" "database_deny_other_vnet_inbound" {
 #    Database for PostgreSQL flexible server within the subnet where it's
 #    deployed, make sure to allow traffic to destination port 5432 within the
 #    subnet, and also to Storage, by using the service tag Storage as a
-#    destination. [...] The required destination TCP port for Storage is 443."
+#    destination."
 #   https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-networking-private
 #   (read 2026-12-12)
 #
-# So the two allows below are load-bearing, not defensive: without them a
+# The same page gives the port for the Storage path as 443, in its read-replica
+# paragraph: "The required destination TCP port for Storage is 443." That
+# sentence is about cross-region replicas, so it is cited separately rather than
+# folded into the quote above; 443 is the Storage data-plane port either way,
+# and the subnet's Microsoft.Storage service endpoint (declared on
+# azurerm_subnet.database) keeps the traffic on the Azure backbone.
+#
+# Microsoft also states the general form of what these rules do: "By default,
+# NSGs allow outbound internet traffic and also allow traffic from your virtual
+# network to Azure services. [...] If you want to deny all outbound internet
+# traffic and allow only traffic to specific Azure services, you can do so using
+# service tags in your NSGs."
+# https://learn.microsoft.com/azure/virtual-network/virtual-network-service-endpoints-overview
+# (read 2026-12-12)
+#
+# So the three allows below are load-bearing, not defensive: without them a
 # write-ahead-log archive or a high-availability failover fails. Everything else
 # this tier could want is not in use here and is deliberately NOT opened:
 #

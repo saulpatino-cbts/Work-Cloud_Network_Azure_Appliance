@@ -44,6 +44,25 @@ resource "azurerm_monitor_action_group" "alerts" {
   short_name          = var.alert_action_group_short_name
   tags                = var.tags
 
+  # Every alert below is gated on one of the four target ids, so a caller that
+  # turns alerting on and passes no target would get this action group with
+  # nothing pointing at it - the orphan AWS ARCH-08 found, reachable through
+  # the module's own defaults. The two workload roots pass all four and the two
+  # platform roots pass enable_alerts = false, so no caller in this repository
+  # hits it; the precondition is here for the next one, because
+  # scripts/ci/test_alarm_delivery.py only evaluates the workload roots.
+  lifecycle {
+    precondition {
+      condition = (
+        var.alert_target_postgres_server_id != null ||
+        var.alert_target_frontdoor_profile_id != null ||
+        var.alert_target_container_app_web_id != null ||
+        var.alert_target_container_app_api_id != null
+      )
+      error_message = "enable_alerts is true but no alert_target_* id was supplied, which would create an action group with no alert pointing at it. Pass at least one target, or set enable_alerts = false."
+    }
+  }
+
   dynamic "email_receiver" {
     for_each = var.alert_notification_email != "" ? [var.alert_notification_email] : []
     content {
@@ -114,7 +133,7 @@ resource "azurerm_monitor_metric_alert" "postgres_availability" {
   scopes              = [var.alert_target_postgres_server_id]
   description         = "PostgreSQL flexible server reported itself unavailable for a whole window."
   severity            = 0
-  frequency           = "PT5M"
+  frequency           = "PT1M"
   window_size         = "PT5M"
   tags                = var.tags
 
@@ -195,6 +214,18 @@ resource "azurerm_monitor_metric_alert" "frontdoor_origin_health" {
 # One alert per app rather than a for_each over a map: a map argument hides
 # which apps are covered from an offline reader, and the guard resolves a
 # `!= null` gate but not the contents of a map a root passes.
+#
+# The aggregation is Maximum, not Total, and that is the whole correctness of
+# these two alerts. Microsoft describes the metric as "the CUMULATIVE number of
+# times the replica has restarted since it was created", emitted every minute.
+# Summing a cumulative counter over a fifteen-minute window adds the same
+# lifetime figure fifteen times, so one restart hours ago reads as fifteen and
+# the alert fires for as long as the replica lives. Maximum reads the counter
+# for what it is: the highest lifetime restart count any replica of this app is
+# reporting. The threshold therefore means "a replica has restarted more than N
+# times since it was created", and the alert clears when Container Apps
+# replaces the replica, not on a timer - which is the honest behaviour for a
+# crash-loop signal and is why the threshold is above zero.
 resource "azurerm_monitor_metric_alert" "container_app_web_restarts" {
   count               = var.enable_alerts && var.alert_target_container_app_web_id != null ? 1 : 0
   name                = "${var.diagnostic_setting_name_prefix}-alert-ca-web-restarts"
@@ -209,7 +240,7 @@ resource "azurerm_monitor_metric_alert" "container_app_web_restarts" {
   criteria {
     metric_namespace = "Microsoft.App/containerapps"
     metric_name      = "RestartCount"
-    aggregation      = "Total"
+    aggregation      = "Maximum"
     operator         = "GreaterThan"
     threshold        = var.alert_container_app_restart_threshold
   }
@@ -233,7 +264,7 @@ resource "azurerm_monitor_metric_alert" "container_app_api_restarts" {
   criteria {
     metric_namespace = "Microsoft.App/containerapps"
     metric_name      = "RestartCount"
-    aggregation      = "Total"
+    aggregation      = "Maximum"
     operator         = "GreaterThan"
     threshold        = var.alert_container_app_restart_threshold
   }

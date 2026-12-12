@@ -39,24 +39,37 @@ WHAT THIS GUARD ASSERTS, in each platform root:
 1. ASSOCIATION. The database NSG is associated with the database subnet. A
    rule on an NSG nothing is attached to filters nothing.
 2. NO OPEN EGRESS. No Allow rule on that NSG sends outbound traffic to
-   `Internet`, `*`, `0.0.0.0/0`, `::/0`, or to the `0.0.0.0/1` + `128.0.0.0/1`
-   split that covers the same space in two halves, including a destination that
-   arrives through a variable whose declared default is one of those.
+   `Internet`, `*`, `0.0.0.0/0`, `::/0`, `AzureCloud` or any regional form of
+   it, or to the `0.0.0.0/1` + `128.0.0.0/1` split that covers the same space
+   in two halves, including a destination that arrives through a variable whose
+   declared default is one of those.
 3. THE DENY EXISTS. An outbound Deny rule covers `Internet` for the whole
    database subnet, at a priority below Azure's 65001 default.
 4. THE TWO DOCUMENTED ALLOWS EXIST, with the exact protocol, port and
    destination the page above states, and at priorities that beat the deny.
-5. NO FORCED TUNNEL. No route table is associated with the database subnet.
+5. THE RETURN PATH IS OPEN. An inbound Allow carries 5432 from the database
+   subnet to itself, above the inbound deny that covers VirtualNetwork. An NSG
+   filters each direction separately, and Microsoft's wording is "send AND
+   receive"; the outbound allow alone leaves a zone-redundant standby unable to
+   receive from its primary. Checks 2-4 cannot see this, because they filter to
+   the Outbound direction before their first assertion.
+6. THE DELEGATED SUBNET DECLARES `Microsoft.Storage` in `service_endpoints`.
+   The PostgreSQL service configures it on the delegated subnet itself; leaving
+   it out of the configuration makes every plan want to remove it, and
+   Microsoft warns that removing it "may disrupt connectivity".
+   https://learn.microsoft.com/azure/virtual-network/virtual-network-service-endpoints-overview
+   (read 2026-12-12)
+7. NO FORCED TUNNEL. No route table is associated with the database subnet.
    Microsoft documents a catch-all 0.0.0.0/0 route to a network virtual
    appliance on this subnet as unsupported and able to break high availability.
-6. NO ENDPOINT INGRESS FROM THE DATABASE TIER. No NSG rule admits the database
+8. NO ENDPOINT INGRESS FROM THE DATABASE TIER. No NSG rule admits the database
    subnet into the private-endpoint subnet; the database is not a caller of
    those endpoints, and the AWS finding's third item was exactly such a rule
    admitting a caller that cannot exist.
 
 And, across the security module:
 
-7. THE PRIVATE ENDPOINT SET IS PINNED, each entry with the consumer that
+9. THE PRIVATE ENDPOINT SET IS PINNED, each entry with the consumer that
    justifies it. Adding or removing an endpoint fails the build until the table
    below is updated with the consumer, which is the ARCH-09 question. A private
    endpoint with no consumer is billed every hour here, so this is a cost
@@ -68,8 +81,8 @@ WHAT IT DOES NOT PROVE:
     cannot show what the applied NSG looks like, whether an effective security
     rule from Azure Virtual Network Manager overrides it, or whether the
     documented storage path is actually in use.
-  * Nothing about the `Microsoft.Storage` service endpoint the service adds to
-    the delegated subnet itself on first provision; that is not in Terraform.
+  * Nothing about whether the applied subnet actually carries the service
+    endpoint. Check 6 reads the configuration, not the subnet.
   * It reads literal HCL as text. Any destination, priority or gate outside the
     small grammar below is reported as CANNOT RESOLVE OFFLINE and FAILS by that
     name. It is never treated as "fine" and never passes silently.
@@ -107,7 +120,13 @@ AZURE_DEFAULT_ALLOW_INTERNET_OUTBOUND_PRIORITY = 65001
 # Every destination that reaches the public internet, in the forms this
 # repository could write. The two halves of the split cover 0.0.0.0/0 between
 # them, which is how an open rule hides from a scan for the whole range.
-OPEN_DESTINATIONS = {"internet", "*", "0.0.0.0/0", "::/0", "any"}
+OPEN_DESTINATIONS = {"internet", "*", "0.0.0.0/0", "::/0", "any", "azurecloud"}
+# AzureCloud, and every regional form of it (AzureCloud.eastus2), is the whole
+# public IP range of Azure. It is not the internet, and it is not a narrow
+# destination either: an Allow to it from this subnet would reach every public
+# Azure endpoint in the region, which is the open path written as a service
+# tag. Matched by prefix because the regional names cannot be enumerated.
+OPEN_DESTINATION_PREFIXES = ("azurecloud.",)
 SPLIT_HALVES = {"0.0.0.0/1", "128.0.0.0/1"}
 
 # The two paths Microsoft documents, pinned so that deleting one fails here.
@@ -122,6 +141,26 @@ REQUIRED_EGRESS_ALLOWS = {
         "service tag"
     ),
 }
+
+# Replication and high availability are a two-way path, and an NSG filters each
+# direction separately. The subnet's inbound side therefore needs the same
+# 5432 allow as its outbound side, above any deny that covers VirtualNetwork -
+# which the database NSG has, at priority 400. Microsoft's wording is "send and
+# receive traffic to destination port 5432 within the Azure virtual network
+# subnet", and `receive` is this table.
+# (protocol, destination port, source) -> why it has to stay.
+REQUIRED_INGRESS_ALLOWS = {
+    ("Tcp", "5432", f"subnet:{DATABASE_SUBNET}"): (
+        "a zone-redundant server's standby receives replication on 5432 from the "
+        "primary in the same delegated subnet"
+    ),
+}
+
+# The service endpoint the delegated subnet needs for write-ahead-log archival.
+# The platform service configures Microsoft.Storage on the delegated subnet
+# itself; declaring it keeps Terraform from reading the service's own change as
+# drift and removing it, which Microsoft warns "may disrupt connectivity".
+REQUIRED_SUBNET_SERVICE_ENDPOINTS = {"Microsoft.Storage"}
 
 # The private endpoints this appliance is meant to have, each with the consumer
 # inside the virtual network that uses it. This is the ARCH-09 answer; it is a
@@ -414,7 +453,14 @@ def rules_for_nsg(text, nsg_name, variables):
 
 
 def _is_open(destination):
-    return destination.strip().lower() in OPEN_DESTINATIONS
+    value = destination.strip().lower()
+    return value in OPEN_DESTINATIONS or value.startswith(OPEN_DESTINATION_PREFIXES)
+
+
+def _covers_the_database_subnet(source):
+    """Does an inbound rule with this source apply to intra-subnet traffic?"""
+    value = source.strip().lower()
+    return value in {"virtualnetwork", "*", "any", f"subnet:{DATABASE_SUBNET}"}
 
 
 # ─── The checks ──────────────────────────────────────────────────────────────
@@ -512,6 +558,80 @@ def egress_findings(rules):
                 f"{deny_priority} (lower number wins in an NSG), so the deny "
                 "swallows a path Microsoft documents as required"
             )
+    return findings
+
+
+def ingress_findings(rules):
+    """The direction `egress_findings` cannot see.
+
+    It filters to Outbound before its first assertion, so a deny that blocks
+    the subnet's own replication traffic on the way IN is invisible to it. That
+    is a real defect shape here: the database NSG denies VirtualNetwork inbound
+    at 400, and without an allow above it a zone-redundant server's standby
+    never receives from its primary.
+    """
+    findings = []
+    inbound = [rule for rule in rules if rule.direction == "Inbound"]
+    allows = [rule for rule in inbound if rule.access == "Allow"]
+
+    denies = [
+        rule
+        for rule in inbound
+        if rule.access == "Deny" and _covers_the_database_subnet(rule.source)
+    ]
+    deny_priority = min((rule.priority for rule in denies), default=None)
+
+    present = {}
+    for rule in allows:
+        present[(rule.protocol, rule.destination_port, rule.source)] = rule
+    for key, reason in REQUIRED_INGRESS_ALLOWS.items():
+        rule = present.get(key)
+        if rule is None:
+            findings.append(
+                f"no inbound Allow for {key[0]}/{key[1]} from `{key[2]}`: {reason}. "
+                "An NSG filters each direction on its own, so an outbound allow "
+                "does not open the return path"
+            )
+            continue
+        if rule.destination != f"subnet:{DATABASE_SUBNET}":
+            findings.append(
+                f"{rule.label}: destination is `{rule.destination}`, not the "
+                "database subnet"
+            )
+        if deny_priority is not None and rule.priority >= deny_priority:
+            findings.append(
+                f"{rule.label}: priority {rule.priority} is not above the inbound "
+                f"deny at {deny_priority} (lower number wins in an NSG), so the "
+                "deny swallows the replication path"
+            )
+    return findings
+
+
+LIST_ENTRY = re.compile(r'"([^"]*)"')
+
+
+def subnet_service_endpoint_findings(text):
+    """The delegated subnet declares the service endpoints it depends on."""
+    findings = []
+    seen = False
+    for _, name, body in resources(text, {SUBNET_TYPE}):
+        if name != DATABASE_SUBNET:
+            continue
+        seen = True
+        expression = attribute_expression(body, "service_endpoints")
+        declared = set(LIST_ENTRY.findall(expression or ""))
+        missing = REQUIRED_SUBNET_SERVICE_ENDPOINTS - declared
+        if missing:
+            findings.append(
+                f"{SUBNET_TYPE}.{name}: service_endpoints is "
+                f"{sorted(declared) or 'absent'}, missing {sorted(missing)}. The "
+                "PostgreSQL service configures Microsoft.Storage on its delegated "
+                "subnet itself; leaving it out of the configuration makes every "
+                "plan want to remove it, and Microsoft documents removing it as "
+                "able to disrupt connectivity"
+            )
+    if not seen:
+        findings.append(f"no {SUBNET_TYPE}.{DATABASE_SUBNET} found to check")
     return findings
 
 
@@ -629,6 +749,21 @@ class RepositoryTests(unittest.TestCase):
                 findings = findings + egress_findings(rules)
                 self.assertEqual(findings, [], "\n".join(findings))
 
+    def test_the_database_tier_can_receive_its_own_replication(self):
+        for directory in PLATFORM_ROOTS:
+            with self.subTest(root=directory.parent.name):
+                text, variables = self._root(directory)
+                rules, findings = rules_for_nsg(text, DATABASE_NSG, variables)
+                self.assertTrue(rules, "no rules found for the database NSG")
+                findings = findings + ingress_findings(rules)
+                self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_the_database_subnet_declares_its_service_endpoints(self):
+        for directory in PLATFORM_ROOTS:
+            with self.subTest(root=directory.parent.name):
+                findings = subnet_service_endpoint_findings(documents(directory))
+                self.assertEqual(findings, [], "\n".join(findings))
+
     def test_no_route_table_is_associated_with_the_database_subnet(self):
         for directory in PLATFORM_ROOTS:
             with self.subTest(root=directory.parent.name):
@@ -719,6 +854,29 @@ GOOD_RULES = (
 )
 
 
+INBOUND_DENY = rule_text(
+    "db_deny_vnet_in",
+    priority="400",
+    direction='"Inbound"',
+    access='"Deny"',
+    protocol='"*"',
+    destination_port_range='"*"',
+    source_address_prefix='"VirtualNetwork"',
+    destination_address_prefix="azurerm_subnet.database.address_prefixes[0]",
+)
+
+GOOD_INBOUND_RULES = (
+    rule_text(
+        "db_in_5432",
+        priority="110",
+        direction='"Inbound"',
+        destination_port_range='"5432"',
+        destination_address_prefix="azurerm_subnet.database.address_prefixes[0]",
+    )
+    + INBOUND_DENY
+)
+
+
 class GuardCatchesTheDefectTests(unittest.TestCase):
     def _egress(self, text, variables=None):
         rules, findings = rules_for_nsg(text, DATABASE_NSG, variables or {})
@@ -738,6 +896,98 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         findings = self._egress(text)
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("allows internet egress by default", findings[0])
+
+    # ─── inbound direction ───────────────────────────────────────────────────
+
+    def _ingress(self, text, variables=None):
+        rules, findings = rules_for_nsg(text, DATABASE_NSG, variables or {})
+        return findings + ingress_findings(rules)
+
+    def test_the_fixed_inbound_shape_passes(self):
+        self.assertEqual(self._ingress(SUBNETS + GOOD_INBOUND_RULES), [])
+
+    def test_catches_the_missing_inbound_replication_allow(self):
+        # The state this repository was in before the review: outbound 5432 was
+        # allowed, inbound was denied at 400 by the VirtualNetwork rule, and
+        # egress_findings could not see it because it filters to Outbound.
+        text = SUBNETS + GOOD_RULES + INBOUND_DENY
+        self.assertEqual(self._egress(text), [], "the egress check cannot see it")
+        findings = self._ingress(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("does not open the return path", findings[0])
+
+    def test_catches_an_inbound_allow_the_deny_outranks(self):
+        text = (
+            SUBNETS
+            + rule_text(
+                "db_in_5432",
+                priority="500",
+                direction='"Inbound"',
+                destination_port_range='"5432"',
+                destination_address_prefix="azurerm_subnet.database.address_prefixes[0]",
+            )
+            + INBOUND_DENY
+        )
+        findings = self._ingress(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("swallows the replication path", findings[0])
+
+    # ─── the AzureCloud service tag ─────────────────────────────────────────
+
+    def test_catches_an_allow_to_the_azure_cloud_service_tag(self):
+        text = SUBNETS + GOOD_RULES + rule_text(
+            "db_azurecloud",
+            priority="120",
+            protocol='"*"',
+            destination_port_range='"*"',
+            destination_address_prefix='"AzureCloud"',
+        )
+        findings = self._egress(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("opens the database tier", findings[0])
+
+    def test_catches_an_allow_to_a_regional_azure_cloud_service_tag(self):
+        text = SUBNETS + GOOD_RULES + rule_text(
+            "db_azurecloud_region",
+            priority="120",
+            protocol='"*"',
+            destination_port_range='"*"',
+            destination_address_prefix='"AzureCloud.eastus2"',
+        )
+        findings = self._egress(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("AzureCloud.eastus2", findings[0])
+
+    # ─── the delegated subnet's service endpoints ───────────────────────────
+
+    def test_the_declared_service_endpoint_passes(self):
+        text = (
+            'resource "azurerm_subnet" "database" {\n'
+            '  name              = "db"\n'
+            '  service_endpoints = ["Microsoft.Storage"]\n}\n'
+        )
+        self.assertEqual(subnet_service_endpoint_findings(text), [])
+
+    def test_catches_the_removed_service_endpoint(self):
+        findings = subnet_service_endpoint_findings(
+            'resource "azurerm_subnet" "database" {\n  name = "db"\n}\n'
+        )
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("Microsoft.Storage", findings[0])
+
+    def test_catches_a_service_endpoint_list_that_dropped_storage(self):
+        findings = subnet_service_endpoint_findings(
+            'resource "azurerm_subnet" "database" {\n'
+            '  name              = "db"\n'
+            '  service_endpoints = ["Microsoft.KeyVault"]\n}\n'
+        )
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("Microsoft.KeyVault", findings[0])
+
+    def test_a_missing_database_subnet_is_a_finding(self):
+        findings = subnet_service_endpoint_findings("")
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("found to check", findings[0])
 
     def test_catches_the_completely_ruleless_tier(self):
         # The real pre-fix state of this repository: inbound rules only.

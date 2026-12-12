@@ -50,6 +50,12 @@ WHAT THIS GUARD ASSERTS, exactly:
    paths in `210-deploy.yml` and the one in each of `350-drift-dev.yml` and
    `360-drift-prod.yml`. Wiring deploy alone makes every drift run report the
    address as a change, which is the failure mode the issue called out.
+   The check is anchored to the step: a workload plan step is one that runs
+   `terraform plan` with a working directory ending in `/workload`, its own or
+   its job's default, and each of the three lines must be inside THAT step.
+   Counting the lines over the whole file, as the first version of this guard
+   did, passes when they all sit in the platform step, and passes on a line
+   that is commented out.
 
 WHAT IT DOES NOT PROVE:
 
@@ -151,16 +157,21 @@ PINNED_METRICS = {
         "Average",
         "LessThan",
     ),
+    # Maximum, not Total. Microsoft documents RestartCount as the cumulative
+    # number of restarts of a replica since it was created, emitted once a
+    # minute; Total sums that lifetime figure once per sample, so a single old
+    # restart reads as one per minute of the window and the alert never
+    # clears. Changing this back to Total is the defect this row pins.
     "container_app_web_restarts": (
         "Microsoft.App/containerapps",
         "RestartCount",
-        "Total",
+        "Maximum",
         "GreaterThan",
     ),
     "container_app_api_restarts": (
         "Microsoft.App/containerapps",
         "RestartCount",
-        "Total",
+        "Maximum",
         "GreaterThan",
     ),
 }
@@ -929,38 +940,117 @@ def metric_findings(module_text):
 # ─── 6. Deploy-time wiring ───────────────────────────────────────────────────
 
 
+# The three properties a workload plan step must have, each with the sentence
+# that says what goes wrong when it does not.
+WIRING_CHECKS = (
+    (
+        "VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.%s }}" % DEPLOY_VARIABLE,
+        f"does not read vars.{DEPLOY_VARIABLE} into the step environment",
+    ),
+    (
+        'ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")',
+        "does not resolve the address through optional_var, so an unset "
+        "repository variable reaches Terraform as the literal string it was "
+        "given rather than as empty",
+    ),
+    (
+        '-var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}"',
+        "does not pass alarm_notification_email to the workload plan, so this "
+        "path plans a different value from the others and every run reports "
+        "a change",
+    ),
+)
+
+JOB_LINE = re.compile(r"^  (?P<job>[A-Za-z0-9_.\-]+):[ \t]*$", re.M)
+STEP_LINE = re.compile(r"^[ \t]*-[ \t]+name:[ \t]", re.M)
+WORKING_DIRECTORY = re.compile(r"^[ \t]*working-directory:[ \t]*(?P<value>\S.*?)[ \t]*$", re.M)
+
+
+def strip_yaml_comments(text):
+    """Drop `#` comments so a commented-out line cannot satisfy a check.
+
+    Whole-line comments go entirely. An inline comment is cut at the first `#`
+    that follows whitespace outside a quoted run. This is a lexer for comments,
+    not for YAML: it is deliberately conservative, and the only cost of being
+    wrong is a finding, never a silent pass.
+    """
+    out = []
+    for line in text.split("\n"):
+        if line.lstrip().startswith("#"):
+            out.append("")
+            continue
+        single = double = False
+        cut = None
+        for index, character in enumerate(line):
+            if character == "'" and not double:
+                single = not single
+            elif character == '"' and not single:
+                double = not double
+            elif character == "#" and not single and not double:
+                if index == 0 or line[index - 1] in " \t":
+                    cut = index
+                    break
+        out.append(line if cut is None else line[:cut].rstrip())
+    return "\n".join(out)
+
+
+def workload_plan_steps(text):
+    """Every step in `text` that runs `terraform plan` in a workload root.
+
+    A step owns the lines from its `- name:` to the next step's. Its working
+    directory is its own `working-directory:` when it declares one, and the
+    job's `defaults.run.working-directory` otherwise - which is why a plan step
+    that inherits a platform default is not counted, and one that inherits a
+    workload default is. Counting substrings over the whole file instead would
+    let the three lines sit in any step, or in a comment, and still pass.
+    """
+    code = strip_yaml_comments(text)
+    jobs = [match.start() for match in JOB_LINE.finditer(code)]
+    if not jobs:
+        jobs = [0]
+    bounds = jobs + [len(code)]
+    steps = []
+    for start, end in zip(bounds, bounds[1:]):
+        job = code[start:end]
+        offsets = [match.start() for match in STEP_LINE.finditer(job)]
+        header = job[: offsets[0]] if offsets else job
+        header_directory = WORKING_DIRECTORY.findall(header)
+        default = header_directory[-1] if header_directory else None
+        for first, last in zip(offsets, offsets[1:] + [len(job)]):
+            body = job[first:last]
+            if "terraform plan" not in body:
+                continue
+            own = WORKING_DIRECTORY.search(body)
+            directory = own.group("value") if own else default
+            if directory is None:
+                continue
+            if directory.rstrip("/").endswith("/workload"):
+                steps.append((body.split("\n", 1)[0].strip(), body))
+    return steps
+
+
+def workflow_text_findings(name, text, expected_paths):
+    steps = workload_plan_steps(text)
+    findings = []
+    for title, body in steps:
+        for needle, complaint in WIRING_CHECKS:
+            if needle not in body:
+                findings.append(f"{name}: the step `{title}` {complaint}")
+    if len(steps) < expected_paths:
+        findings.append(
+            f"{name}: found {len(steps)} workload plan step(s), expected at "
+            f"least {expected_paths}. A path that is no longer recognised is "
+            "a path this guard stopped checking, which is the same as one that "
+            "was never wired"
+        )
+    return findings
+
+
 def workflow_findings(name, expected_paths):
     path = WORKFLOWS / name
     if not path.exists():
         return [f"{name}: missing"]
-    text = path.read_text(encoding="utf-8")
-    findings = []
-    checks = (
-        (
-            f"VAR_ALARM_NOTIFICATION_EMAIL: ${{{{ vars.{DEPLOY_VARIABLE} }}}}",
-            f"does not read vars.{DEPLOY_VARIABLE} into the step environment",
-        ),
-        (
-            'ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")',
-            "does not resolve the address through optional_var, so an unset "
-            "repository variable reaches Terraform as the literal string it was "
-            "given rather than as empty",
-        ),
-        (
-            '-var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}"',
-            "does not pass alarm_notification_email to the workload plan, so this "
-            "path plans a different value from the others and every run reports "
-            "a change",
-        ),
-    )
-    for needle, complaint in checks:
-        found = text.count(needle)
-        if found != expected_paths:
-            findings.append(
-                f"{name}: {complaint} on every workload plan path "
-                f"(found {found}, expected {expected_paths})"
-            )
-    return findings
+    return workflow_text_findings(name, path.read_text(encoding="utf-8"), expected_paths)
 
 
 # ─── Tests over the real tree ────────────────────────────────────────────────
@@ -1054,6 +1144,70 @@ class RepositoryTests(unittest.TestCase):
 
 # ─── Negative self-tests: each is a real defect shape, or a way past an
 #     earlier version of this guard ─────────────────────────────────────────
+
+# ─── Workflow fixtures for the step-anchored parsing self-tests ─────────────
+
+_WIRED_ENV = """        env:
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
+        run: |
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
+          terraform plan -out=tfplan \\
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}"
+"""
+
+# Every line the guard looks for is in the file, three times over, and the
+# workload step has none of them.
+WIRED_PLATFORM_ONLY = (
+    """jobs:
+  plan:
+    steps:
+      - name: Terraform plan (platform)
+        working-directory: infra/terraform/environments/dev/platform
+"""
+    + _WIRED_ENV
+    + """      - name: Terraform plan (workload)
+        working-directory: infra/terraform/environments/dev/workload
+        run: |
+          terraform plan -out=tfplan
+"""
+)
+
+WIRED_BUT_COMMENTED = (
+    """jobs:
+  plan:
+    steps:
+      - name: Terraform plan (workload)
+        working-directory: infra/terraform/environments/dev/workload
+        env:
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
+        run: |
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
+          terraform plan -out=tfplan \\
+            # -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}"
+"""
+)
+
+WIRED_BY_JOB_DEFAULT = (
+    """jobs:
+  plan:
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/dev/workload
+    steps:
+      - name: Terraform plan
+"""
+    + _WIRED_ENV
+)
+
+PLATFORM_BY_JOB_DEFAULT = """jobs:
+  plan:
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/dev/platform
+    steps:
+      - name: Terraform plan
+        run: terraform plan -out=tfplan
+"""
 
 ALERT = """resource "azurerm_monitor_metric_alert" "x" {
   name = "x"
@@ -1360,15 +1514,50 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
     # ─── deploy-time wiring ──────────────────────────────────────────────────
 
     def test_a_workflow_count_mismatch_is_a_finding(self):
-        # 210 holds two workload plan paths; claiming one more than exists must
-        # fail, which is what catches a path that was never wired.
+        # 210 holds two workload plan steps; requiring one more than exists
+        # must fail, which is what catches a path that was never wired.
         findings = workflow_findings("210-deploy.yml", 3)
-        self.assertEqual(len(findings), 3, findings)
-        self.assertTrue(any("drift" not in f for f in findings))
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("expected at least 3", findings[0])
 
     def test_a_missing_workflow_is_a_finding(self):
-        findings = workflow_findings("999-does-not-exist.yml", 1)
-        self.assertEqual(findings, ["999-does-not-exist.yml: missing"])
+        findings = workflow_findings("no-such-workflow.yml", 1)
+        self.assertEqual(findings, ["no-such-workflow.yml: missing"])
+
+    # ─── step-anchored parsing: the ways past the counting version ──────────
+
+    def test_the_wiring_in_the_platform_step_does_not_satisfy_the_workload_step(self):
+        # The defect the counting version could not see: the three lines are
+        # all present in the file, in the right number, in the wrong step.
+        findings = workflow_text_findings("x.yml", WIRED_PLATFORM_ONLY, 1)
+        self.assertEqual(len(findings), 3, findings)
+        self.assertTrue(
+            all("Terraform plan (workload)" in f for f in findings), findings
+        )
+        # The platform step satisfies every substring the old version counted.
+        for needle, _ in WIRING_CHECKS:
+            self.assertIn(needle, WIRED_PLATFORM_ONLY)
+
+    def test_a_commented_out_line_does_not_satisfy_a_check(self):
+        findings = workflow_text_findings("x.yml", WIRED_BUT_COMMENTED, 1)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("does not pass alarm_notification_email", findings[0])
+
+    def test_a_plan_step_inheriting_a_workload_job_default_is_still_checked(self):
+        findings = workflow_text_findings("x.yml", WIRED_BY_JOB_DEFAULT, 1)
+        self.assertEqual(findings, [], findings)
+        self.assertEqual(len(workload_plan_steps(WIRED_BY_JOB_DEFAULT)), 1)
+
+    def test_a_plan_step_inheriting_a_platform_job_default_is_not_counted(self):
+        self.assertEqual(workload_plan_steps(PLATFORM_BY_JOB_DEFAULT), [])
+
+    def test_the_real_workflows_are_the_ones_the_table_names(self):
+        # The parser finding nothing would make every check above vacuous, so
+        # assert the discovered count directly against the table.
+        for name, expected in sorted(WORKLOAD_PLAN_PATHS.items()):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                self.assertEqual(len(workload_plan_steps(text)), expected)
 
 
 if __name__ == "__main__":
