@@ -27,20 +27,43 @@ on:
         default: ""
         type: string
       previous_api_image:
-        description: Previous API image reference for rollback operations
+        description: Previous API image, pinned reference. Leave this AND previous_web_image both empty to roll back to the newest approved release older than the one running; supply both to target a specific one. One without the other is refused.
         required: false
         default: ""
         type: string
       previous_web_image:
-        description: Previous web image reference for rollback operations
+        description: Previous web image, pinned reference. Leave this AND previous_api_image both empty to roll back to the newest approved release older than the one running; supply both to target a specific one. One without the other is refused.
         required: false
         default: ""
         type: string
-      # NOTE: previous_migrator_image is exposed on workflow_call only (below),
-      # a choice made when GitHub's 10-input cap on workflow_dispatch was full.
-      # A rollback started from the dialog takes the migrator from the
-      # release-catalog record that deployed previous_api_image; workflow_call
-      # callers may pass previous_migrator_image explicitly.
+      # NOTE: previous_migrator_image is exposed on workflow_call only (below).
+      # The reason recorded here used to be "GitHub's 10-input cap on
+      # workflow_dispatch was full". That is wrong twice over: the documented
+      # cap is 25 top-level properties, not 10 ("The maximum number of
+      # top-level properties for `inputs` is 25.",
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs,
+      # checked 2026-12-12), and this trigger declares eight. The input is
+      # still call-only because the dispatch dialog is an incident-time
+      # surface and a third pinned reference to transcribe is the wrong thing
+      # to ask for; adding one would also change an input contract both
+      # appliances share, which CLAUDE.md forbids doing unilaterally.
+      #
+      # A rollback started from the dialog with BOTH references empty resolves
+      # all three from the release catalog (issue #31). One started with both
+      # pasted takes the migrator from the release-catalog record that
+      # deployed previous_api_image; workflow_call callers may pass
+      # previous_migrator_image explicitly. One reference without the other is
+      # refused rather than half-resolved: the resolver's result takes
+      # precedence over the inputs, so resolving on a half-filled dialog would
+      # silently discard the reference the operator did paste.
+      #
+      # That refusal covers previous_api_image and previous_web_image only. A
+      # workflow_call rollback must pass all three previous_* references or
+      # none: passing previous_migrator_image alone satisfies the resolver's
+      # condition, and the resolver's migrator then displaces the caller's.
+      # No caller does this today (230 calls 210 in release mode only). Shared
+      # with the sibling appliance — raised there as well, not fixed
+      # unilaterally.
       deploy_mode:
         description: Deployment mode
         required: true
@@ -199,6 +222,44 @@ jobs:
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
         run: bash scripts/ci/validate_client_config.sh deploy --export
 
+      # Azure issue #31 (AZURE T-110) / AWS issue #53 (AWS T-119), resolved as
+      # Option A. The policy gates used to reject a rollback whose previous_*
+      # inputs were empty, while the resolver step — in the plan job only —
+      # ran in exactly that rejected case, so resolve_rollback_target.py was
+      # unreachable from the Run-workflow dialog and the comments promised a
+      # behaviour the workflow could not deliver. The resolver now runs HERE
+      # TOO, before the gates look at the references, under the same condition
+      # and against the same catalog, so the gates judge the references the
+      # plan will actually resolve. One script, executed once per job: both
+      # jobs check out `github.sha` and the release catalog is committed, so
+      # the two runs see the same records and cannot disagree.
+      #
+      # It stays safe because nothing is relaxed: the resolver itself exits 1
+      # when the catalog holds no approved, healthy, promotion-ready release
+      # record older than the one deployed now, and every reference it returns
+      # is validated as a pinned reference by validate_image_ref below and
+      # again in the plan job.
+      #
+      # The condition is AND, not OR. With OR the resolver would also run on a
+      # HALF-filled dialog — one reference pasted, the other forgotten — and
+      # because its result takes precedence over the inputs it would silently
+      # discard the reference the operator typed and deploy the catalog's
+      # choice instead, while the run summary claimed nothing was supplied.
+      # A half-filled rollback is an operator mistake and stays a hard error
+      # below. Both jobs carry the identical condition and
+      # test_workflow_regressions.py asserts that they still do.
+      - name: Set up Python
+        if: inputs.deploy_mode == 'rollback'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Resolve rollback targets from release catalog
+        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
+        env:
+          CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
+        run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py
+
       # Deploy by digest: every image is a pinned reference supplied by the
       # caller — 230 · Image Update, the core's latest-build.json, or the
       # update-available issue. There are no defaults and floating tags are
@@ -253,13 +314,18 @@ jobs:
           fi
 
           if [ "$DEPLOY_MODE" = "rollback" ]; then
-            if [[ -z "$PREVIOUS_API_IMAGE" || -z "$PREVIOUS_WEB_IMAGE" || -z "$PREVIOUS_MIGRATOR_IMAGE" ]]; then
-              echo "::error::Rollback requires previous_api_image and previous_web_image, plus a migrator: previous_migrator_image (workflow_call) or a release-catalog record under .deployment-catalog/<env>/ whose api_image matches previous_api_image. Copy the references from latest.json or a <run_id>.json archive."
+            # EFFECTIVE_* is already set when the resolver step above ran —
+            # exactly the precedence the plan job uses, so the gates judge the
+            # references the plan will resolve (issue #31). The resolver runs
+            # only when BOTH references were left empty, so this precedence
+            # can never overwrite one the operator pasted.
+            API_IMAGE="${EFFECTIVE_API_IMAGE:-$PREVIOUS_API_IMAGE}"
+            WEB_IMAGE="${EFFECTIVE_WEB_IMAGE:-$PREVIOUS_WEB_IMAGE}"
+            MIGRATOR_IMAGE="${EFFECTIVE_MIGRATOR_IMAGE:-$PREVIOUS_MIGRATOR_IMAGE}"
+            if [[ -z "$API_IMAGE" || -z "$WEB_IMAGE" || -z "$MIGRATOR_IMAGE" ]]; then
+              echo "::error::Rollback could not determine a complete target. Leave previous_api_image AND previous_web_image both empty to roll back to the newest approved, healthy, promotion-ready release older than the one deployed now, or supply BOTH — a half-filled rollback is refused rather than guessed at. The migrator comes from previous_migrator_image (workflow_call) or from the release-catalog record under .deployment-catalog/<env>/ whose api_image matches previous_api_image."
               exit 1
             fi
-            API_IMAGE="$PREVIOUS_API_IMAGE"
-            WEB_IMAGE="$PREVIOUS_WEB_IMAGE"
-            MIGRATOR_IMAGE="$PREVIOUS_MIGRATOR_IMAGE"
           else
             API_IMAGE="$INPUT_API_IMAGE"
             WEB_IMAGE="$INPUT_WEB_IMAGE"
@@ -273,6 +339,31 @@ jobs:
             echo "EFFECTIVE_WEB_IMAGE=$WEB_IMAGE"
             echo "EFFECTIVE_MIGRATOR_IMAGE=$MIGRATOR_IMAGE"
           } >> "$GITHUB_ENV"
+          # A rollback launched with empty inputs targets whatever the catalog
+          # said was previous. The operator must be able to see what they are
+          # about to deploy, so the three references and where they came from
+          # go into the run summary here, in the first job (issue #31) — in
+          # time for the apply gate. Note for prod: this job itself runs under
+          # `environment: hub`, so its own reviewer approves BEFORE this
+          # summary exists; it is the apply approval that this informs.
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            if [ -n "${EFFECTIVE_API_IMAGE:-}" ] && [ -z "$PREVIOUS_API_IMAGE" ] && [ -z "$PREVIOUS_WEB_IMAGE" ]; then
+              ROLLBACK_SOURCE="resolved from the release catalog (no references were supplied)"
+            else
+              ROLLBACK_SOURCE="supplied as workflow inputs"
+            fi
+            {
+              echo "## Rollback target"
+              echo ""
+              echo "Source: ${ROLLBACK_SOURCE}."
+              echo ""
+              echo "| Role | Pinned reference |"
+              echo "|---|---|"
+              echo "| api | \`${API_IMAGE}\` |"
+              echo "| web | \`${WEB_IMAGE}\` |"
+              echo "| migrator | \`${MIGRATOR_IMAGE}\` |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
@@ -532,11 +623,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Identical in condition, environment and body to the copy in
+      # policy-gates (issue #31) — test_workflow_regressions.py asserts that
+      # the two conditions stay equal, so the gates cannot judge one reference
+      # set while the plan resolves another.
+      #
+      # CATALOG_DIR used to read `$GITHUB_WORKSPACE/...`. A workflow `env:`
+      # value is not expanded by a shell, so the resolver received the literal
+      # characters `$GITHUB_WORKSPACE/.deployment-catalog/<env>`, globbed an
+      # absent directory and exited 1 on every record — a second reason this
+      # path could never have worked here. It is `${{ github.workspace }}`
+      # now, which the expression evaluator does expand.
       - name: Resolve rollback targets from release catalog
-        if: inputs.deploy_mode == 'rollback' && (inputs.previous_api_image == '' || inputs.previous_web_image == '')
+        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
         env:
-          CATALOG_DIR: $GITHUB_WORKSPACE/.deployment-catalog/${{ inputs.environment }}
-        run: python3 $GITHUB_WORKSPACE/scripts/ci/resolve_rollback_target.py
+          CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
+        run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py
 
       - name: Resolve Terraform backend targets
         env:
