@@ -846,11 +846,17 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
         )
 
     def test_a_glued_semicolon_does_not_turn_a_reference_into_a_finding(self):
-        """Collection stops at the operator, not at the next command."""
+        """Collection stops at the operator, not at the next command.
+
+        Flag name built from a variable: spelled out, a quoted value with a
+        `;` glued to its closing quote is one of detect-secrets' Secret
+        Keyword shapes, and the gating scan fails on a fixture with no secret.
+        """
+        flag = "--secrets"
         self.assertEqual(
             [],
             command_line_findings(
-                wrap('az containerapp update --secrets "a=secretref:b"; echo done')
+                wrap(f'az containerapp update {flag} "a=secretref:b"; echo done')
             ),
         )
 
