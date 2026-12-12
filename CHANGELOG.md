@@ -47,6 +47,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported, and a planted `` `443` `` correctly is not.
 
 ### Security
+- **`320-publish-portal` no longer runs the CLI image by the floating `latest` tag** (board
+  AZURE ARCH-08). The workflow took an `image_tag` input that defaulted to `latest`, pulled by
+  that tag, and ran `cna publish` in the resulting container with the workflow's Azure login
+  handed in — and for `prod` it does that under the `hub` environment. There was no digest and
+  no `cosign` anywhere in the file, so a privileged run executed whatever the tag happened to
+  point at, against the platform rule that floating tags are never deployed.
+  The input is now **`cli_image`**, required, with no default: the combined form
+  `docker.io/<ns>/cna:sha-<7>@sha256:<64>`, taken from the core's
+  `.deployment-catalog/latest-build.json` (`images.cli` + `digests.cli`), exactly as `210` and
+  `220` take theirs. A floating tag, a tag-only reference or a malformed one is refused before
+  anything is pulled, and the image is then verified with the same
+  `scripts/ci/verify_image_signature.sh` the deploy workflows use — signature, SLSA provenance
+  and builder, against the `IMAGE_SIGNING_IDENTITY` variable — after `docker login`, because the
+  Docker Hub repository is private. The tag in the combined reference is not decoration: the
+  core pushes all four roles to one repository, so the digest alone does not say which image
+  this is, and the verifier binds the `cli` role to the `sha-<7>` tag shape.
+  **This moves the cosign pin inventory from six files to eight** (contract item 5): `320`
+  joins `210` and `220` here, and the sibling appliance must do the same. `CLAUDE.md` is
+  updated and `scripts/ci/test_workflow_regressions.py` asserts the new count.
+  Two guards were added and both were mutation-tested. `PortalPublishImagePinningTests` holds
+  the gate's shape — no `image_tag` input, no `latest` default anywhere, `cli_image` required
+  with no default, the signature check ordered *before* `docker run`, no reference built from
+  repository-plus-tag, and a validator pattern that demands the digest and the CLI tag shape;
+  all five fail against the pre-fix workflow. `CosignPinInventoryTests` now reads pins at job
+  and step level as well as workflow level: the 320 pin was first written in the job's `env`,
+  where the old inventory could not see it, so an undeclared pin could have been added without
+  the guard noticing. A planted job-level pin in `330-teardown` is now caught.
 - **cosign `v3.1.3` → `v3.1.6` in `210-deploy` and `220-fast-redeploy`.** These two workflows
   verify every image signature and SLSA provenance before a deploy, so they run the cosign
   release named in the core's contract item 5 — one of six pins that move together, and this

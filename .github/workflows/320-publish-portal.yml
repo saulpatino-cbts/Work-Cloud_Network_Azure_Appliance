@@ -26,10 +26,15 @@ on:
         description: 'Engagement ID (e.g. acme-20260305-a3f2)'
         required: true
         type: string
-      image_tag:
-        description: 'CNA image tag to use (default: latest)'
-        required: false
-        default: 'latest'
+      cli_image:
+        # No default. This container is handed the workflow's Azure login and,
+        # for prod, runs under the `hub` environment, so it is as privileged as
+        # a deploy and is pinned like one: the combined form
+        # docker.io/<ns>/cna:sha-<7>@sha256:<64>, exactly as 210 and 220 take
+        # their images. A floating tag is refused -- `latest` moves, and this
+        # workflow would run whatever it moved to.
+        description: 'Pinned CLI image, docker.io/<ns>/cna:sha-<7>@sha256:<64> (from the core latest-build.json: images.cli + digests.cli)'
+        required: true
         type: string
       engagement_artifact:
         description: 'Optional GitHub Actions artifact name containing the engagements/ content'
@@ -46,6 +51,17 @@ on:
         required: false
         default: ''
         type: string
+
+# The identity this appliance trusts to have signed the image, taken from the
+# repository variable only -- never from the core's manifest, a dispatch
+# payload or an input -- the issuer every GitHub Actions signer shares, and the
+# cosign release that verifies them (keep in step with the core's
+# COSIGN_VERSION, one of eight pins -- see CLAUDE.md). Workflow level, like 210
+# and 220: the pin inventory guard reads it from there.
+env:
+  IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+  SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  COSIGN_VERSION: v3.1.6
 
 permissions:
   contents: read
@@ -121,11 +137,46 @@ jobs:
           username: ${{ vars.DOCKERHUB_NAMESPACE }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # Same gate as 210 and 220, for the same reason: this container receives
+      # the workflow's Azure credentials, so an unverified image is an
+      # unverified process holding them. The check runs after `docker login`
+      # because the Docker Hub repository is private and cosign reads the
+      # signatures from it.
+      - name: Validate and verify the CLI image
+        env:
+          CLI_IMAGE: ${{ inputs.cli_image }}
+        run: |
+          set -euo pipefail
+
+          # The CLI image carries no role prefix in its tag (CLAUDE.md contract
+          # item 1: `cna:sha-<7>`, unlike `cna:<role>-sha-<7>`), so this is the
+          # cli shape of 210's validate_image_ref rather than a copy of it.
+          PINNED="^docker\.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}:sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$"
+          HOWTO="get a pinned reference from the core's .deployment-catalog/latest-build.json (images.cli + digests.cli)"
+          if [[ "$CLI_IMAGE" == *:latest || "$CLI_IMAGE" == *-latest ]]; then
+            echo "::error::cli image reference '${CLI_IMAGE}' is a floating tag (refused); ${HOWTO}."
+            exit 1
+          fi
+          if ! [[ "$CLI_IMAGE" =~ $PINNED ]]; then
+            echo "::error::cli image reference '${CLI_IMAGE}' is not a valid pinned reference (expected docker.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}:sha-<7>@sha256:<64>); ${HOWTO}."
+            exit 1
+          fi
+
+          "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh cli "$CLI_IMAGE"
+
       - name: Pull CNA image
         env:
-          IMAGE_TAG: ${{ inputs.image_tag }}
+          CLI_IMAGE: ${{ inputs.cli_image }}
         run: |
-          docker pull "${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:$IMAGE_TAG"
+          set -euo pipefail
+          # By digest: the tag in the combined reference is there for the role
+          # check and for the log, and docker resolves the digest.
+          docker pull "$CLI_IMAGE"
 
       - name: Validate publish inputs
         env:
@@ -171,7 +222,7 @@ jobs:
 
       - name: Run cna publish
         env:
-          IMAGE_TAG: ${{ inputs.image_tag }}
+          CLI_IMAGE: ${{ inputs.cli_image }}
           ENGAGEMENT_ID: ${{ inputs.engagement_id }}
           CLOUD: azure
           AZURE_STORAGE_ACCOUNT: ${{ inputs.azure_storage_account }}
@@ -188,7 +239,7 @@ jobs:
           docker run --rm \
             -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
             -v "${{ github.workspace }}/engagements:/app/engagements:ro" \
-            "${{ env.REGISTRY }}/${{ env.DOCKERHUB_NAMESPACE }}/${{ env.IMAGE_REPOSITORY }}:$IMAGE_TAG" \
+            "$CLI_IMAGE" \
             "${ARGS[@]}"
 
       - name: Remove Runner IP from storage account

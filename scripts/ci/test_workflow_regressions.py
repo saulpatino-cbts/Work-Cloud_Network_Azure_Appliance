@@ -1262,32 +1262,134 @@ class ProjectBoardShellTests(unittest.TestCase):
         self.assertIn("<redacted>", result.stdout)
 
 
+class PortalPublishImagePinningTests(unittest.TestCase):
+    """AZURE ARCH-08: 320 must not run the CLI image by a floating tag.
+
+    `320-publish-portal` pulls the CLI image and runs `cna publish` inside it
+    with the workflow's Azure login handed to the container, and for prod it
+    runs under the `hub` environment. It used to take an `image_tag` input that
+    defaulted to `latest`, pull by that tag and run by that tag, with no digest
+    and no signature check anywhere in the file -- a privileged run of whatever
+    the tag happened to point at.
+
+    These assertions are static: they read the workflow, not a run. They cover
+    the shape of the gate, which is what can rot silently; whether cosign
+    actually rejects a foreign image is proven by `verify_image_signature.sh`
+    and its own tests, which 210 and 220 share.
+    """
+
+    WORKFLOW = WORKFLOWS / "320-publish-portal.yml"
+
+    def setUp(self):
+        self.text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.document = yaml.safe_load(self.text)
+        # PyYAML reads the `on:` key as the boolean True.
+        self.inputs = self.document[True]["workflow_dispatch"]["inputs"]
+
+    def test_there_is_no_image_tag_input_and_no_floating_default(self):
+        self.assertNotIn(
+            "image_tag",
+            self.inputs,
+            "320 takes a pinned reference now, not a tag; a tag input invites `latest` back",
+        )
+        for name, spec in self.inputs.items():
+            with self.subTest(input=name):
+                self.assertNotEqual(
+                    (spec or {}).get("default"),
+                    "latest",
+                    f"input '{name}' defaults to the floating tag `latest`",
+                )
+
+    def test_the_cli_image_input_is_required_and_has_no_default(self):
+        """A default is how `latest` came back last time; required means the
+        operator must paste a reference from the core's catalog."""
+        spec = self.inputs.get("cli_image")
+        self.assertIsNotNone(spec, "320 must take a cli_image input")
+        self.assertTrue(spec.get("required"), "cli_image must be required")
+        self.assertIsNone(spec.get("default"), "cli_image must have no default")
+
+    def test_the_workflow_verifies_the_signature_before_it_runs_the_image(self):
+        verify = self.text.find("verify_image_signature.sh cli")
+        self.assertNotEqual(verify, -1, "320 must verify the CLI image signature")
+        run = self.text.find("docker run")
+        self.assertNotEqual(run, -1, "320 must still run the image")
+        self.assertLess(
+            verify,
+            run,
+            "the signature check must come before the container runs with the Azure login",
+        )
+
+    def test_the_image_is_never_named_by_tag_alone(self):
+        """No step may build a reference from the repository plus a tag.
+
+        The old form was `${REGISTRY}/${NS}/${IMAGE_REPOSITORY}:$IMAGE_TAG`,
+        which is what made `latest` deployable.
+        """
+        self.assertNotIn("IMAGE_TAG", self.text)
+        self.assertNotIn("${{ inputs.image_tag }}", self.text)
+        self.assertNotIn("IMAGE_REPOSITORY }}:", self.text)
+
+    def test_the_pinned_pattern_requires_a_digest_and_the_cli_tag_shape(self):
+        """The validator must demand the combined form, not just any digest.
+
+        The tag carries the role (CLAUDE.md contract item 1: the CLI image is
+        `cna:sha-<7>`, with no role prefix), and verify_image_signature.sh
+        checks the role against it -- the digest alone does not say which image
+        this is, because the core pushes all four roles to one repository.
+        """
+        self.assertIn("sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$", self.text)
+
+
 class CosignPinInventoryTests(unittest.TestCase):
     """Board AWS ARCH-28 / AZURE ARCH-18.
 
-    The cosign release is pinned in six workflow files across three repositories
-    and only a human keeps them equal. Both appliances' CLAUDE.md said it was
-    "pinned identically here and in the core", which reads as two places; this
-    appliance alone holds two, and the core holds two more. Someone bumping what
-    the sentence described would have left workflows verifying with a different
-    cosign release than the one that signed the image.
+    The cosign release is pinned in eight workflow files across three
+    repositories and only a human keeps them equal. Both appliances' CLAUDE.md
+    said it was "pinned identically here and in the core", which reads as two
+    places; this appliance alone holds three, and the core holds two more.
+    Someone bumping what the sentence described would have left workflows
+    verifying with a different cosign release than the one that signed the image.
+
+    `320-publish-portal` joined the inventory when it stopped running the CLI
+    image by the floating `latest` tag and started verifying a pinned digest
+    (AZURE ARCH-08). It is a verification site like any other: it hands the
+    container the workflow's Azure login and, for prod, runs under `hub`.
 
     Nothing here can read the other two repositories. These assertions cover what
     this one can prove: which of its own workflows carry a pin, that they agree,
     and that CLAUDE.md still names the right number.
     """
 
-    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml"}
-    # Two here, two in the sibling appliance, two in the core.
-    TOTAL_PINS_ACROSS_THE_PLATFORM = 6
+    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml", "320-publish-portal.yml"}
+    # Three here, three in the sibling appliance, two in the core.
+    TOTAL_PINS_ACROSS_THE_PLATFORM = 8
 
     def _pins(self):
+        """Every workflow of this repository that pins a cosign release.
+
+        Read at workflow level *and* at job level. The convention is workflow
+        level, and every pin here follows it, but a job-level pin verifies
+        exactly the same way and a guard that only looked at the top of the file
+        would not see one -- which is how the 320 pin was nearly added without
+        the inventory noticing. A pin anywhere in the file counts.
+        """
         found = {}
         for path in sorted(WORKFLOWS.glob("*.yml")):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
-            version = (document.get("env") or {}).get("COSIGN_VERSION")
-            if version is not None:
-                found[path.name] = version
+            scopes = [document.get("env") or {}]
+            for job in (document.get("jobs") or {}).values():
+                if isinstance(job, dict):
+                    scopes.append(job.get("env") or {})
+                    for step in job.get("steps") or []:
+                        if isinstance(step, dict):
+                            scopes.append(step.get("env") or {})
+            versions = {
+                scope["COSIGN_VERSION"] for scope in scopes if scope.get("COSIGN_VERSION") is not None
+            }
+            if len(versions) > 1:
+                raise AssertionError(f"{path.name} pins more than one cosign release: {sorted(versions)}")
+            if versions:
+                found[path.name] = versions.pop()
         return found
 
     def test_exactly_the_documented_workflows_carry_a_pin(self):
@@ -1303,13 +1405,13 @@ class CosignPinInventoryTests(unittest.TestCase):
         self.assertEqual(
             len(versions),
             1,
-            f"210 and 220 verify with different cosign releases: {self._pins()}",
+            f"this repository's workflows verify with different cosign releases: {self._pins()}",
         )
 
     def test_claude_md_states_the_real_count_and_names_the_files(self):
         contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn(
-            "**six**",
+            "**eight**",
             contract,
             "CLAUDE.md must state how many files carry the COSIGN_VERSION pin",
         )

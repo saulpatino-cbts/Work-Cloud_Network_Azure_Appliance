@@ -133,7 +133,7 @@ env:
   # 200-build-images signs with — from this repository variable only, never from
   # the manifest, the dispatch payload or an input — the issuer every GitHub
   # Actions signer shares, and the cosign release that verifies them (keep in
-  # step with the core's COSIGN_VERSION, one of six pins -- see CLAUDE.md).
+  # step with the core's COSIGN_VERSION, one of eight pins -- see CLAUDE.md).
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
   COSIGN_VERSION: v3.1.6
   # Bind untrusted/dispatch-supplied inputs to env once, workflow-wide, so no
