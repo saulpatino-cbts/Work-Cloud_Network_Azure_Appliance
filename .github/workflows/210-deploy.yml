@@ -750,6 +750,15 @@ jobs:
           echo "  web:      ${WEB_IMG}"
           echo "  migrator: ${MIGRATOR_IMG}"
 
+      # Without a `permission-*` input the action mints a token carrying every
+      # permission the App installation holds, for the life of a job that also
+      # holds the Azure deployment session. This token is only the `github`
+      # Terraform provider's credential, and in the plan job the provider does
+      # nothing but refresh the two `github_actions_environment_variable`
+      # resources the workload declares (CNA_NEXTAUTH_URL, KEY_VAULT_NAME) —
+      # reading an environment variable, never writing one. Environment-scoped
+      # Actions variables are governed by the "Environments" permission;
+      # metadata read is what the provider needs to resolve the repository.
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
@@ -758,6 +767,8 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
+          permission-environments: read
 
       # Platform = networking only (vnet, subnets, firewall). It declares no app
       # variables, so plan with defaults — passing app vars here would error with
@@ -1168,6 +1179,14 @@ jobs:
       - name: Terraform plan (platform) — re-plan for apply
         run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
 
+      # The one call site in this repository that genuinely needs a write, and
+      # the narrowest write that does the job. The apply creates or updates the
+      # workload's two `github_actions_environment_variable` resources
+      # (CNA_NEXTAUTH_URL, KEY_VAULT_NAME); environment-scoped Actions variables
+      # are governed by the "Environments" permission, and metadata read is what
+      # the provider needs to resolve the repository. Without a `permission-*`
+      # input the action would instead mint a token carrying every permission
+      # the App installation holds, inside the job that applies Terraform.
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
@@ -1176,6 +1195,8 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
+          permission-environments: write
 
       # Applying a saved plan file (-out=tfplan) re-uses the variable values captured
       # at plan time, so no -var / TF_VAR_* are passed here — Terraform rejects vars
