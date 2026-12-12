@@ -11,7 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`scripts/ci/test_workload_root_parity.py`**, wired into `300-validate`, fails CI on the
+  two shapes fixed below: a workload root that passes `diagnostic_targets` to the
+  `observability` module without `manage_diagnostic_settings` (always wrong — the targets
+  cannot take effect), and a divergence between the workload roots on a flag that decides
+  whether a resource is created at all. The second check is narrow on purpose: it compares
+  only the flags named in the script's `PARITY_FLAGS` (today `chat_deployment_enabled`),
+  because the roots differ by design on size, retention and naming, and a general "dev must
+  equal prod" rule would be false. A deliberate divergence is still allowed when a
+  `# parity-exception(<flag>): <reason>` comment states why. Both checks were proved
+  non-vacuous against the pre-fix tree, where they report all three defects (each root's
+  missing flag, and the chat deployment).
+
 ### Fixed
+- **Workload diagnostic settings were declared and never created** (board AZURE ARCH-02).
+  Both workload roots passed eight diagnostic targets — Front Door, the Container Apps
+  environment, the web and api apps, Key Vault, the storage account, PostgreSQL and, when
+  present, Foundry — to the `observability` module and never passed
+  `manage_diagnostic_settings`. The module drops every target when that flag is false and
+  false is its default, so the targets were dead code in both environments and no deploy
+  input could switch them on. Both roots now declare the variable with the platform roots'
+  name, type, description and default, verbatim, and pass it to the module the way the
+  platform roots do. **The default stays `false`**, as on the platform side, because on a
+  governed Azure Landing Zone a `setByPolicy-*` DeployIfNotExists assignment owns diagnostics
+  and managing our own races its remediation; what changes is that
+  `TF_VAR_manage_diagnostic_settings=true` now reaches the workload roots at all, where
+  before it was silently ignored. Nothing here was planned or applied against an Azure
+  account, and whether the target tenants carry that policy is still unknown.
+- **prod declared no chat model deployment** (board AZURE ARCH-01). The dev workload root set
+  `chat_deployment_enabled = true`; the prod root never set it and the module default is
+  false, so in `saas` mode the prod Foundry account would come up with zero model deployments
+  and every AI call would fail — the failure dev already hit when a name bump orphaned its
+  portal-created deployment. The prod root now declares the deployment exactly as dev does:
+  the flag, and `chat_deployment_name = var.azure_openai_deployment`. The model, version, SKU
+  and capacity are deliberately not restated at the call site; both environments take them
+  from `modules/ai/variables.tf`, so no new model id or capacity number was invented here. A
+  deployment already created in the portal under this name must be imported before a prod
+  apply, model quota in the prod region was not checked, and no plan was run.
 - **Four holes in the workflow-number reference guard**, found by an adversarial review of the
   port of this guard into the AWS sibling and each proved by mutation. The same defects were
   here, because the sibling's copy came from this one.
