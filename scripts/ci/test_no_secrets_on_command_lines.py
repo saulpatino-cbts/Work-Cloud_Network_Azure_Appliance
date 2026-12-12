@@ -725,11 +725,13 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
         """`--connection-string`, not `--secrets`, and deliberately.
 
         `_flag_values` is flag-agnostic, so any credential flag exercises the
-        `=value` branch equally. Written as `--secrets="db-url=secretref:db"`
-        it trips detect-secrets' Secret Keyword heuristic — a keyword, an `=`
-        and a quoted value — and the gating scan fails on a fixture holding no
-        secret. `--connection-string` is on the same list and is not a
-        detect-secrets keyword.
+        `=value` branch equally. Spelled on one of the flags whose name is a
+        detect-secrets keyword, the `=` plus a quoted value trips that
+        scanner's Secret Keyword heuristic, and the gating scan fails on a
+        fixture holding no secret at all. (Writing the offending form here as
+        an example trips it too, which is why this docstring describes it
+        rather than quoting it.) `--connection-string` is on the same
+        credential-flag list and its name is not a detect-secrets keyword.
         """
         self.assertEqual(
             [],
