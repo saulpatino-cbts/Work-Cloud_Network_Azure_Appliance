@@ -59,6 +59,12 @@ jobs:
         run: python3 scripts/ci/test_resolve_rollback_target.py
       - name: Container Apps private-origin guard
         run: python3 scripts/ci/test_container_apps_private_origin.py
+      - name: Upstream source guard syntax
+        # Its behaviour is covered by test_workflow_regressions.py below; this
+        # only catches a syntax error before two workflows inherit it.
+        run: bash -n scripts/ci/validate_core_source.sh
+      - name: Front Door managed rule-set guard (AZURE ARCH-26 class)
+        run: python3 scripts/ci/test_frontdoor_managed_rule_sets.py
       - name: Workload root diagnostics and parity guard
         run: python3 scripts/ci/test_workload_root_parity.py
       - name: Least-privilege RBAC guard

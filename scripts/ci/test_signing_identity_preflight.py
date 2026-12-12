@@ -7,9 +7,13 @@ which only checked that IMAGE_SIGNING_IDENTITY was set — and then fail at
 that passes where the real gate fails is worse than no preflight.
 
 These tests pin the agreement itself rather than restating the rule a third
-time: the expected-identity template is read out of 230 (the gate that owns
-it), every case is fed to 230's guard, to 100's variable check and to
-`validate_client_config.sh`, and the three verdicts are compared.
+time. Since issue #77 (mirroring AWS ARCH-17) the rule has one home --
+`scripts/ci/validate_core_source.sh` -- which 100, 230 and
+`validate_client_config.sh` all call. The expected-identity template is read
+out of that guard, every case is fed to the guard, to 100's variable-check
+step as written, and to `validate_client_config.sh`, and the verdicts are
+compared. 230's own step is checked for *calling* the guard, which is what
+makes "230's gate" and "the guard" the same thing here.
 
 Offline, standard library plus PyYAML (already installed by 300 · Validate).
 """
@@ -22,10 +26,20 @@ import unittest
 
 import yaml
 
+# The bash probe and the guard helpers live in one place rather than two: a
+# second copy of either is the same mistake this change set exists to end.
+from test_workflow_regressions import (  # noqa: E402
+    BASH,
+    CORE_SOURCE_GUARD,
+    invokes_core_source_guard,
+    require_bash,
+)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 GUARD = ROOT / "scripts" / "ci" / "validate_client_config.sh"
+CORE_GUARD = ROOT / CORE_SOURCE_GUARD
 
 
 def step_by_name(workflow_file, job, prefix):
@@ -39,11 +53,12 @@ def step_by_name(workflow_file, job, prefix):
 PREFLIGHT = step_by_name("100-validate-prereqs.yml", "validate", "Check required GitHub Variables")
 IMAGE_UPDATE = step_by_name("230-image-update.yml", "detect", "Validate upstream source")
 
-# The one declaration of the expected identity lives in 230; the cases below are
-# rendered from it, so this file never becomes a third copy of the rule.
+# The one declaration of the expected identity lives in the shared guard; the
+# cases below are rendered from it, so this file never becomes another copy of
+# the rule.
 TEMPLATE = next(
     line.split("=", 1)[1].strip().strip('"')
-    for line in IMAGE_UPDATE["run"].splitlines()
+    for line in CORE_GUARD.read_text(encoding="utf-8").splitlines()
     if line.strip().startswith("EXPECTED_IDENTITY=")
 )
 
@@ -86,12 +101,29 @@ CASES = (
 
 
 def run_bash(script, env, cwd=None):
+    """Run a workflow step body with the bash the probe found.
+
+    `cwd` defaults to the repository root because the step bodies now call
+    `bash scripts/ci/validate_core_source.sh` by a path relative to the
+    checkout, exactly as the runner does.
+    """
     return subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", script],
+        [BASH, "-e", "-o", "pipefail", "-c", script],
         capture_output=True,
         text=True,
         timeout=30,
-        cwd=cwd,
+        cwd=str(cwd or ROOT),
+        env={**os.environ, **env},
+    )
+
+
+def run_script(argv, env):
+    return subprocess.run(
+        [BASH, *argv],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(ROOT),
         env={**os.environ, **env},
     )
 
@@ -100,11 +132,25 @@ class ImageUpdateGate(unittest.TestCase):
     """What 230 enforces — the behaviour 100 has to match."""
 
     def verdict(self, owner, repo, ident):
-        result = run_bash(IMAGE_UPDATE["run"], {"CORE_OWNER": owner, "CORE_REPO": repo, "IMAGE_SIGNING_IDENTITY": ident})
+        result = run_script(
+            [str(CORE_GUARD)],
+            {"CORE_OWNER": owner, "CORE_REPO": repo, "IMAGE_SIGNING_IDENTITY": ident},
+        )
         return result.returncode == 0, result.stdout + result.stderr
 
+    def test_the_gate_is_the_shared_guard(self):
+        # Everything below runs the guard directly, so this is what keeps the
+        # file honest: 230 must actually call it. Without this assertion 230
+        # could go back to an inline copy and every comparison here would
+        # still pass while comparing 100 against a script 230 no longer runs.
+        self.assertTrue(
+            invokes_core_source_guard(IMAGE_UPDATE),
+            f"230 must validate the upstream source through {CORE_SOURCE_GUARD}",
+        )
+        self.assertNotIn("${{", str(IMAGE_UPDATE.get("run", "")))
+
     def test_gate_matches_the_expected_matrix(self):
-        self.assertNotIn("${{", IMAGE_UPDATE["run"])
+        require_bash(self)
         for label, owner, repo, ident, accepted in CASES:
             with self.subTest(case=label):
                 got, output = self.verdict(owner, repo, ident)
@@ -130,6 +176,7 @@ class PreflightAgreement(unittest.TestCase):
             self.assertIn(name, PREFLIGHT["env"], f"100 must read {name} to validate the signing identity")
 
     def test_preflight_agrees_with_the_image_update_gate(self):
+        require_bash(self)
         gate = ImageUpdateGate("test_gate_matches_the_expected_matrix")
         for label, owner, repo, ident, _ in CASES:
             with self.subTest(case=label):
@@ -143,6 +190,7 @@ class PreflightAgreement(unittest.TestCase):
                 )
 
     def test_a_passing_preflight_can_never_fail_the_gate(self):
+        require_bash(self)
         # The property T-117 asks for, stated directly and independently of the
         # table above: acceptance by 100 implies acceptance by 230.
         gate = ImageUpdateGate("test_gate_matches_the_expected_matrix")
@@ -174,10 +222,11 @@ class ClientConfigGuard(unittest.TestCase):
 
     def verdict(self, owner, repo, ident):
         env = dict(self.BASE, CORE_OWNER=owner, CORE_REPO=repo, IMAGE_SIGNING_IDENTITY=ident)
-        result = run_bash(f'bash "{GUARD.as_posix()}" refresh', env)
+        result = run_script([str(GUARD), "refresh"], env)
         return result.returncode == 0, result.stdout + result.stderr
 
     def test_guard_agrees_when_the_coordinates_are_supplied(self):
+        require_bash(self)
         for label, owner, repo, ident, _ in CASES:
             if not owner or not repo:
                 # Without both coordinates the guard cannot compare them; the
@@ -189,6 +238,7 @@ class ClientConfigGuard(unittest.TestCase):
                 self.assertEqual(guard_ok, gate_ok, output)
 
     def test_guard_pins_the_exact_form_without_the_coordinates(self):
+        require_bash(self)
         for label, ident, accepted in (
             ("correct identity", GOOD, True),
             ("wrong branch", GOOD.replace("refs/heads/main", "refs/heads/dev"), False),
@@ -199,7 +249,7 @@ class ClientConfigGuard(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 env = dict(self.BASE, IMAGE_SIGNING_IDENTITY=ident)
-                result = run_bash(f'bash "{GUARD.as_posix()}" refresh', env)
+                result = run_script([str(GUARD), "refresh"], env)
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
 

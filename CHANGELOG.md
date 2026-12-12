@@ -40,6 +40,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing flag, and the chat deployment).
 
 ### Fixed
+- **The Front Door WAF ran a Default Rule Set that could no longer create the policy**
+  (board issue #75; the Azure half of the class the AWS sibling calls ARCH-26/ARCH-27).
+  `modules/security` carried `type = "DefaultRuleSet"` with `version = "1.0"`. Microsoft's
+  [managed ruleset support policy](https://learn.microsoft.com/en-us/azure/web-application-firewall/ruleset-support-policy),
+  Front Door pivot, read 2026-12-12, gives DRS 1.2, 1.1 and 1.0 a **New policy creation end
+  date of June 1, 2026**. That date had passed, no environment of this appliance has ever been
+  deployed, and nothing in the repository could see it: the azurerm provider validates
+  `managed_rule.type` and `managed_rule.version` with `StringIsNotEmpty` and nothing more
+  (provider source, `internal/services/cdn/resources/cdn_frontdoor_firewall_policy/r_schema.go`,
+  read 2026-12-12), so `terraform validate` and `terraform plan` both accept any two strings
+  and the service rejects a wrong pair only at `CreateOrUpdate`. The first `terraform apply` of
+  the Front Door stack would have been rejected.
+
+  The pair is now `Microsoft_DefaultRuleSet` / `2.2`, each half quoted verbatim from the page
+  named directly above it in the new `modules/security/locals.tf`, with the date it was read.
+  The type string is not independent of the version: per the
+  [DRS upgrade page](https://learn.microsoft.com/en-us/azure/web-application-firewall/afds/upgrade-ruleset-version),
+  "the current ruleset type is `DefaultRuleSet` (DRS 1.0) or `Microsoft_DefaultRuleSet`
+  (DRS 1.1 and later)", so moving the version without the type would have produced a second,
+  equally unpublished pair. DRS 2.2 is the latest version (N), released February 2026,
+  Supported with no end date; DRS 2.x requires `Premium_AzureFrontDoor`, which this policy
+  already is. **Behaviour change to expect on first deploy:** 2.x scores anomalies instead of
+  acting per rule, so `action = "Block"` now applies when the score reaches 5 rather than on
+  each match, and 2.x parses JSON, XML and `multipart/form-data` bodies that 1.0 did not. The
+  seven field-specific `/auth/*` exclusions signed off in issue #111 are unchanged and remain
+  valid in 2.x. Nothing was deployed and no plan was run: this is a static fix to a value the
+  service has never seen.
+
+### Added
+- **`scripts/ci/test_frontdoor_managed_rule_sets.py`** — the guard that was missing, in the
+  shape AWS #112/#117 landed: **deny by value**, not allow by attribute. Every rule-set type
+  token anywhere under `infra/terraform` *and* in `.github/workflows` (where `210-deploy`'s
+  many `-var=` arguments could carry one) must be a value cited to a named Microsoft Learn
+  page, whether or not it is assigned to anything the guard recognises; a near-miss sweep
+  catches the mangled spellings a shape-anchored rule is blind to, such as
+  `Microsoft_DefaultRuleset`; the `type`/`version` **pair** must be one Microsoft publishes;
+  and the pair must still be creatable **today**, which is the half that catches the defect
+  above and will catch the next ruleset retirement on the day it lands rather than at apply.
+  The citation is required per attribute, so a second rule set cannot ride on a URL already
+  in the file. Twenty negative self-tests, each a defect the guard must catch. Wired into
+  `300-validate`. No plan-time lookup replaces it, because none exists: azurerm has no data
+  source listing managed rule set definitions, and its one Front Door firewall data source
+  reads an existing policy and exposes no rule sets — checked, not assumed, and the guard
+  demands the data source the moment one appears in the tree.
+- **`scripts/ci/validate_core_source.sh`** — the one guard on `CORE_OWNER` / `CORE_REPO` /
+  `IMAGE_SIGNING_IDENTITY`, copied **byte for byte** from the AWS appliance (board issue #77,
+  AWS ARCH-17, AWS PR #116) and called by `100-validate-prereqs` and `230-image-update`.
+  `100` gains the `actions/checkout` it now needs. This appliance never carried AWS's defect —
+  both of its copies already rejected a `CORE_REPO` of `.` and `..` — so nothing here was
+  broken; what it carried was **four** hand-written copies of the same rule (100, 230, and two
+  in `validate_client_config.sh`), which is how the sibling's drifted. The rule is no longer
+  written out anywhere else. `validate_client_config.sh` now delegates: when `210`/`220`/`350`/
+  `360` call it without the coordinates it recovers them from the supplied identity and hands
+  them to the guard, which re-renders the identity and compares — the same property its inline
+  version had, decided in one place. Behaviour is otherwise unchanged except for the documented
+  100-character bound GitHub publishes, which is strictly stricter.
+
+### Changed
+- **`scripts/ci/test_workflow_regressions.py`** gains the five guard tests from the AWS
+  sibling, with the consumer list set to this repository's two jobs: the behavioural table over
+  the real script, a sweep that fails on any line in any workflow or `scripts/**/*.sh` that
+  compares, matches, `case`s, `grep`s or rebuilds one of the three values outside the guard,
+  two tests pinning that sweep from both sides, and one requiring every consuming job to run
+  the guard after its checkout and before its App token with all three variables bound.
+  `320-publish-portal` is deliberately absent from that list: unlike the sibling's, it reads
+  none of the three and verifies no signature before running the CLI image. That is the
+  separate ARCH-11 gap, and when it is closed it must call this script rather than grow a third
+  inline copy. Verified by three mutations, each caught.
+- **`scripts/ci/test_signing_identity_preflight.py`** reads the expected-identity template out
+  of the shared guard instead of out of `230`'s inline block, runs the guard directly, and
+  asserts that `230` still calls it — without that assertion the file would compare `100`
+  against a script `230` no longer runs.
+- **The shell-executing tests now resolve a bash that actually starts a process.** They asked
+  PATH for `bash`, which on a Windows checkout is the WSL launcher: it answers every call with
+  `execvpe(/bin/bash) failed` and exit 1. Eight tests failed for that reason and nine skipped,
+  and worse, any test asserting a **non-zero** exit would have passed with the script never
+  running. The probe now demands a specific exit code back, which a stub cannot produce, and
+  keeps looking; when nothing is found the test skips with that reason, and under `CI` it
+  fails instead of skipping. The same treatment is given to the one test that needs `jq`. CI
+  was never affected. Locally this takes `test_workflow_regressions.py` from 8 failures and 9
+  skips to 0 failures and 2 skips, and `test_signing_identity_preflight.py` from 4 failures
+  to none.
+
+### Fixed
 - **The deploy identity's Role Based Access Control Administrator grant had no condition**
   (board AZURE ARCH-10). `Initialize-CnaGitHubSecrets.ps1` assigned that role to each
   environment's deploy service principal on the appliance resource group with nothing
