@@ -135,7 +135,7 @@ env:
   # Actions signer shares, and the cosign release that verifies them (keep in
   # step with the core's COSIGN_VERSION, one of six pins -- see CLAUDE.md).
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
-  COSIGN_VERSION: v3.1.3
+  COSIGN_VERSION: v3.1.6
   # Bind untrusted/dispatch-supplied inputs to env once, workflow-wide, so no
   # run: block interpolates ${{ inputs.* }} into shell text (DEVOPS-001). Steps
   # reference the shell variables ($ENVIRONMENT, $AI_MODE, ...) instead.

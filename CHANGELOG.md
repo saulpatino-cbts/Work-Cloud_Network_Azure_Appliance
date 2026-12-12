@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **cosign `v3.1.3` → `v3.1.6` in `210-deploy` and `220-fast-redeploy`.** These two workflows
+  verify every image signature and SLSA provenance before a deploy, so they run the cosign
+  release named in the core's contract item 5 — one of six pins that move together, and this
+  appliance holds two of them. cosign v3.1.6 fixes four advisories, and
+  [GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97)
+  is about the gate these workflows *are*: for an attestation in the legacy
+  `sha256-<digest>.att` format, which is what the core's `cosign attest` writes, cosign read the
+  DSSE envelope with two different JSON decoders, one of them case-insensitive. An envelope
+  carrying both `"payload"` and `"Payload"` is signature-checked on one reading and
+  type-checked and policy-checked on the other. Anyone able to write to the Docker Hub
+  repository could therefore have made `cosign verify-attestation --type slsaprovenance02`
+  succeed over a predicate the core never signed — and the reporter's proof of concept defeats
+  a policy that pins `predicate.builder.id`, which is precisely the check
+  `scripts/ci/verify_image_signature.sh` performs. It needs no key: one genuine DSSE envelope
+  on the image is enough, and a plain `cosign sign` by the core leaves one.
+  [GHSA-vv3j-mww7-7h5p](https://github.com/sigstore/cosign/security/advisories/GHSA-vv3j-mww7-7h5p)
+  is the same shape for RFC3161 timestamps on attestations.
+  Bumped with the core (https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/208) and the sibling appliance in the same change set. Whether a
+  signature made by v3.1.3 still verifies under v3.1.6 was tested rather than assumed; the core
+  pull request records the test and its limits.
+
 ### Fixed
 - **`verify_image_signature.sh` now binds the role to the reference** (`AZURE ARCH-16`). The script
   took a role as its first argument and used it only in log and error strings. Nothing compared
