@@ -680,9 +680,14 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
         )
 
     def test_a_reference_substring_inside_a_value_does_not_exempt_it(self):
-        """The prefix is anchored, so an embedded occurrence is not enough."""
+        """The prefix is anchored, so an embedded occurrence is not enough.
+
+        The value avoids a `user:pass@host` shape on purpose: detect-secrets'
+        Basic Auth Credentials heuristic flags one, and the gating scan would
+        fail on a fixture that carries no secret at all.
+        """
         self.assertFinding(
-            'az containerapp update --secrets "db-url=postgres://u:p@h/keyvaultref:x"',
+            'az containerapp update --secrets "db-url=https://h.example/keyvaultref:x"',
             "--secrets",
         )
 
@@ -717,10 +722,19 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
         self.assertFinding("az containerapp update --secrets", "--secrets")
 
     def test_a_reference_given_with_an_equals_sign_is_clean(self):
+        """`--connection-string`, not `--secrets`, and deliberately.
+
+        `_flag_values` is flag-agnostic, so any credential flag exercises the
+        `=value` branch equally. Written as `--secrets="db-url=secretref:db"`
+        it trips detect-secrets' Secret Keyword heuristic — a keyword, an `=`
+        and a quoted value — and the gating scan fails on a fixture holding no
+        secret. `--connection-string` is on the same list and is not a
+        detect-secrets keyword.
+        """
         self.assertEqual(
             [],
             command_line_findings(
-                wrap('az containerapp update --secrets="db-url=secretref:db"')
+                wrap("az storage blob list --connection-string=secretref:db")
             ),
         )
 
