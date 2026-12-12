@@ -1437,7 +1437,9 @@ jobs:
           LOCAL_ADMIN_PASSWORD_HASH=$(terraform output -raw local_admin_password 2>/dev/null || true)
           RG="${RESOURCE_GROUP_NAME}"
           CAE_ID="${CONTAINER_APP_ENVIRONMENT_ID}"
-          CAE="${CAE_ID##*/}"
+          # Both job manifests below carry the full environment *id*; the short
+          # name that `--environment` wanted is no longer derived here (AZURE
+          # ARCH-19, issue #62, moved the migration job onto `--yaml` too).
           # The probe's endpoint comes from Terraform's own non-sensitive outputs, so
           # nothing is parsed out of the (secret-bearing) connection string and no port
           # literal is written here. The port is declared exactly once, in
@@ -1454,6 +1456,21 @@ jobs:
             echo "::error::Refusing to run migration with image '$MIGRATOR_IMAGE' — resolve step must have failed."
             exit 1
           fi
+
+          # Quote an arbitrary value as a YAML single-quoted scalar. Inside
+          # single quotes YAML gives no character special meaning except `'`,
+          # which is escaped by doubling — so this is safe for a registry
+          # token, a connection string or a bcrypt hash containing `"`, `\`,
+          # `$`, `#` or `:`. A double-quoted YAML scalar is NOT: `"` and `\`
+          # are significant there, which is what both manifests in this step
+          # used to rely on a Docker Hub PAT never containing.
+          #
+          # The value never reaches a process argument list: it is a shell
+          # function parameter, `printf` is a bash builtin, and it reaches
+          # `sed` on a pipe rather than in argv.
+          yaml_sq() {
+            printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+          }
 
           # Probe connectivity from inside the VNet before committing to the full 300s job.
           # az job create --command/--args cannot pass a "-c" array element — its
@@ -1493,11 +1510,11 @@ jobs:
               echo "      parallelism: 1"
               echo "    registries:"
               echo "    - server: docker.io"
-              echo "      username: \"${DOCKERHUB_USERNAME}\""
+              echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
               echo "      passwordSecretRef: dockerhub-password"
               echo "    secrets:"
               echo "    - name: dockerhub-password"
-              echo "      value: \"${DOCKERHUB_PASSWORD}\""
+              echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
               echo "  template:"
               echo "    containers:"
               echo "    - image: \"${MIGRATOR_IMAGE}\""
@@ -1591,28 +1608,128 @@ jobs:
           JOB="job-migrate-${{ github.run_id }}"
           echo "Creating migration job $JOB with image $MIGRATOR_IMAGE..."
 
-          MIGRATE_SECRETS="db-url=$DB_URL"
-          MIGRATE_ENV_VARS="DATABASE_URL=secretref:db-url"
-          if [ -n "$LOCAL_ADMIN_PASSWORD_HASH" ]; then
-            MIGRATE_SECRETS="$MIGRATE_SECRETS local-admin-password=$LOCAL_ADMIN_PASSWORD_HASH"
-            MIGRATE_ENV_VARS="$MIGRATE_ENV_VARS LOCAL_ADMIN_PASSWORD=secretref:local-admin-password"
-          fi
+          # AZURE ARCH-19 (board issue #62). This job used to be created with
+          # `--secrets db-url=$DB_URL ... --registry-password "${{ secrets.X }}"`,
+          # which put the database password and a publish-capable Docker Hub
+          # token into `az`'s argv. CLAUDE.md forbids that outright.
+          #
+          # Be precise about what this buys, because the runner gives every
+          # step the same uid: a process running as that uid can read the
+          # environment block and a 0600 file just as easily as it can read
+          # argv, so this is NOT a defence against a hostile step in the same
+          # job. What moving off the command line does remove is the exposure
+          # argv has and the alternatives do not — `/proc/<pid>/cmdline` is
+          # world-readable (the runner image does not set `hidepid`), so the
+          # value is visible for the life of the process to any uid on the
+          # host, and it is what a `ps` snapshot, a process-auditing or EDR
+          # agent, a crash dump or a diagnostic collector records. Log masking
+          # does not help with any of that: the exposure is the process table
+          # and the script file GitHub writes to disk, not the log.
+          #
+          # Three options were checked rather than assumed:
+          #
+          #   1. Managed identity (`--registry-identity`). NOT available here.
+          #      `az containerapp job registry set --identity` is documented as
+          #      "The managed identity with which to authenticate to the Azure
+          #      Container Registry (instead of username/password) ... should
+          #      have been assigned acrpull permissions on the ACR"
+          #      (https://learn.microsoft.com/cli/azure/containerapp/job/registry,
+          #      read 2026-12-12). Docker Hub is not an ACR and has no acrpull
+          #      role, so this route does not exist for docker.io. It would
+          #      exist only if the images moved to ACR, which is a core
+          #      decision (the core publishes to Docker Hub — CLAUDE.md
+          #      contract item 1), not an appliance one.
+          #   2. An environment variable. It keeps the value out of argv, but
+          #      `--secrets`/`--registry-password` still need the value ON the
+          #      command line; `$VAR` there is expanded by the shell before
+          #      exec, so argv carries the secret either way.
+          #   3. A YAML manifest passed with `--yaml`. The file path is the
+          #      only thing in argv. This is already the pattern the
+          #      connectivity probe above uses, and `az containerapp job
+          #      create --yaml` takes the full job definition including
+          #      `configuration.secrets`, `configuration.registries` with
+          #      `passwordSecretRef`, and `template.containers[].env[].secretRef`
+          #      (https://learn.microsoft.com/azure/container-apps/azure-resource-manager-api-spec,
+          #      "Container Apps job" YAML tab, read 2026-12-12).
+          #
+          # Option 3 it is. The file is created by mktemp (0600, owner only)
+          # and removed by an EXIT trap as well as immediately after the
+          # create call, so it does not survive a failure in between.
+          #
+          # Two further defects in the old form are fixed by the same change:
+          #   - `--secrets $MIGRATE_SECRETS` was UNQUOTED, so a password
+          #     containing a space, `*` or `?` word-split or globbed into the
+          #     wrong arguments. YAML list items carry no such hazard.
+          #   - `--registry-username "$DOCKERHUB_NAMESPACE"` read a variable
+          #     this step never defines (the step's env binds the same value as
+          #     DOCKERHUB_USERNAME), so the username was always empty. The
+          #     manifest uses DOCKERHUB_USERNAME, which is defined.
+          #
+          # `scripts/ci/test_no_secrets_on_command_lines.py` fails the build if
+          # any of this drifts back.
 
-          az containerapp job create \
+          MIGRATE_YAML="$(mktemp)"
+          trap 'rm -f "$MIGRATE_YAML"' EXIT
+          # Built line-by-line rather than with a heredoc, for the same reason
+          # the probe manifest above is: the run block's indentation must not
+          # leak into the generated file's top-level YAML keys.
+          {
+            echo "properties:"
+            echo "  environmentId: \"${CAE_ID}\""
+            echo "  configuration:"
+            echo "    triggerType: Manual"
+            echo "    replicaTimeout: 300"
+            echo "    replicaRetryLimit: 1"
+            echo "    manualTriggerConfig:"
+            echo "      replicaCompletionCount: 1"
+            echo "      parallelism: 1"
+            echo "    registries:"
+            echo "    - server: docker.io"
+            echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
+            echo "      passwordSecretRef: dockerhub-password"
+            echo "    secrets:"
+            echo "    - name: dockerhub-password"
+            echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
+            echo "    - name: db-url"
+            echo "      value: $(yaml_sq "${DB_URL}")"
+            if [ -n "$LOCAL_ADMIN_PASSWORD_HASH" ]; then
+              echo "    - name: local-admin-password"
+              echo "      value: $(yaml_sq "${LOCAL_ADMIN_PASSWORD_HASH}")"
+            fi
+            echo "  template:"
+            echo "    containers:"
+            echo "    - image: \"${MIGRATOR_IMAGE}\""
+            echo "      name: \"${JOB}\""
+            echo "      env:"
+            echo "      - name: DATABASE_URL"
+            echo "        secretRef: db-url"
+            if [ -n "$LOCAL_ADMIN_PASSWORD_HASH" ]; then
+              echo "      - name: LOCAL_ADMIN_PASSWORD"
+              echo "        secretRef: local-admin-password"
+            fi
+            # Stated explicitly because a manifest carries no resources block.
+            # These are CHOSEN values, not documented CLI defaults: the CLI
+            # reference documents a range (`--cpu` 0.25-2.0 cores, `--memory`
+            # 0.5-4.0 ending in `Gi`) and no default. 0.5 cores with 1Gi is one
+            # of the allowed vCPU/memory pairs
+            # (learn.microsoft.com/azure/container-apps/containers#configuration,
+            # read 2026-12-12, which writes the pair as `0.5` / `1.0Gi`), and
+            # `1Gi` is the spelling the probe job manifest further down this
+            # same workflow already uses against the live API.
+            echo "      resources:"
+            echo "        cpu: 0.5"
+            echo "        memory: 1Gi"
+          } > "$MIGRATE_YAML"
+
+          if ! az containerapp job create \
             --name "$JOB" \
             --resource-group "$RG" \
-            --environment "$CAE" \
-            --trigger-type Manual \
-            --replica-timeout 300 \
-            --replica-retry-limit 1 \
-            --replica-completion-count 1 \
-            --parallelism 1 \
-            --image "$MIGRATOR_IMAGE" \
-            --secrets $MIGRATE_SECRETS \
-            --env-vars $MIGRATE_ENV_VARS \
-            --registry-server "docker.io" \
-            --registry-username "$DOCKERHUB_NAMESPACE" \
-            --registry-password "${{ secrets.DOCKERHUB_TOKEN }}"
+            --yaml "$MIGRATE_YAML"; then
+            rm -f "$MIGRATE_YAML"
+            echo "::error::Could not create the migration job $JOB (error above)."
+            exit 1
+          fi
+          rm -f "$MIGRATE_YAML"
           echo "Starting migration..."
           az containerapp job start --name "$JOB" --resource-group "$RG"
           echo "Waiting for completion..."
