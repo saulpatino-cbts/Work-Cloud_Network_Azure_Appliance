@@ -138,6 +138,13 @@ jobs:
             -backend-config="key=dev.workload.terraform.tfstate" \
             -backend-config="use_oidc=true"
 
+      # Drift detection only plans, so the `github` Terraform provider only
+      # refreshes the workload's two `github_actions_environment_variable`
+      # resources — a read. Environment-scoped Actions variables are governed
+      # by the "Environments" permission; metadata read is what the provider
+      # needs to resolve the repository. Without a `permission-*` input the
+      # action mints a token carrying every permission the App installation
+      # holds, for the life of the job.
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
@@ -146,6 +153,8 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
+          permission-environments: read
 
       # Key Vault is deny-by-default (default_action = Deny). The workload drift
       # plan refreshes KV secret resources over the data plane, so the runner's

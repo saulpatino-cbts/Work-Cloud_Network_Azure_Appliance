@@ -89,6 +89,10 @@ jobs:
           printf '%s' "$PAYLOAD" > /tmp/latest-build.json
           echo "source=dispatch" >> "$GITHUB_ENV"
 
+      # The only thing this token does is read one file out of the core
+      # repository, so it asks for one permission. Without a `permission-*`
+      # input the action mints a token carrying every permission the App
+      # installation holds, for the life of the job.
       - name: Generate GitHub App token (core repository, read)
         if: github.event_name != 'repository_dispatch'
         id: app-token
@@ -98,6 +102,7 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ vars.CORE_OWNER }}
           repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
 
       - name: Fetch the manifest from the core repository
         if: github.event_name != 'repository_dispatch'
@@ -107,7 +112,13 @@ jobs:
           CORE_REPO: ${{ vars.CORE_REPO }}
         run: |
           set -euo pipefail
-          curl -sSf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+          # A secret never travels on a command line: argv is world-readable
+          # through /proc on the runner. The Authorization header goes into a
+          # curl config file that mktemp creates mode 600 and the trap removes.
+          CURL_CONFIG=$(mktemp "${RUNNER_TEMP}/curl-headers-XXXXXXXX.conf")
+          trap 'rm -f "$CURL_CONFIG"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$CURL_CONFIG"
+          curl -sSf --config "$CURL_CONFIG" -H "Accept: application/vnd.github.raw" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${CORE_OWNER}/${CORE_REPO}/contents/.deployment-catalog/latest-build.json?ref=main" \
             -o /tmp/latest-build.json
@@ -128,27 +139,75 @@ jobs:
         run: |
           set -euo pipefail
           M=/tmp/latest-build.json
+
+          # Every expected form is declared once here and resolved at runtime;
+          # no call site below spells a pattern out again. They are matched with
+          # bash's [[ =~ ]], which tests the WHOLE value: `printf | grep -Eq`
+          # matches one LINE, so a manifest value carrying a newline satisfied
+          # an anchored pattern on its first line and smuggled its remaining
+          # lines into $GITHUB_OUTPUT as extra KEY=VALUE pairs.
+          RE_NAMESPACE='^[a-z0-9][a-z0-9_-]{1,254}$'
+          RE_SHA_TAG='^sha-[0-9a-f]{7}$'
+          RE_COMMIT='^[0-9a-f]{40}$'
+          RE_RUN_ID='^([0-9]{1,20})?$'
+          RE_SOURCE_REPO='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}$'
+          RE_AI_MODE='^(saas|byo-api)$'
+          RE_BEHIND='^(true|false)$'
+
+          # emit <file> <key> <value> <anchored ERE>
+          # Refuses a line break outright, matches the whole value against its
+          # expected form, then writes it in a heredoc whose delimiter is random
+          # — so a value can neither forge a second key nor close its own block.
+          emit() {
+            local FILE="$1" KEY="$2" VALUE="$3" PATTERN="$4" DELIMITER
+            case "$VALUE" in
+              *$'\n'* | *$'\r'*)
+                echo "::error::${KEY} contains a line break; refusing to write it to a workflow file."
+                exit 1
+                ;;
+            esac
+            if [[ ! "$VALUE" =~ $PATTERN ]]; then
+              echo "::error::${KEY} does not match its expected form ${PATTERN}."
+              exit 1
+            fi
+            DELIMITER="cna_$(openssl rand -hex 16)"
+            printf '%s<<%s\n%s\n%s\n' "$KEY" "$DELIMITER" "$VALUE" "$DELIMITER" >> "$FILE"
+          }
+
           jq -e '.sha_tag and .images.api and .images.web' "$M" >/dev/null \
             || { echo "::error::Manifest is missing sha_tag or image references."; cat "$M"; exit 1; }
 
-          if ! printf '%s' "$DOCKERHUB_NAMESPACE" | grep -Eq '^[a-z0-9][a-z0-9_-]{1,254}$'; then
+          if [[ ! "$DOCKERHUB_NAMESPACE" =~ $RE_NAMESPACE ]]; then
             echo "::error::DOCKERHUB_NAMESPACE variable is required and must be a Docker Hub namespace."
             exit 1
           fi
+          # Safe to interpolate: the namespace matched its own whole-value form.
+          RE_IMAGE="^docker\.io/${DOCKERHUB_NAMESPACE}/cna:(api|web|migrator)-sha-[0-9a-f]{7}$"
+          RE_DIGEST="^docker\.io/${DOCKERHUB_NAMESPACE}/cna@sha256:[0-9a-f]{64}$"
+          RE_IMAGE_REF="^docker\.io/${DOCKERHUB_NAMESPACE}/cna:(api|web|migrator)-sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$"
+          RE_OPTIONAL_IMAGE_REF="^$|${RE_IMAGE_REF}"
+
           SHA_TAG=$(jq -r .sha_tag "$M")
-          if ! printf '%s' "$SHA_TAG" | grep -Eq '^sha-[0-9a-f]{7}$'; then
-            echo "::error::Manifest sha_tag '${SHA_TAG}' is not of the form sha-<7 hex>."
+          if [[ ! "$SHA_TAG" =~ $RE_SHA_TAG ]]; then
+            echo "::error::Manifest sha_tag is not of the form sha-<7 hex>."
+            exit 1
+          fi
+          # The commit is not deployed, but a manifest whose commit is not a
+          # 40-hex SHA did not come from the core's 200-build-images.
+          COMMIT=$(jq -r '.commit // ""' "$M")
+          if [ -n "$COMMIT" ] && [[ ! "$COMMIT" =~ $RE_COMMIT ]]; then
+            echo "::error::Manifest commit is not a 40-character hex SHA."
             exit 1
           fi
           for ROLE in api web migrator; do
             IMG=$(jq -r --arg r "$ROLE" '.images[$r] // empty' "$M")
             [ -z "$IMG" ] && [ "$ROLE" = "migrator" ] && continue
-            if ! printf '%s' "$IMG" | grep -Eq "^docker\.io/${DOCKERHUB_NAMESPACE}/cna:(api|web|migrator)-sha-[0-9a-f]{7}$"; then
+            if [[ ! "$IMG" =~ $RE_IMAGE ]]; then
               echo "::error::images.${ROLE} is not an immutable image of this appliance (expected docker.io/${DOCKERHUB_NAMESPACE}/cna:<role>-sha-<7 hex>)."
               exit 1
             fi
             if [ "${IMG##*:}" != "${ROLE}-${SHA_TAG}" ]; then
-              echo "::error::images.${ROLE} tag '${IMG##*:}' does not match the manifest sha_tag '${SHA_TAG}'."
+              echo "::error::images.${ROLE} tag does not match the manifest sha_tag '${SHA_TAG}'."
               exit 1
             fi
           done
@@ -169,8 +228,8 @@ jobs:
               echo "::error::digests.${ROLE} is missing; manifest predates deploy-by-digest; rebuild the core (200-build-images) before updating" >&2
               exit 1
             fi
-            if ! printf '%s' "$DIG" | grep -Eq "^docker\.io/${DOCKERHUB_NAMESPACE}/cna@sha256:[0-9a-f]{64}$"; then
-              echo "::error::digests.${ROLE} '${DIG}' is not of the form docker.io/${DOCKERHUB_NAMESPACE}/cna@sha256:<64 hex>." >&2
+            if [[ ! "$DIG" =~ $RE_DIGEST ]]; then
+              echo "::error::digests.${ROLE} is not of the form docker.io/${DOCKERHUB_NAMESPACE}/cna@sha256:<64 hex>." >&2
               exit 1
             fi
             printf '%s@%s' "$IMG" "${DIG##*@}"
@@ -181,14 +240,13 @@ jobs:
           if [ -n "$(jq -r '.images.migrator // empty' "$M")" ]; then
             MIGRATOR_IMAGE=$(compose_ref migrator)
           fi
-          {
-            echo "sha_tag=$SHA_TAG"
-            echo "api_image=${API_IMAGE}"
-            echo "web_image=${WEB_IMAGE}"
-            echo "migrator_image=${MIGRATOR_IMAGE}"
-            echo "source_repo=${CORE_OWNER}/${CORE_REPO:-unknown}"
-            echo "source_run_id=$(jq -r '.run_id // ""' "$M")"
-          } >> "$GITHUB_OUTPUT"
+          SOURCE_RUN_ID=$(jq -r '.run_id // ""' "$M")
+          emit "$GITHUB_OUTPUT" sha_tag        "$SHA_TAG"        "$RE_SHA_TAG"
+          emit "$GITHUB_OUTPUT" api_image      "$API_IMAGE"      "$RE_IMAGE_REF"
+          emit "$GITHUB_OUTPUT" web_image      "$WEB_IMAGE"      "$RE_IMAGE_REF"
+          emit "$GITHUB_OUTPUT" migrator_image "$MIGRATOR_IMAGE" "$RE_OPTIONAL_IMAGE_REF"
+          emit "$GITHUB_OUTPUT" source_repo    "${CORE_OWNER}/${CORE_REPO:-unknown}" "$RE_SOURCE_REPO"
+          emit "$GITHUB_OUTPUT" source_run_id  "$SOURCE_RUN_ID"  "$RE_RUN_ID"
 
           # An environment is "behind" when it has been deployed at least once
           # and its catalog records a different sha than the manifest. Never-
@@ -205,8 +263,8 @@ jobs:
             else
               echo "${ENV_NAME}: no release catalog yet — skipped (deploy it once with 210-deploy first)"
             fi
-            echo "${ENV_NAME}_behind=${BEHIND}" >> "$GITHUB_OUTPUT"
-            echo "${ENV_NAME}_ai_mode=${AI_MODE}" >> "$GITHUB_OUTPUT"
+            emit "$GITHUB_OUTPUT" "${ENV_NAME}_behind"  "$BEHIND"  "$RE_BEHIND"
+            emit "$GITHUB_OUTPUT" "${ENV_NAME}_ai_mode" "$AI_MODE" "$RE_AI_MODE"
           done
 
   update-dev:
@@ -253,7 +311,13 @@ jobs:
         run: |
           set -euo pipefail
           API="https://api.github.com/repos/${REPO}"
-          H=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          # A secret never travels on a command line: argv is world-readable
+          # through /proc on the runner. The Authorization header goes into a
+          # curl config file that mktemp creates mode 600 and the trap removes.
+          CURL_CONFIG=$(mktemp "${RUNNER_TEMP}/curl-headers-XXXXXXXX.conf")
+          trap 'rm -f "$CURL_CONFIG"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$CURL_CONFIG"
+          H=(--config "$CURL_CONFIG" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
           TITLE="Update available for prod: ${SHA_TAG}"
 
           # Label is created on first use; 422 means it already exists.
