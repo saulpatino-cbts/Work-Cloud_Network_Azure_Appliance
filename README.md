@@ -108,12 +108,18 @@ in front of it. The appliance is configured so that no such route exists:
   compute module's defaults. The compute module also refuses the pairs Azure rejects: an
   Internal virtual IP with public network access `Enabled`, and an Internal virtual IP without
   an `infrastructure_subnet_id`.
-- That guard is a **required, non-neutralizable step** of `300-validate`, and so is every other
-  guard in `scripts/ci/`. `scripts/ci/test_guard_wiring_contract.py` fails the build if any
-  `scripts/ci/test_*` file loses its own invocation in `300-validate.yml`, or keeps the step
-  while being made unable to fail it — `continue-on-error: true`, an `if:` condition, a trailing
-  `|| true`, or `bash -n` in place of `bash` for a shell guard. Without it the protection above
-  could be switched off with no Terraform edit at all and a green build.
+- That guard is **a required step of `300-validate`, and cannot be switched off in the usual
+  ways**, and nor can any other guard in `scripts/ci/`.
+  `scripts/ci/test_guard_wiring_contract.py` fails the build if any `scripts/ci/test_*` file
+  loses its own invocation in `300-validate.yml`, or keeps the step while being made unable to
+  fail it: `continue-on-error` or an `if:` condition **on the step or on the job**, a swallowed
+  exit status on the invoking line (`|| true`, `|| :`, `|| exit 0`, `; true`), or `bash -n` in
+  place of `bash` for a shell guard. Without it the protection above could be switched off with
+  no Terraform edit at all and a green build.
+  **What it does not cover:** it proves the step exists and is not neutralized in those ways. It
+  does not prove the workflow ran, that the job is reachable from the workflow's triggers, or
+  that `300-validate` is a required check on `main` — branch protection lives outside the
+  repository and nothing in the tree can see it.
 
 **A direct request to the container app FQDN is expected to fail.** `curl`ing the
 `*.azurecontainerapps.io` host from the internet times out or fails to resolve, and the

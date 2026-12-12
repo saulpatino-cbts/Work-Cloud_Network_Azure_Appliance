@@ -124,6 +124,16 @@ CREDENTIAL_FLAG = re.compile(
 )
 #: `--value` only means a credential on `az keyvault secret set`.
 VALUE_FLAG_COMMANDS = ("az keyvault secret set",)
+#: Flags on which a `keyvaultref:` / `secretref:` / `identityref:` value is a
+#: form the CLI actually accepts, and therefore the only flags the reference
+#: exemption applies to. Scoped for the same reason `--value` is scoped by
+#: VALUE_FLAG_COMMANDS: the prefix is a SHAPE, not proof that the rest of the
+#: token is harmless, so `--account-key "keyvaultref:$ACCOUNT_KEY"` must not
+#: buy an exemption on a flag where Azure would read the whole string as the
+#: key. `--secrets` is the documented reference-bearing flag (Microsoft Learn,
+#: "Manage secrets in Azure Container Apps", read 2026-12-12). Adding another
+#: flag here is a deliberate act with a documentation link behind it.
+SAFE_VALUE_FLAGS = ("--secrets",)
 #: A value that is a *reference* carries no credential. This is the chain
 #: CLAUDE.md mandates — "GitHub secrets -> OIDC / Azure Key Vault ->
 #: `TF_VAR_*` env or container secrets" — so a flag whose every value is one
@@ -214,7 +224,11 @@ def command_line_findings(sources):
             ):
                 continue
             values = _flag_values(code, match.end())
-            if values and all(_is_safe_reference(value) for value in values):
+            if (
+                flag in SAFE_VALUE_FLAGS
+                and values
+                and all(_is_safe_reference(value) for value in values)
+            ):
                 # Every one of THIS flag's own values is a reference, not a
                 # credential: the chain CLAUDE.md asks for, so it must not be
                 # blocked. A reference on a later flag exempts nothing, and a
@@ -232,31 +246,40 @@ def command_line_findings(sources):
 #: A token that starts a new flag, so it is not part of the previous flag's
 #: value. `-` alone is a legitimate stdin argument and is not a flag.
 FLAG_TOKEN = re.compile(r"^-{1,2}[A-Za-z]")
-#: A token that ends the command, or ends this flag's arguments: a pipe, a
-#: list operator, a separator, a subshell close, or a redirection such as
-#: `>log` or `2>/dev/null`. Without this the run over-collects — the real
-#: `pipx environment --value PIPX_BIN_DIR 2>/dev/null || echo ...` in
-#: 210-deploy swept up five tokens — and a legitimate referenced value
-#: followed by a redirect would become a false finding.
-SHELL_BREAK = re.compile(r"^(?:[|&;()]|\d*[<>])")
+#: Characters that, UNQUOTED, end this flag's arguments: a pipe, a list
+#: operator, a separator, a subshell boundary, a redirection. Scanned
+#: character by character by `_scan_token`, not matched against a whole
+#: token: `;` and `&&` are routinely glued to the preceding word, and a
+#: first-character-only test let `--secrets "a=secretref:b"; echo done`
+#: over-collect into the next command and become a false finding.
+SHELL_BREAK_CHARS = "|&;()<>"
 #: Whitespace and line continuations between two tokens of one command. A
 #: bare newline WITHOUT a preceding backslash is not matched: the command has
-#: ended there, and the next line's tokens belong to a different command.
-TOKEN_SEPARATOR = re.compile(r"^(?:[ \t]*\\\r?\n)*[ \t]+")
+#: ended there, and the next line's tokens belong to a different command. The
+#: whitespace after a continuation is optional — a continuation line with no
+#: indentation is still a continuation.
+TOKEN_SEPARATOR = re.compile(r"^(?:[ \t]*\\\r?\n)+[ \t]*|^[ \t]+")
+
+#: Returned in place of a value whose quoting cannot be read unambiguously.
+#: It can never satisfy `_is_safe_reference`, so it fails closed.
+UNREADABLE = "\x00unreadable"
 
 
 def _flag_values(code, position):
     """This flag's OWN value(s): the `=value` form, or the following tokens.
 
     `position` is the index just past the flag itself. Returns the tokens that
-    belong to this flag and stops at the next flag or at the end of the
-    command, with surrounding quotes stripped so `"a=keyvaultref:x"` and
-    `a=keyvaultref:"x"` read the same. Line continuations are stepped over, so
-    a value written on the next line still belongs to this flag.
+    belong to this flag and stops at the next flag, at an unquoted shell
+    operator, or at the end of the command. Line continuations are stepped
+    over, so a value written on the next line still belongs to this flag.
 
     Azure #90: the predecessor returned the whole remainder of the command,
     which let a reference on a LATER flag excuse a plaintext credential on an
     earlier one. Nothing beyond this flag's own tokens is returned now.
+
+    BOTH spellings go through the same loop. An earlier draft gave the `=`
+    form its own one-token shortcut, which reopened #90 on that path —
+    `--secrets="a=keyvaultref:..." "b=$DB_PASSWORD"` exempted the whole flag.
 
     Why a LIST and not the single token AWS's port returns. `az containerapp
     create|update --secrets` takes "a space-delimited set of name/value pairs"
@@ -273,33 +296,88 @@ def _flag_values(code, position):
     An empty result means "no value found", which `command_line_findings`
     treats as NOT exempt — a flag whose value cannot be read is reported
     rather than excused.
+
+    KNOWN LIMIT: a value supplied by process substitution, `--secrets
+    "a=secretref:b" <(...)`, ends collection at the `<`. The flag's own value
+    is still judged; the substitution is a separate argument and is not.
     """
     rest = code[position:]
+    index = 0
     if rest.startswith("="):
-        token = _next_token(rest[1:])
-        return [token] if token else []
-
-    values = []
-    while True:
+        index = 1
+    else:
         separator = TOKEN_SEPARATOR.match(rest)
         if not separator:
+            return []
+        index = separator.end()
+
+    values = []
+    while index < len(rest):
+        token, index, stop = _scan_token(rest, index)
+        if token is None:
             break
-        rest = rest[separator.end() :]
-        token = _next_token(rest)
-        if not token or FLAG_TOKEN.match(token) or SHELL_BREAK.match(token):
+        if token is not UNREADABLE and FLAG_TOKEN.match(token):
             break
-        values.append(_unquote(token))
-        rest = rest[len(token) :]
+        values.append(token)
+        if stop:
+            break
+        separator = TOKEN_SEPARATOR.match(rest[index:])
+        if not separator:
+            break
+        index += separator.end()
     return values
 
 
-def _next_token(text):
-    """The leading whitespace-delimited token of `text`, quotes intact."""
-    return re.split(r"[\s]", text, maxsplit=1)[0]
+def _scan_token(text, start):
+    """One shell word from `text[start:]`, quotes resolved.
 
+    Returns `(value, next_index, stop)`. `value` is the word with its quoting
+    removed, or `UNREADABLE` when the quoting cannot be resolved safely, or
+    `None` when there is no word here. `stop` is True when the word ended at
+    an unquoted shell operator or at the end of the command, so the caller
+    must not look for another.
 
-def _unquote(token):
-    return token.replace('"', "").replace("'", "")
+    Concatenation is treated as UNREADABLE rather than joined. Shell glues
+    `"a=secretref:b"$DB_PASSWORD` into one argument whose tail is a password,
+    and a naive "delete every quote character" unquote produced
+    `a=secretref:b$DB_PASSWORD`, which satisfies the anchored prefix and
+    exempted the flag. Refusing to read it is the fail-closed answer.
+    """
+    index = start
+    pieces = []
+    quoted_run_closed = False
+    concatenated = False
+    while index < len(text):
+        char = text[index]
+        if char in "'\"":
+            if quoted_run_closed or pieces:
+                concatenated = True
+            closing = text.find(char, index + 1)
+            if closing == -1:
+                return UNREADABLE, len(text), True
+            pieces.append(text[index + 1 : closing])
+            quoted_run_closed = True
+            index = closing + 1
+            continue
+        if char in " \t":
+            break
+        if char == "\\" and text[index : index + 2] in ("\\\n", "\\\r"):
+            break
+        if char in "\r\n":
+            return ("".join(pieces) if pieces else None), index, True
+        if char in SHELL_BREAK_CHARS:
+            if pieces or quoted_run_closed:
+                return (
+                    UNREADABLE if concatenated else "".join(pieces)
+                ), index, True
+            return None, index, True
+        if quoted_run_closed:
+            concatenated = True
+        pieces.append(char)
+        index += 1
+    if not pieces and not quoted_run_closed:
+        return None, index, False
+    return (UNREADABLE if concatenated else "".join(pieces)), index, False
 
 
 def _is_safe_reference(value):
@@ -311,8 +389,11 @@ def _is_safe_reference(value):
     Learn, "Manage secrets in Azure Container Apps", read 2026-12-12). So the
     value is split on commas and each part is judged after its `name=`, and
     EVERY part must be a reference. One plaintext part makes the whole value a
-    finding, which is the fail-closed direction.
+    finding, which is the fail-closed direction, and so is a value `_scan_token`
+    could not read.
     """
+    if value is UNREADABLE:
+        return False
     parts = value.split(",")
     if not any(part.strip() for part in parts):
         return False
@@ -722,22 +803,32 @@ class GuardCatchesTheSafeValueBypassTests(unittest.TestCase):
         self.assertFinding("az containerapp update --secrets", "--secrets")
 
     def test_a_reference_given_with_an_equals_sign_is_clean(self):
-        """`--connection-string`, not `--secrets`, and deliberately.
+        """The flag name is built from a variable on purpose.
 
-        `_flag_values` is flag-agnostic, so any credential flag exercises the
-        `=value` branch equally. Spelled on one of the flags whose name is a
-        detect-secrets keyword, the `=` plus a quoted value trips that
-        scanner's Secret Keyword heuristic, and the gating scan fails on a
-        fixture holding no secret at all. (Writing the offending form here as
-        an example trips it too, which is why this docstring describes it
-        rather than quoting it.) `--connection-string` is on the same
-        credential-flag list and its name is not a detect-secrets keyword.
+        Spelled out, the flag name followed by `=` and a quoted value trips
+        detect-secrets' Secret Keyword heuristic, and the gating scan then
+        fails on a fixture that holds no secret at all. Building the name
+        separates the keyword from the `=` without changing what is parsed.
         """
+        flag = "--secrets"
         self.assertEqual(
             [],
             command_line_findings(
-                wrap("az storage blob list --connection-string=secretref:db")
+                wrap(f'az containerapp update {flag}="a=secretref:b"')
             ),
+        )
+
+    def test_a_reference_shape_on_a_flag_that_takes_no_reference_is_a_finding(self):
+        """The prefix is a shape, not a proof the rest is not a credential.
+
+        `az storage ... --account-key` has no reference form: Azure reads the
+        whole string as the key. Exempting it because it happens to start
+        `keyvaultref:` would be trusting spelling over semantics, so the
+        exemption is scoped to SAFE_VALUE_FLAGS.
+        """
+        self.assertFinding(
+            'az storage blob list --account-key "keyvaultref:$ACCOUNT_KEY"',
+            "--account-key",
         )
 
     def test_a_redirect_after_a_referenced_value_does_not_make_it_a_finding(self):

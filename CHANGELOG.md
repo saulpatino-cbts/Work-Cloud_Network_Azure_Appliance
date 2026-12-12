@@ -29,10 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was clean under the guard while leaking a database URL and a publish-capable Docker Hub
   token into argv. Five such shapes were confirmed clean against the pre-fix code and are
   now fixtures. The fix:
-  - `_flag_values` returns only the flag's **own** value — the `=value` form, or the
-    following tokens up to the next flag, a shell operator, or the end of the command —
-    with line continuations stepped over and surrounding quotes stripped. A flag whose
-    value cannot be read is reported rather than excused.
+  - `_flag_values` returns only the flag's **own** value(s) — the `=value` form, or the
+    following tokens up to the next flag, an unquoted shell operator, or the end of the
+    command — with line continuations stepped over. **Both spellings go through the same
+    loop:** an interim draft gave the `=` form a one-token shortcut, which reopened the same
+    bypass on that path (`--secrets="a=keyvaultref:…" "b=$DB_PASSWORD"` was clean), and an
+    independent review caught it before merge.
+  - Quoting is resolved by a character scanner, not by deleting every quote character. The
+    naive unquote collapsed `"a=secretref:b"$DB_PASSWORD` — one argv element whose tail is a
+    password — into a string that satisfied the anchored prefix. A token that concatenates a
+    quoted and an unquoted run is now reported as unreadable, and unreadable is not exempt.
+    A flag whose value cannot be read at all is likewise reported rather than excused.
+  - The exemption is scoped to `SAFE_VALUE_FLAGS` (`--secrets`), the flag for which Azure
+    documents a reference form, in the same spirit as `--value` being scoped by
+    `VALUE_FLAG_COMMANDS`. A `keyvaultref:`-shaped value on `--account-key`, where Azure
+    reads the whole string as the key, no longer buys an exemption.
   - `SAFE_VALUE_PREFIX` is anchored, and a separate assertion pins the `^` on the pattern
     itself: `_is_safe_reference` uses `re.match`, which anchors regardless, so without that
     assertion the anchor rested on one method name and a later edit back to `re.search`
@@ -52,7 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   real leak. Also corrected: the `CREDENTIAL_NAME` comment claimed whole-word matching the
   pattern has never done.
 
-### Fixed
 - **`removed { lifecycle { destroy = false } }` protects the deploy path only, and the
   comment that said otherwise is corrected and now guarded** (issue
   [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87),
@@ -79,21 +89,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87)
   question 1, the cloud-agnostic half of AWS's `test_origin_protection_contract.py`). Every
   `scripts/ci/test_*` file, Python and shell, must have its own real invocation in
-  `300-validate.yml` in a step that can still fail the build. Four ways of leaving the text
-  in place while killing the check are findings: `continue-on-error: true`, an `if:`
-  condition, a trailing `|| true`, and `bash -n` in place of `bash` for a shell guard. The
-  guard holds itself to the same rule. All 18 existing guards were already wired; the
-  exposure it closes is that any of them could have been switched off with no Terraform edit
+  `300-validate.yml` in a step that can still fail the build. Findings: `continue-on-error`
+  (any truthy value, including an `${{ }}` expression) or an `if:` condition **on the step
+  or on the job that holds it**; a swallowed exit status on the invoking line (`|| true`,
+  `|| :`, `|| exit 0`, `; true`, with or without a trailing comment); and `bash -n` in place
+  of `bash` for a shell guard. The job level is the one that matters most and the one an
+  interim draft missed — a single `continue-on-error: true` under `repository-guardrails`
+  disables every guard at once while each `run:` stays intact — so the workflow is parsed
+  with PyYAML rather than sliced as text, and the step runs after the PyYAML install.
+  `REQUIRED_GUARDS` additionally names the guard files that close a named finding, because
+  the inventory is otherwise read from the directory it polices and a file deleted together
+  with its step would leave no trace. All 18 existing guards were already wired; the
+  exposure closed is that any of them could have been switched off with no Terraform edit
   and a green build. It also pins the `README.md` phrases carrying the private-origin design
-  and its limits. Not proven by it: anything live, what any other guard asserts, whether the
-  job is reachable from the workflow's triggers, or whether `300-validate` is a required
-  check on the branch — branch protection lives outside the tree.
+  and its limits. **Not proven by it:** anything live, what any other guard asserts, whether
+  the job is reachable from the workflow's triggers, or whether `300-validate` is a required
+  check on the branch — branch protection lives outside the tree. It also does not protect
+  its own step: delete that and nothing checks wiring. "Cannot be switched off in the usual
+  ways" is the honest claim, and it is what the README now says.
 - **README:** the private-origin section now states that its guard, and every other guard in
   `scripts/ci/`, is a required, non-neutralizable step of `300-validate`
   (issue [#87](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/87)
   question 3).
 
 ### Notified
+- The #90 / #87 work above edits `300-validate.yml`, changes two `scripts/ci/` guards and
+  adds a third, which `CLAUDE.md` makes shared surface. Sibling notifications are open and
+  on the CNA Total Workboard:
+  [AWS appliance #133](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/133)
+  and [core #227](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/227).
+  Nothing in this change touches contract items 1–5.
+  - **For AWS, #90 needs no change** — the AWS copy was already correct; it is where the
+    Azure defect was found. The AWS issue says so explicitly rather than filing busywork,
+    and asks only whether any AWS CLI credential flag takes more than one value (if none
+    does, the single-token form there is right and nothing should be ported).
+  - **For AWS, the `removed`-block caveat probably does need action**: AWS carries two real
+    `removed` blocks over `aws_cloudwatch_log_group` (AWS #118) and this appliance carries
+    none.
+  - Also reported to AWS: the **job-level** `continue-on-error` / `if:` gap, which the AWS
+    original `test_origin_protection_contract.py` still has. It was found by the review of
+    this change and is fixed here; fixing it only here would have been silent drift.
+  - Open and **not** turned into an issue by this change set: `refuse_destructive_plan.py`
+    runs only on `210-deploy`'s two saved plans, so `330-teardown`'s `terraform destroy` is
+    unguarded. That is a real gap in both appliances and wants its own board item.
+
+### Notified (earlier change set)
 - The preflight and CI-guard work below edits `100-validate-prereqs.yml` and
   `300-validate.yml` and adds two `scripts/ci/` guards, which `CLAUDE.md` makes
   shared surface. Sibling notifications are open and on the CNA Total Workboard:

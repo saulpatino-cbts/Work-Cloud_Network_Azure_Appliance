@@ -89,6 +89,13 @@ def _terraform_sources(directory=TERRAFORM_DIR):
     }
 
 
+#: HCL accepts both comment forms, and a caveat is as likely to be written
+#: in one as the other.
+COMMENT_START = ("#", "//")
+#: Braces inside a quoted string must not be counted as block structure.
+QUOTED_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
 def _comment_above(lines, start):
     """The unbroken run of comment lines immediately above `lines[start]`.
 
@@ -98,19 +105,29 @@ def _comment_above(lines, start):
     """
     collected = []
     index = start - 1
-    while index >= 0 and lines[index].lstrip().startswith("#"):
+    while index >= 0 and lines[index].lstrip().startswith(COMMENT_START):
         collected.append(lines[index])
         index -= 1
     return collected
 
 
 def _block_body(lines, start):
-    """`lines[start]` and the rest of its block, by brace depth."""
+    """`lines[start]` and the rest of its block.
+
+    Brace depth, counted with quoted strings removed first, and additionally
+    bounded at the next line that starts a new top-level block. An earlier
+    draft counted raw braces, so a single unbalanced brace inside a value —
+    `from = a.b["x{"]` — ran the "body" to the end of the file and let a
+    LATER block's caveat excuse this undocumented one.
+    """
     collected = []
     depth = 0
-    for line in lines[start:]:
+    for offset, line in enumerate(lines[start:]):
+        if offset and line[:1] not in ("", " ", "\t") and not line.startswith("}"):
+            break
         collected.append(line)
-        depth += line.count("{") - line.count("}")
+        bare = QUOTED_STRING.sub("", line)
+        depth += bare.count("{") - bare.count("}")
         if depth <= 0:
             break
     return collected
@@ -317,6 +334,26 @@ removed {
 
     def test_two_undocumented_blocks_give_two_findings(self):
         self.assertEqual(2, len(removed_block_findings({"a.tf": self.BAD * 2})))
+
+    def test_a_double_slash_caveat_counts(self):
+        """HCL takes `//` as well as `#`, and a caveat may use either."""
+        text = "// deploy path only\nremoved {\n  from = a.b\n}\n"
+        self.assertEqual([], removed_block_findings({"a.tf": text}))
+
+    def test_an_unbalanced_brace_in_a_string_does_not_swallow_a_later_caveat(self):
+        """The brace count ignores quoted strings, and the body is bounded.
+
+        Counting raw braces let `from = a.b["x{"]` run the first block's
+        "body" to end of file, so the SECOND block's caveat excused the
+        first, undocumented one.
+        """
+        text = (
+            'removed {\n  from = a.b["x{"]\n}\n\n'
+            "# deploy path only\nremoved {\n  from = a.b\n}\n"
+        )
+        findings = removed_block_findings({"a.tf": text})
+        self.assertEqual(1, len(findings), findings)
+        self.assertIn("line 1", findings[0])
 
     def test_the_word_removed_inside_a_string_is_not_a_block(self):
         text = 'description = "removed {"\n'

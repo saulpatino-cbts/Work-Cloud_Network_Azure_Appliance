@@ -18,15 +18,25 @@ Two halves, matching the AWS file so the two do not drift:
 1. WIRING. Every `scripts/ci/test_*` guard, Python and shell alike, must have
    its own real invocation in `.github/workflows/300-validate.yml` —
    `python3 scripts/ci/<file>` or `bash scripts/ci/<file>` — in a step that
-   can still fail the build. Four ways of leaving the text in place while
-   killing the check are findings too: `continue-on-error: true` on the step,
-   an `if:` condition on the step, `|| true` after the command, and, for a
-   shell guard, `bash -n`, which parses the file and runs nothing. This
-   workflow writes `bash -n` and `bash` on the same path for
-   `validate_core_source.sh`, so the two forms have to be told apart. (That
-   particular `bash -n` is not in scope here: `validate_core_source.sh` is not
-   a `test_*` file. Its behaviour is covered by `test_workflow_regressions.py`,
-   which IS in scope.)
+   can still fail the build. Ways of leaving the text in place while killing
+   the check are findings too: `continue-on-error` (any truthy value,
+   including an `${{ }}` expression) or an `if:` condition, **on the step or
+   on the job that holds it**; a swallowed exit status on the invoking line
+   (`|| true`, `|| :`, `|| exit 0`, `; true`, with or without a trailing
+   comment); and, for a shell guard, `bash -n`, which parses the file and
+   runs nothing. This workflow writes `bash -n` and `bash` on the same path
+   for `validate_core_source.sh`, so the two forms have to be told apart.
+   (That particular `bash -n` is not in scope: `validate_core_source.sh` is
+   not a `test_*` file. Its behaviour is covered by
+   `test_workflow_regressions.py`, which IS in scope.)
+
+   The job level matters more than the step level and was missed in the first
+   draft of this file: one `continue-on-error: true` under
+   `jobs.repository-guardrails` disables every guard at once while each
+   `run:` line stays intact. The workflow is therefore parsed with PyYAML,
+   not sliced as text. The AWS sibling,
+   `scripts/ci/test_origin_protection_contract.py`, still has that gap; it is
+   reported there rather than fixed only here.
 
 2. STATEMENT. `README.md` must keep the phrases that carry the private-origin
    design and its limits. "Front Door is the only way in" is worth nothing to
@@ -43,21 +53,32 @@ WHAT THIS DOES NOT PROVE:
   * Nothing about a live environment. No plan, no apply, no Azure call.
   * Nothing about what any other guard asserts — each owns its own subject.
     This file only proves each one is still run.
-  * It checks that a step exists and is not neutralized in one of the four
-    ways above. NOT that the workflow succeeded, NOT that the job holding the
-    step is reachable from the workflow's triggers, and NOT that
-    `300-validate` is a required check on the branch. Branch protection lives
-    outside the tree and nothing here can see it.
+  * It checks that a step exists and is not neutralized in one of the ways
+    above. NOT that the workflow succeeded, NOT that the job holding the step
+    is reachable from the workflow's triggers, and NOT that `300-validate` is
+    a required check on the branch. Branch protection lives outside the tree
+    and nothing here can see it. "Non-neutralizable" means "not by the forms
+    listed above", not "impossible to switch off".
+  * `all_guards()` derives the inventory from the very directory it polices,
+    so deleting a guard file AND its step together is invisible to it.
+    `REQUIRED_GUARDS` is the answer: each name there must exist on disk, so
+    that pair is a finding for the guards that close a named issue.
+
+Python standard library plus PyYAML, which `300-validate` already installs
+for the other workflow guards. This step must therefore run after the one
+that installs it.
   * It reads the README as text. Prose around a pinned phrase can still be
     rewritten into something misleading; the phrases are a tripwire, not a
     proof of meaning.
 
-Python standard library only; no Terraform, no cloud, no network.
+No Terraform, no cloud, no network.
 """
 
 import re
 import unittest
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts" / "ci"
@@ -65,6 +86,29 @@ VALIDATE_WORKFLOW = ROOT / ".github" / "workflows" / "300-validate.yml"
 README = ROOT / "README.md"
 
 PRIVATE_ORIGIN_GUARD = "test_container_apps_private_origin.py"
+
+#: Guards that must EXIST, named rather than discovered. `all_guards()` reads
+#: the directory it polices, so a guard file deleted together with its step
+#: leaves no trace there. Each name below closes a named finding, so losing
+#: one silently reopens it. Add a name when a guard closes an issue; remove
+#: one only when the finding it covers is genuinely gone.
+REQUIRED_GUARDS = (
+    PRIVATE_ORIGIN_GUARD,
+    "test_no_secrets_on_command_lines.py",
+    "test_refuse_destructive_plan.py",
+    "test_frontdoor_managed_rule_sets.py",
+    "test_frontdoor_viewer_header_strip.py",
+    "test_database_tier_network.py",
+    "test_alarm_delivery.py",
+    "test_diagnostic_settings_wiring.py",
+    "test_prereq_role_checks.py",
+    "test_least_privilege_rbac.py",
+    "test_workload_root_parity.py",
+    "test_workflow_regressions.py",
+    "test_verify_image_signature.sh",
+    "test_validate_client_config.sh",
+    "test_runner_firewall_window.sh",
+)
 
 #: Each phrase is one fact the "How the appliance is reached" section has to
 #: keep. Losing any of them leaves a reader with a design they cannot operate
@@ -82,7 +126,10 @@ README_REQUIRED = (
     "Changing the virtual IP recreates the environment",
     # the guard, and that it cannot be quietly switched off (Azure #87 Q3)
     "scripts/ci/test_container_apps_private_origin.py",
-    "required, non-neutralizable step",
+    "a required step of `300-validate`, and cannot be switched off in the usual\n  ways",
+    # and the honest limit of that claim, which must not be dropped either
+    "**What it does not cover:**",
+    "a required check on `main`",
 )
 
 
@@ -121,48 +168,63 @@ def invocation_pattern(guard):
     )
 
 
-STEP_START = re.compile(r"^(?P<indent>[ \t]*)-[ \t]")
-#: Ways to leave the text of a step in place while making it unable to fail.
-NEUTRALIZERS = (
-    (
-        re.compile(r"(?m)^[ \t]*continue-on-error[ \t]*:[ \t]*true\b"),
-        "continue-on-error: true",
-    ),
-    (re.compile(r"(?m)^[ \t]*if[ \t]*:"), "an `if:` condition"),
-)
-SWALLOWED = re.compile(r"\|\|[ \t]*(true|:)[ \t]*$")
+#: Ways to swallow a command's exit status on the line that runs it. The
+#: trailing `[^\n]*` matters: `... || true  # temporary` defeated an
+#: end-anchored pattern, and a trailing comment is exactly how such a line
+#: gets written.
+SWALLOWED = re.compile(r"(\|\|[ \t]*(true|:|exit[ \t]+0)|;[ \t]*true)[ \t]*(#[^\n]*)?$")
 
 
-def _steps(workflow_text):
-    """Yield the text of each YAML list item, so a step can be judged whole.
+def _neutralizer(mapping, where):
+    """The reason `mapping` (a job or a step) cannot fail the build, or None.
 
-    Lines whose first non-blank character is `#` are dropped first: a
-    commented-out step is not a step. A `#` inside a shell command survives,
-    because it does not start the line.
+    `continue-on-error` is judged by presence and truthiness rather than by
+    the literal `true`: YAML gives us a bool for `true`, and an expression
+    form such as `${{ github.event_name == 'push' }}` arrives as a string
+    that an end-anchored text match missed entirely.
     """
-    lines = [
-        line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
-    ]
-    current, indent = [], None
-    for line in lines:
-        match = STEP_START.match(line)
-        if match and (indent is None or len(match.group("indent")) <= len(indent)):
-            if current:
-                yield "\n".join(current)
-            current, indent = [line], match.group("indent")
-        elif current:
-            current.append(line)
-    if current:
-        yield "\n".join(current)
+    if not isinstance(mapping, dict):
+        return None
+    if "continue-on-error" in mapping:
+        value = mapping["continue-on-error"]
+        if value is not False and value is not None and value != "false":
+            return f"continue-on-error: {value!r} on the {where}"
+    if "if" in mapping:
+        return f"an `if:` condition on the {where}"
+    return None
+
+
+def _run_bodies(workflow_text):
+    """Yield (job_mapping, step_mapping, run_body) for every step with a run.
+
+    Parsed as YAML rather than sliced as text. The first draft of this guard
+    searched only within a step's own lines, so a JOB-level
+    `continue-on-error: true` — one line that disables every guard in the job
+    at once — produced no finding while each `run:` stayed intact.
+    """
+    document = yaml.safe_load(workflow_text)
+    if not isinstance(document, dict):
+        return
+    for job in (document.get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            body = step.get("run")
+            if isinstance(body, str):
+                yield job, step, body
 
 
 def wiring_findings(workflow_text, guards):
     """Guards with no step that actually runs them and can fail the build."""
     findings = []
-    steps = list(_steps(workflow_text))
+    entries = list(_run_bodies(workflow_text))
     for guard in guards:
         pattern = invocation_pattern(guard)
-        running = [step for step in steps if pattern.search(step)]
+        running = [
+            (job, step, body) for job, step, body in entries if pattern.search(body)
+        ]
         if not running:
             findings.append(
                 f"{guard} has no `{interpreter(guard)} scripts/ci/{guard}` step "
@@ -171,19 +233,20 @@ def wiring_findings(workflow_text, guards):
                 "build still green."
             )
             continue
-        for step in running:
-            for probe, label in NEUTRALIZERS:
-                if probe.search(step):
+        for job, step, body in running:
+            for mapping, where in ((job, "job"), (step, "step")):
+                reason = _neutralizer(mapping, where)
+                if reason:
                     findings.append(
-                        f"{guard} is invoked in a step carrying {label}, so it "
+                        f"{guard} is invoked in a step carrying {reason}, so it "
                         "cannot fail the build. Leaving the text in place while "
-                        "neutralizing the step is the same outcome as deleting it."
+                        "neutralizing it is the same outcome as deleting it."
                     )
-            for line in step.splitlines():
-                if pattern.search(line) and SWALLOWED.search(line):
+            for line in body.splitlines():
+                if pattern.search(line) and SWALLOWED.search(line.rstrip()):
                     findings.append(
-                        f"{guard}'s exit status is swallowed by `|| true`, so it "
-                        "cannot fail the build."
+                        f"{guard}'s exit status is swallowed on its own line, so "
+                        "it cannot fail the build."
                     )
     return findings
 
@@ -227,6 +290,21 @@ class RepositoryTests(unittest.TestCase):
             VALIDATE_WORKFLOW.read_text(encoding="utf-8"), [PRIVATE_ORIGIN_GUARD]
         )
         self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_every_required_guard_still_exists_on_disk(self):
+        """Catches a guard file deleted TOGETHER with its step.
+
+        The wiring test above derives its inventory from the directory, so
+        that pair leaves it nothing to miss. These names are written down.
+        """
+        present = set(all_guards())
+        missing = [name for name in REQUIRED_GUARDS if name not in present]
+        self.assertEqual(
+            [],
+            missing,
+            "guard files that close a named finding are gone from scripts/ci/: "
+            + ", ".join(missing),
+        )
 
     def test_the_readme_still_states_the_private_origin_design(self):
         findings = readme_findings(README.read_text(encoding="utf-8"))
@@ -281,7 +359,8 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         )
         findings = wiring_findings(text, [PRIVATE_ORIGIN_GUARD])
         self.assertEqual(len(findings), 1, findings)
-        self.assertIn("continue-on-error: true", findings[0])
+        self.assertIn("continue-on-error", findings[0])
+        self.assertIn("on the step", findings[0])
 
     def test_an_if_condition_neutralizes_a_step(self):
         text = WORKFLOW.replace(
@@ -300,7 +379,97 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         )
         findings = wiring_findings(text, [PRIVATE_ORIGIN_GUARD])
         self.assertEqual(len(findings), 1, findings)
-        self.assertIn("swallowed by `|| true`", findings[0])
+        self.assertIn("swallowed", findings[0])
+
+    # ─── job-level neutralizers: one line disables every guard ──────────────
+
+    def test_continue_on_error_on_the_JOB_neutralizes_every_guard(self):
+        """The gap the first draft of this file had.
+
+        A step-text search sees nothing here: every `run:` is intact and no
+        step carries a key. The job carries it, and the whole job's guards
+        stop being able to fail the build.
+        """
+        text = WORKFLOW.replace(
+            "  repository-guardrails:\n",
+            "  repository-guardrails:\n    continue-on-error: true\n",
+        )
+        findings = wiring_findings(text, list(WIRED))
+        self.assertEqual(len(findings), len(WIRED), findings)
+        for finding in findings:
+            self.assertIn("on the job", finding)
+
+    def test_an_if_condition_on_the_JOB_neutralizes_every_guard(self):
+        text = WORKFLOW.replace(
+            "  repository-guardrails:\n",
+            "  repository-guardrails:\n    if: false\n",
+        )
+        findings = wiring_findings(text, [PRIVATE_ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("`if:` condition on the job", findings[0])
+
+    def test_an_expression_valued_continue_on_error_is_a_finding(self):
+        """`true` is a bool to YAML; an expression is a string."""
+        text = WORKFLOW.replace(
+            "      - name: Container Apps private-origin guard\n",
+            "      - name: Container Apps private-origin guard\n"
+            "        continue-on-error: ${{ github.event_name == 'push' }}\n",
+        )
+        findings = wiring_findings(text, [PRIVATE_ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("continue-on-error", findings[0])
+
+    def test_continue_on_error_false_is_not_a_finding(self):
+        """Spelling the default out loud must not be punished."""
+        text = WORKFLOW.replace(
+            "      - name: Container Apps private-origin guard\n",
+            "      - name: Container Apps private-origin guard\n"
+            "        continue-on-error: false\n",
+        )
+        self.assertEqual(wiring_findings(text, [PRIVATE_ORIGIN_GUARD]), [])
+
+    # ─── other ways to swallow the exit status ──────────────────────────────
+
+    def test_a_swallowed_status_behind_a_trailing_comment_is_a_finding(self):
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: python3 scripts/ci/"
+            + PRIVATE_ORIGIN_GUARD
+            + " || true  # temporary\n"
+        )
+        findings = wiring_findings(text, [PRIVATE_ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+
+    def test_a_semicolon_true_is_a_finding(self):
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: python3 scripts/ci/" + PRIVATE_ORIGIN_GUARD + "; true\n"
+        )
+        self.assertEqual(len(wiring_findings(text, [PRIVATE_ORIGIN_GUARD])), 1)
+
+    def test_an_or_exit_zero_is_a_finding(self):
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: python3 scripts/ci/" + PRIVATE_ORIGIN_GUARD + " || exit 0\n"
+        )
+        self.assertEqual(len(wiring_findings(text, [PRIVATE_ORIGIN_GUARD])), 1)
+
+    def test_an_or_colon_is_a_finding(self):
+        # A block scalar: `foo || :` is not valid YAML as a plain scalar, so
+        # this is the only way the form can reach a real workflow.
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: |\n"
+            "          python3 scripts/ci/" + PRIVATE_ORIGIN_GUARD + " || :\n"
+        )
+        self.assertEqual(len(wiring_findings(text, [PRIVATE_ORIGIN_GUARD])), 1)
+
+    def test_a_pipeline_into_another_command_is_not_mistaken_for_swallowing(self):
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: python3 scripts/ci/" + PRIVATE_ORIGIN_GUARD + " | tee out.log\n"
+        )
+        self.assertEqual(wiring_findings(text, [PRIVATE_ORIGIN_GUARD]), [])
 
     def test_a_neutralizer_on_a_different_step_is_not_a_finding(self):
         """The step boundary has to be real, or one `if:` would condemn all."""
