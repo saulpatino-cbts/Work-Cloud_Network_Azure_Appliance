@@ -42,10 +42,11 @@ KEYVAULT_FIREWALL_LEASE is the other direction. `210-deploy` legitimately runs
 window for the deploy runner. The scan is default-deny on that flag, so the exemption is
 load-bearing and has to stay tested: a guard that fires on correct code gets deleted.
 
-LINE ENDINGS. This repository has no `.gitattributes` and its files are MIXED in git —
-`modules/compute/variables.tf` is stored LF, `modules/security/main.tf` is stored CRLF. A
-Windows working tree may present either as CRLF. Anchors are therefore matched with `\r?\n`
-and new text is written with whatever ending the file already uses. An earlier draft
+LINE ENDINGS. `.gitattributes` pins every checkout to LF since AZURE #111; before it this
+repository's index was genuinely mixed (16 blobs pure CRLF, 2 holding both) and a Windows
+working tree presented all of them as CRLF. The belt stays on, because that file governs a
+checkout and not the text this suite writes into its sandbox: anchors are matched with
+`\r?\n` and new text is written with whatever ending the file already uses. An earlier draft
 hardcoded CRLF and was red on `ubuntu-latest` while green locally.
 
 How it works: each case copies the parts of the tree the guard reads into a temporary

@@ -24,7 +24,7 @@ repos:
         # noise that made the baseline untriageable and the hook unusable.
         # `.deployment-catalog/` holds build manifests whose image digests trip
         # the hex-entropy detector. These are the same directories
-        # `pyproject.toml` excludes from ruff and
+        # `ruff.toml` excludes from ruff and
         # `scripts/validate_documentation_model.py` excludes from the
         # documentation model, on the same grounds: vendored configuration, not
         # project source (TODO.md T-411).
@@ -36,14 +36,24 @@ repos:
         exclude: ^(\.claude|\.agents|\.codex|\.deployment-catalog)/
 
   # --- Python linting ---
+  #
+  # Settings live in `ruff.toml` at the repository root. Before it existed
+  # (AZURE #111) this hook ran on ruff's built-in defaults, which nothing here
+  # had agreed to, and `300-validate` ran no ruff at all -- so the hook gated
+  # nothing while reformatting 29 untouched files for anyone who ran it. The
+  # lint hook below is now mirrored by a gating `ruff check` step in
+  # `300-validate.yml`: the hook and CI run the same rules from the same file.
+  #
+  # `ruff-format` is deliberately absent. No configuration makes a formatter a
+  # no-op on code that was never formatted, and this repository never adopted
+  # one; `ruff.toml` records what adopting it would take. A hook that rewrites
+  # the tree on every run is the reason people committed with `--no-verify`.
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.10
     hooks:
       - id: ruff
         name: ruff lint
         args: [--fix, --exit-non-zero-on-fix]
-      - id: ruff-format
-        name: ruff format
 
   # --- General hygiene ---
   - repo: https://github.com/pre-commit/pre-commit-hooks

@@ -36,12 +36,13 @@ single-regex stripper in opposite directions, and both live in this repository:
 Only deciding both at once gets both right, which is why `code_mask` and
 `code_lines` are derived from one classifier rather than written twice.
 
-LINE ENDINGS. `read()` normalises CRLF and lone CR to LF. This repository has
-no `.gitattributes` and its files are genuinely mixed in git --
-`modules/compute/variables.tf` is stored LF, `modules/security/main.tf` is
-stored CRLF -- and `core.autocrlf` differs between a Windows checkout and
-`ubuntu-latest`. A guard whose anchors assume one ending is green locally and
-red in CI, which this repository has already paid for once.
+LINE ENDINGS. `read()` normalises CRLF and lone CR to LF. `.gitattributes`
+has pinned every checkout to LF since AZURE #111 -- before it this
+repository's files were genuinely mixed in git and `core.autocrlf` differed
+between a Windows checkout and `ubuntu-latest` -- but that governs checkouts,
+not the text a caller hands this module, so the normalisation is kept. A
+guard whose anchors assume one ending is green locally and red in CI, which
+this repository has already paid for once.
 
 Standard library only: CI runs the guards with a bare `python3`.
 """

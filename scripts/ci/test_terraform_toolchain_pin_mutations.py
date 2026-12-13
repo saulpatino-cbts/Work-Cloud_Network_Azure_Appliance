@@ -50,10 +50,11 @@ there would mask the case under test. Each case names the test method it
 expects to break, so a mutation that fails the run for an unrelated reason does
 not count as caught.
 
-LINE ENDINGS. This repository has no `.gitattributes` and its files are MIXED
-in git -- `modules/compute/variables.tf` is stored LF, `modules/security/main.tf`
-is stored CRLF, and the composite action added by this change is LF while every
-workflow around it is CRLF. Anchors are matched with `\r?\n` and new text is
+LINE ENDINGS. `.gitattributes` pins every checkout to LF since AZURE #111;
+before it this repository's index was genuinely mixed -- `modules/compute/`
+held LF files next to CRLF ones -- and a Windows checkout presented all of
+them as CRLF. The normalisation stays, because these fixtures are written
+here rather than checked out: anchors are matched with `\r?\n` and new text is
 written with whatever ending the file already uses. An earlier guard in this
 repository hardcoded CRLF and was red on `ubuntu-latest` while green locally.
 

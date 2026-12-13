@@ -34,6 +34,34 @@ jobs:
       - name: detect-secrets against the baseline
         run: pre-commit run detect-secrets --all-files
 
+  # AZURE #111. Ruff was configured as a pre-commit hook and run by nothing: no
+  # ruff settings existed anywhere in the tree and this workflow never invoked
+  # it, so the hook enforced a standard CI did not and rewrote untouched files
+  # for whoever ran it. The rules now live in `ruff.toml` and this job gates
+  # them.
+  #
+  # It runs ruff *through pre-commit* rather than `pip install ruff==…` on
+  # purpose. The hook's `rev:` in `.pre-commit-config.yaml` is then the single
+  # place the ruff version is pinned, and the hook and this gate cannot report
+  # different results because they are the same invocation. A second pin here
+  # is exactly the drift mode that let `320`'s `COSIGN_VERSION` sit unnoticed
+  # in a job's `env:` for a release.
+  ruff:
+    name: Python lint (ruff, gating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.14"
+      - run: pip install pre-commit
+      - name: ruff lint against ruff.toml
+        # The hook passes `--fix --exit-non-zero-on-fix`, so a finding ruff can
+        # repair still fails the job; the repair is thrown away with the
+        # runner.
+        run: pre-commit run ruff --all-files
+
   repository-guardrails:
     name: Repository Guardrails
     runs-on: ubuntu-latest
