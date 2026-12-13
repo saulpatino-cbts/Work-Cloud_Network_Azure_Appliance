@@ -46,11 +46,11 @@ locals {
   # saas-only env. Empty in byo-api so AZURE_OPENAI_* / FOUNDRY_* are absent and
   # the Azure OpenAI engine reports unconfigured on both tiers.
   azure_ai_env_vars = local.ai_saas ? {
-    FOUNDRY_PROJECT_ENDPOINT        = var.foundry_project_endpoint
-    FOUNDRY_RECOMMENDATION_AGENT_ID = var.foundry_recommendation_agent_id
-    AZURE_OPENAI_ENDPOINT           = local.azure_openai_endpoint
-    AZURE_OPENAI_DEPLOYMENT         = var.azure_openai_deployment
-    AZURE_OPENAI_API_VERSION        = var.azure_openai_api_version
+    FOUNDRY_PROJECT_ENDPOINT          = var.foundry_project_endpoint
+    FOUNDRY_RECOMMENDATION_AGENT_NAME = var.foundry_recommendation_agent_name
+    AZURE_OPENAI_ENDPOINT             = local.azure_openai_endpoint
+    AZURE_OPENAI_DEPLOYMENT           = var.azure_openai_deployment
+    AZURE_OPENAI_API_VERSION          = var.azure_openai_api_version
   } : {}
 
   optional_outbound_urls = compact([

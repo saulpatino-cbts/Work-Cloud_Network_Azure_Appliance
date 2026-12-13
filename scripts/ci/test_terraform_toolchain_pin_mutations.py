@@ -133,6 +133,38 @@ def root_dir(sandbox, name):
     return sandbox / ENVIRONMENTS / name
 
 
+#: The shape `300-validate` must keep (issue #109): ask the shared discovery,
+#: read its answers. Spelled out here so a mutation can put the old list back.
+ROOTS_ASSIGNMENT = '          roots="$(python3 scripts/ci/terraform_roots.py)"'
+DISCOVERED_LOOP = (
+    ROOTS_ASSIGNMENT + "\n"
+    "          while IFS= read -r dir; do\n"
+    '            [ -n "${dir}" ] || continue'
+)
+HARDCODED_LOOP = (
+    "          for root in dev/platform dev/workload prod/platform prod/workload; do\n"
+    '            dir="infra/terraform/environments/${root}"'
+)
+HERE_STRING = '          done <<< "${roots}"'
+
+
+def add_environment_root(sandbox, name, under="dev"):
+    """A new `environments/<under>/<name>` root, complete and correct.
+
+    Copied from `dev/platform` so its `required_providers` and its lock file
+    agree with every other root: the #97 assertions must all stay green, or a
+    case built on this would be caught by the wrong one. The `tests/` directory
+    is deliberately not copied -- a root without a test suite must not change
+    what `terraform test` covers.
+    """
+    source = root_dir(sandbox, "dev/platform")
+    destination = sandbox / ENVIRONMENTS / under / name
+    destination.mkdir(parents=True)
+    for leaf in ("providers.tf", LOCK):
+        shutil.copyfile(source / leaf, destination / leaf)
+    return destination
+
+
 def any_lock(sandbox, name=None):
     return root_dir(sandbox, name or "dev/platform") / LOCK
 
@@ -401,6 +433,59 @@ def claude_md_stops_naming_the_source_of_truth(sandbox):
     )
 
 
+def validate_hardcodes_its_root_list(sandbox):
+    """Back to a list in the workflow: a second source of truth (issue #109)."""
+    substitute(
+        sandbox / VALIDATE,
+        DISCOVERED_LOOP,
+        HARDCODED_LOOP,
+    )
+    substitute(sandbox / VALIDATE, HERE_STRING, "          done")
+
+
+def validate_drops_a_root_from_its_loop(sandbox):
+    """Discovery is still called; one of its answers is filtered out.
+
+    The textual assertion cannot see this -- the step still invokes the shared
+    discovery and still names no path. Only running the step does.
+    """
+    substitute(
+        sandbox / VALIDATE,
+        ROOTS_ASSIGNMENT,
+        '          roots="$(python3 scripts/ci/terraform_roots.py | head -n 1)"',
+    )
+
+
+def validate_tests_the_roots_without_suites(sandbox):
+    """`terraform test` over every root, not the ones that have tests."""
+    substitute(
+        sandbox / VALIDATE,
+        'roots="$(python3 scripts/ci/terraform_roots.py --with-tests)"',
+        'roots="$(python3 scripts/ci/terraform_roots.py)"',
+    )
+
+
+def validate_fmt_stops_being_recursive(sandbox):
+    """Without `-recursive`, fmt reads one directory and passes on the rest."""
+    substitute(
+        sandbox / VALIDATE,
+        "terraform fmt -check -recursive infra/terraform/",
+        "terraform fmt -check infra/terraform/",
+    )
+
+
+def new_root_is_locked_but_never_validated(sandbox):
+    """The defect issue #109 was filed about, reproduced end to end.
+
+    A new `environments/<env>/<stack>` arrives carrying its lock file, so every
+    #97 assertion is satisfied, and the workflow's hardcoded loop has never
+    heard of it. Before the fix the build was green and the root was never
+    `fmt`-checked or `validate`d.
+    """
+    add_environment_root(sandbox, "extra")
+    validate_hardcodes_its_root_list(sandbox)
+
+
 # --- mutations the guard must NOT fire on ----------------------------------
 
 
@@ -430,6 +515,17 @@ def commented_module_call_is_still_not_a_caller(sandbox):
         sandbox / MODULES / "compute" / "main.tf",
         '# source = "../../environments/dev/workload"',
     )
+
+
+def a_new_root_needs_no_edit_to_300(sandbox):
+    """The acceptance criterion of issue #109, as a case that must stay green.
+
+    A root appears in the tree with its lock file and nothing else changes.
+    Discovery finds it, the workflow step reaches it, and the guard is quiet.
+    Paired with NEW_ROOT_IS_LOCKED_BUT_NEVER_VALIDATED above, which is the same
+    tree with the workflow reverted to its list: red there, green here.
+    """
+    add_environment_root(sandbox, "covered")
 
 
 MUTATIONS = (
@@ -590,6 +686,32 @@ MUTATIONS = (
         a_module_loses_its_only_caller,
         "test_the_root_inventory_is_discovered_and_not_empty",
     ),
+    ("A_NEW_ROOT_NEEDS_NO_EDIT_TO_300", a_new_root_needs_no_edit_to_300, None),
+    (
+        "VALIDATE_HARDCODES_ITS_ROOT_LIST",
+        validate_hardcodes_its_root_list,
+        "test_300_validate_asks_the_shared_discovery_for_its_roots",
+    ),
+    (
+        "NEW_ROOT_IS_LOCKED_BUT_NEVER_VALIDATED",
+        new_root_is_locked_but_never_validated,
+        "test_300_validate_reaches_every_discovered_root",
+    ),
+    (
+        "VALIDATE_DROPS_A_ROOT_FROM_ITS_LOOP",
+        validate_drops_a_root_from_its_loop,
+        "test_300_validate_reaches_every_discovered_root",
+    ),
+    (
+        "VALIDATE_TESTS_THE_ROOTS_WITHOUT_SUITES",
+        validate_tests_the_roots_without_suites,
+        "test_300_validate_tests_every_root_that_has_a_test_suite",
+    ),
+    (
+        "VALIDATE_FMT_STOPS_BEING_RECURSIVE",
+        validate_fmt_stops_being_recursive,
+        "test_300_validate_fmt_checks_the_whole_terraform_tree",
+    ),
 )
 
 
@@ -660,7 +782,7 @@ class GuardRefusesEachMutationTests(unittest.TestCase):
 
     def test_each_mutation_is_caught_and_correct_trees_pass(self):
         self.assertGreater(
-            len(MUTATIONS), 32, "the mutation set shrank; that is a finding"
+            len(MUTATIONS), 38, "the mutation set shrank; that is a finding"
         )
         for name, mutate, expected in MUTATIONS:
             with self.subTest(mutation=name):
