@@ -72,6 +72,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This is a static read of the Terraform plus offline guards, not live proof.
 
 ### Fixed
+- **The assessment scanner was granted Reader only, so three gateway BGP lookups could never
+  succeed, with no way to opt in and nothing saying what the client lost
+  ([#103](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/103),
+  the follow-up [#102](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/102)
+  asked for).**
+  Ground truth first: the assessment service principal is **not** created by Terraform. Nothing
+  under `infra/terraform/` grants it anything — every `azurerm_role_assignment` there is for a
+  deploy or runtime identity inside the appliance's own resource group. The scanner is created
+  by `scripts/New-CnaAssessmentServicePrincipal.ps1`, which assigned the built-in **Reader**
+  role on the named subscriptions and nothing else.
+  Reader is exactly `"actions": ["*/read"]` with no `NotActions`
+  ([Azure built-in roles, General](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/general),
+  checked 2026-12-12), and the role-definition grammar treats `read` (GET) and `action` (POST)
+  as distinct verb substrings
+  ([Understand Azure role definitions, "Actions format"](https://learn.microsoft.com/azure/role-based-access-control/role-definitions#actions-format),
+  checked 2026-12-12), so `*/read` can never authorize an `.../action` operation. Three lookups
+  the assessment performs are `action` operations
+  ([Azure permissions for Networking](https://learn.microsoft.com/azure/role-based-access-control/permissions/networking),
+  checked 2026-12-12): `getBgpPeerStatus`, `getLearnedRoutes` and `getAdvertisedRoutes` on
+  `Microsoft.Network/virtualNetworkGateways`. Under the role the appliance actually assigned
+  they returned `AuthorizationFailed` every time. The core degrades rather than failing, so the
+  deliverable simply carried no BGP peer state and no route tables, and said nothing about why.
+  1. **`-IncludeGatewayBgpDepth`, off by default.** A new switch grants exactly those three
+     operations through a **custom** role definition, `"<DisplayName> Gateway BGP Depth"`,
+     assignable on the named subscriptions only. A custom role rather than a built-in because
+     every built-in that carries these three also carries write and delete on the gateway.
+     The switch follows the same discipline `-AllSubscriptions` already applies: the exact
+     action list is printed before anything is granted, the grant goes through `ShouldProcess`,
+     and `-WhatIf` shows it and grants nothing. The scanner's permissions are never widened by
+     doing nothing. Creating a custom role needs
+     `Microsoft.Authorization/roleDefinitions/write` (Owner or User Access Administrator) on
+     the target subscription — the operator needs more than Reader to run the switch, even
+     though the scanner ends up with less than any built-in alternative.
+  2. **The default path now says what it costs.** Without the switch the script prints the
+     three operation names, states that they return `AuthorizationFailed`, and names what is
+     absent from the assessment (running BGP peer state, learned routes, advertised routes)
+     and what is not (gateway inventory, SKU, type, connections, and the BGP settings stored
+     on the gateway resource — all reads). `README.md` carries the same, as a table, in the
+     client-facing paragraph next to the Reader grant: configured intent is visible, realised
+     routing is not.
+  3. **Guarded in both directions.** `scripts/ci/test_least_privilege_rbac.py` gains five
+     assertions (its existing home for Azure ARCH-09/ARCH-10, already a required step in
+     `300-validate`): the switch exists and is never defaulted on; the action table holds
+     exactly those three; no `.../action` literal appears anywhere else in the script, so the
+     table is a real chokepoint; every grant sits in the THEN branch of a plain
+     `if ($IncludeGatewayBgpDepth)`, which an `else` arm or a negated test fails; and the
+     README still names each operation. The branch test is brace-exact rather than
+     "the nearest `if` mentions the switch", because a negated gate with the grant in the
+     `else` arm passes the weaker form. Checked against eight injected mutations — a fourth
+     action, a swapped action, an action literal at a call site, a negated gate, the
+     assignment moved to the `else` arm, the switch defaulted on, the switch deleted, and the
+     README going quiet — each of which fails the guard, with an untouched tree passing.
+
+  **Not verified:** static only. No Azure tenant exists for this appliance, no service
+  principal was created, no role was defined or assigned, and no `AuthorizationFailed` was
+  observed. The conclusion follows from Azure's documented role grammar and this repository's
+  grant, not from a live call. The `az role definition create` / `update` and
+  `az role assignment create` paths added here have not been executed anywhere.
+
+  **No core change is needed.** The core already treats gateway BGP depth as an optional
+  capability and degrades; its documentation of the gap is why this was findable. AWS is
+  unaffected — this is Azure RBAC grammar, and the AWS appliance grants no Azure role.
 - **The Terraform toolchain was unpinned: `setup-terraform` installed `latest`, and no
   root carried a provider lock file
   ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97),

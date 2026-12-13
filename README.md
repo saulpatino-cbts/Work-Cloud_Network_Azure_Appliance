@@ -274,6 +274,36 @@ chosen for you:
 Review the subscription list with the client before running it: Reader is read-only, but a
 subscription outside the engagement is still data the appliance can see.
 
+**What Reader alone cannot assess: gateway BGP depth.** Azure's built-in Reader role is exactly
+`*/read`, and the role-definition grammar treats `read` (GET) and `action` (POST) as distinct
+verb classes, so `*/read` can never authorize an `.../action` operation. Three lookups the
+assessment performs are `action` operations:
+
+| Operation | What it provides |
+|---|---|
+| `Microsoft.Network/virtualNetworkGateways/getBgpPeerStatus/action` | Live BGP peer state for each neighbour of a VPN or ExpressRoute gateway: is the session up, for how long, and how many prefixes it has exchanged. |
+| `Microsoft.Network/virtualNetworkGateways/getLearnedRoutes/action` | The prefixes the gateway has actually learned from its peers, with origin and AS path. |
+| `Microsoft.Network/virtualNetworkGateways/getAdvertisedRoutes/action` | The prefixes the gateway is actually advertising to a given peer. |
+
+With Reader alone these return `AuthorizationFailed`. The scan **degrades rather than failing** —
+no error reaches the client — so the deliverable simply carries no BGP peer state and no learned
+or advertised route tables, and nothing in it says why. Everything stored *on* the gateway
+resource is a read and is unaffected: gateway inventory, SKU, type, active-active state,
+connections, and the configured BGP settings (ASN, peering addresses, peer weight). What is
+missing is the **running** state — configured intent is visible, realised routing is not.
+
+`-IncludeGatewayBgpDepth` grants exactly those three operations and nothing else, through a
+**custom** role definition (`"<DisplayName> Gateway BGP Depth"`) created on the named
+subscriptions. It is off by default and the scanner's permissions are never widened for you; the
+script prints the exact action list before it grants, and `-WhatIf` shows it and grants nothing.
+Every built-in role that carries these three also carries write and delete on the gateway, which
+is why a custom role is the least-privilege route and no built-in is offered here. Creating a
+custom role needs `Microsoft.Authorization/roleDefinitions/write` — Owner or User Access
+Administrator on the target subscription — so the operator running the script with this switch
+needs more than Reader themselves, even though the scanner ends up with less.
+`scripts/ci/test_least_privilege_rbac.py` fails the build if the action list grows beyond those
+three or if a grant escapes the switch.
+
 **Required configuration before `000` / `210`.** Set values separately for each target environment
 (`dev` or production `hub`); the read-only `100` also needs its own repo-level preflight identity
 and configuration. That identity should have only read permissions and an exact protected-branch
