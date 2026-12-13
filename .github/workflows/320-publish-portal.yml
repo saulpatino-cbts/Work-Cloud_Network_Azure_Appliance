@@ -9,15 +9,49 @@
 #   - Uses OIDC (no long-lived keys stored as secrets)
 #   - Engagement data is never checked into the repo
 #     (engagements/ is in .gitignore)
+#   - The client environment is a dispatch choice input (dev or prod), never a
+#     value written at a call site; `prod` runs under the `hub` GitHub
+#     environment, where the production reviewers attach, exactly as 000, 210,
+#     220 and 330 do
 #   - Runs in the same container image used locally for reproducibility
 name: "320 · Publish Delivery Portal"
 
 on:
   workflow_dispatch:
     inputs:
+      # WHAT THIS INPUT SELECTS, so the dispatch dialog does not promise a
+      # routing the job never performs. It selects three things:
+      #   1. the GitHub environment the job runs under -- `prod` maps to `hub`,
+      #      exactly as 000, 210, 220 and 330 map it, because no `prod`
+      #      environment exists in this repository and a job naming a missing
+      #      environment fails at job start. That environment is the hook a
+      #      reviewer gate attaches to, which is why the pin is driven rather
+      #      than dropped;
+      #   2. ENVIRONMENT, which `validate_client_config.sh` reads to assert
+      #      that `vars.TFSTATE_RESOURCE_GROUP` is this environment's
+      #      (`rg-cna-<env>-<region>-tfstate`) and that a `prod` run is on the
+      #      repository default branch. `TFSTATE_RESOURCE_GROUP` is a
+      #      repository-level variable with no environment-scoped override, so
+      #      a `prod` dispatch fails closed at "Validate client portal scope"
+      #      until the per-environment values are wired;
+      #   3. the `azure-environment-<env>` concurrency group below, which this
+      #      workflow shares with 000, 210, 220, 330, 350 and 360.
+      #
+      # It does NOT select the portal storage account or container: those are
+      # the `azure_storage_account` and `azure_container` inputs of this same
+      # dispatch, and neither is derived from this one. (That is where this
+      # appliance differs from the AWS sibling, whose bucket is a
+      # repository-level secret -- same conclusion, different mechanism.)
+      #
+      # Declared, never written at a call site (CLAUDE.md). The `dev` default
+      # matches 000, 210 and 220 here and the AWS sibling's 320, so a REST
+      # dispatch that omits the input cannot land on an empty value: an empty
+      # `inputs.environment` would make the job's `environment:` expression
+      # resolve to the empty string and fail the run at job start.
       environment:
-        description: 'Client environment owning the portal storage account'
+        description: 'Client environment: the GitHub environment this run uses, the state-backend assertion, and the estate lock. Not the storage account — that is the azure_storage_account input.'
         required: true
+        default: dev
         type: choice
         options:
           - dev
@@ -67,15 +101,34 @@ permissions:
   contents: read
   id-token: write   # OIDC
 
-# One publish per engagement at a time — overlapping runs would race to write
-# the same portal output; a newer dispatch supersedes an in-flight one.
+# The estate lock, shared verbatim with 000, 210, 220, 330, 350 and 360: one
+# operation at a time against a given client environment. A publish opens a
+# storage firewall window on the runner's public IP and closes it again, and a
+# deploy, teardown or drift run in the same environment moves the ground under
+# it, so they must not overlap. `cancel-in-progress: false` because an
+# in-flight publish holds that firewall window open — cancelling it would
+# leave the rule behind rather than supersede anything.
+#
+# This is NOT the AWS sibling's key, and deliberately so. There, the group is
+# private to 320 and keyed on the engagement, because the bucket is
+# repository-level and both environment selections write one
+# s3://<bucket>/<engagement_id>/ prefix; keying on the environment would have
+# split the one writer per prefix. Here the group is estate-wide and shared
+# with the deploy workflows, so the environment is the key that makes the
+# exclusion work; removing it would merge the environments into a single
+# global lock, and adding the engagement would break the exclusion against
+# 210. Residual, accepted: the storage account is a free dispatch input, so
+# two dispatches naming the same account and engagement under DIFFERENT
+# environments are in different groups and can still race one container.
+# Fixing that means deriving the storage target from the environment, which is
+# a larger change than this one.
 concurrency:
   group: azure-environment-${{ inputs.environment }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    name: Publish — ${{ inputs.engagement_id }}
+    name: Publish — ${{ inputs.environment }} / ${{ inputs.engagement_id }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
