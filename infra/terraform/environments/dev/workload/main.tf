@@ -133,6 +133,13 @@ module "compute" {
     local.ai_mode_env_vars,
   )
 
+  # CNA_API_INTERNAL_URL below is spelled `http://` on purpose. That is the scheme cna-web
+  # speaks to the environment's proxy, NOT what travels on the wire: the app-name form is
+  # sent directly to cna-api and is TLS encrypted by the platform, because
+  # container_apps_peer_to_peer_encryption_enabled is true above (issue #46). Switching it to
+  # `https://` would route the call through the edge ingress proxy, leave the proxy-to-app leg
+  # unencrypted without that setting, and require the caller to verify a certificate whose
+  # name may not match the host.
   web_env_vars = merge(
     {
       NEXTAUTH_URL                        = var.nextauth_url
@@ -140,12 +147,6 @@ module "compute" {
       AZURE_AD_TENANT_ID                  = var.tenant_id
       AZURE_AD_CLIENT_ID                  = var.entra_client_id
       AZURE_CLIENT_ID                     = module.identity.managed_identity_client_id
-      # `http://` is the scheme cna-web speaks to the environment's proxy, NOT what travels
-      # on the wire. The app-name form is sent directly to cna-api and is TLS encrypted by
-      # the platform because container_apps_peer_to_peer_encryption_enabled is true above
-      # (issue #46). Switching this to `https://` would route the call through the edge
-      # ingress proxy, leave the proxy-to-app leg unencrypted without that setting, and
-      # require the caller to verify a certificate whose name may not match the host.
       CNA_API_INTERNAL_URL                = "http://${local.name_prefix}-ca-api"
       AZURE_STORAGE_ACCOUNT_NAME          = module.storage.storage_account_name
       AZURE_STORAGE_CONTAINER_ENGAGEMENTS = "raw-artifacts"
