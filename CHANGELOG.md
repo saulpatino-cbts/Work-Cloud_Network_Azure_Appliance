@@ -180,8 +180,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   AWS text with the issue reference changed, and `ruff.toml` differs only where
   this tree measured differently — the ignored `F401`/`F541`/`W605`, and the
   renormalisation footprint (18 blobs here, one there). No new notification is
-  owed to AWS for the mirror itself; the narrower ruff gate is noted on the
-  shared board so the sibling can decide whether it wants the same follow-up.
+  owed to AWS for the mirror itself. The narrower ruff gate is a divergence the
+  sibling has not been told about: **still to do**, an issue in the AWS
+  appliance naming the three ignored rules, so it can decide whether it wants
+  the same follow-up.
   The core is not affected — it has a `pyproject.toml` and `300-test-codebase`
   already gates `ruff check .` and `ruff format --check .`.
 - **Sibling and core notification for [#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109).** The AWS appliance carries the
