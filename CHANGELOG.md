@@ -72,6 +72,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This is a static read of the Terraform plus offline guards, not live proof.
 
 ### Fixed
+- **`320-publish-portal`'s environment choice had no default and described a
+  routing it does not perform
+  ([#98](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/98),
+  the Azure half of
+  [AWS #89](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/89)
+  / [AWS PR #139](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/139)).**
+  1. **`default: dev` added**, matching `000`, `210`, `220` and the AWS
+     sibling's `320`. A `workflow_dispatch` choice input with no default has no
+     documented fallback to its first option on a REST dispatch that omits it,
+     and an empty `inputs.environment` makes the job's
+     `${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}`
+     resolve to the empty string, which fails the run at job start. Fail-closed
+     by construction; no incident is being reported.
+  2. **The description now says what the input selects.** It said "Client
+     environment owning the portal storage account". It does not own it: the
+     portal storage target is the `azure_storage_account` and `azure_container`
+     inputs of the same dispatch form, and nothing derives either from the
+     environment. What it does select is the GitHub environment the job runs
+     under (`prod` → `hub`, the hook a reviewer gate attaches to), `ENVIRONMENT`
+     — which `validate_client_config.sh` uses to assert that
+     `vars.TFSTATE_RESOURCE_GROUP` is this environment's and that a `prod` run
+     is on the default branch — and the shared `azure-environment-<env>` lock.
+     The job name now shows the environment alongside the engagement.
+  3. **The concurrency key is unchanged, and the AWS change is deliberately
+     not mirrored.** AWS removed `inputs.environment` from its key because that
+     group is private to its `320` and one repository-level bucket serves both
+     selections, so splitting it destroyed the one-writer-per-prefix exclusion.
+     Here the group is the estate lock, shared verbatim with `000`, `210`,
+     `220`, `330`, `350` and `360`: the environment is what gives it any
+     exclusion at all, and a publish opens a storage firewall window that a
+     concurrent deploy, teardown or drift run in the same environment would
+     move under. The comment above it claimed "one publish per engagement" and
+     "a newer dispatch supersedes an in-flight one" — neither was true of the
+     key it sat on — and now states the estate lock, the firewall-window reason
+     for `cancel-in-progress: false`, and the residual that two dispatches
+     naming one storage account under different environments can still race.
+  4. **Nine guards added** to `scripts/ci/test_workflow_regressions.py`
+     (`PublishEnvironmentIsChosenNotPinnedTests`), the sibling's section
+     adapted to this appliance's facts and inverted where they differ: the
+     estate lock must **keep** the environment here. The workflow sets are
+     discovered from the tree rather than listed, so a sixth workflow growing
+     an `environment` choice or the shared lock is guarded the moment it is
+     written. Twelve mutations were run against the section and all twelve
+     were caught.
+
 - **`330-teardown` deleted whole resource groups unreviewed, under a job named
   for a tool it never ran
   ([#94](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/94),

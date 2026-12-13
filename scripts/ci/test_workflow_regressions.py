@@ -3087,5 +3087,255 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         self.assertEqual(calls, "")
 
 
+# ---------------------------------------------------------------------------
+# 320's client environment is chosen, not written at a call site, and the
+# dispatch dialog says what the choice actually selects (issue #98, the Azure
+# half of AWS #89 / AWS PR #139).
+#
+# WHAT THE INPUT SELECTS HERE. The GitHub environment the job runs under
+# (`prod` -> `hub`, the hook a reviewer gate attaches to); ENVIRONMENT, which
+# `validate_client_config.sh` uses to assert that `vars.TFSTATE_RESOURCE_GROUP`
+# belongs to the selected environment and that a `prod` run is on the default
+# branch; and the `azure-environment-<env>` concurrency group. It does NOT
+# select the portal storage account or container -- `azure_storage_account`
+# and `azure_container` are separate dispatch inputs of the same form, and
+# nothing derives either from the environment. The old description
+# ("Client environment owning the portal storage account") promised a routing
+# the job never performs.
+#
+# WHERE THIS DELIBERATELY DIVERGES FROM THE AWS SIBLING. AWS removed the
+# environment from 320's concurrency key: its group is private to 320, its
+# bucket is a repository-level secret, and both selections write one
+# s3://<bucket>/<engagement_id>/ prefix, so splitting the key destroyed the
+# one-writer-per-prefix exclusion. None of that holds here. This group is the
+# estate lock, shared verbatim with 000, 210, 220, 330, 350 and 360, and the
+# environment is what makes it exclude anything at all: drop it and every
+# environment collapses into one global lock; add the engagement and the
+# exclusion against a concurrent 210 is gone. The mirror is therefore the
+# opposite assertion -- the environment must STAY in the key -- and that is
+# a difference in the two appliances' facts, not in the strength of their
+# guards.
+#
+# Self-contained section: its own constants, so a merge with work on another
+# workflow touches nothing above this line.
+# ---------------------------------------------------------------------------
+
+#: The workflow this section is about.
+PUBLISH_WORKFLOW = "320-publish-portal.yml"
+#: The logical environments, in the order the dispatch form shows them.
+ENVIRONMENT_CHOICES = ["dev", "prod"]
+#: The one safe default: the behaviour `dev` gives, and what 000, 210, 220 and
+#: the AWS sibling's 320 already declare. Written out rather than left to
+#: whatever GitHub does with an omitted choice input -- that fallback is not
+#: stated in the workflow_dispatch documentation and is not relied on here.
+ENVIRONMENT_DEFAULT = "dev"
+#: `prod` work runs under `hub`, the environment production reviewers attach
+#: to. One spelling across every workflow, so the set cannot drift.
+ENVIRONMENT_EXPRESSION = (
+    "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}"
+)
+#: The estate lock. Every workflow that operates on a client environment uses
+#: this exact group so that only one of them runs against it at a time.
+ESTATE_LOCK_GROUP = "azure-environment-${{ inputs.environment }}"
+#: The input that really does select the portal storage target.
+STORAGE_ACCOUNT_INPUT = "azure_storage_account"
+#: A description may mention the storage account only to disclaim it, and the
+#: disclaimer is matched as a whole phrase: "storage" alone would be satisfied
+#: by "state storage", and a substring test is how the sibling's header audit
+#: was walked around (AWS #131).
+STORAGE_CLAIM = "storage account"
+STORAGE_DISCLAIMER = "Not the storage account"
+#: Resolving `${{ github.event.inputs.x }}` and `${{ inputs.x }}` are the same
+#: thing for a workflow_dispatch; 330 writes the longer form in two jobs. They
+#: are normalised rather than excluded, so no job escapes the comparison by
+#: choosing a spelling.
+EVENT_INPUT_PREFIX = "github.event.inputs."
+
+
+def dispatch_inputs(workflow_file):
+    """The workflow_dispatch inputs of a workflow, or {} if it has none."""
+    workflow = parsed_workflow(workflow_file)
+    # `on` is YAML 1.1 true; PyYAML gives the key back as the boolean.
+    triggers = workflow.get("on", workflow.get(True)) or {}
+    dispatch = (triggers or {}).get("workflow_dispatch") or {}
+    return dispatch.get("inputs") or {}
+
+
+def environment_choice_workflows():
+    """Every workflow whose dispatch offers a client environment choice.
+
+    Discovered, never listed. A sixth workflow that grows the input is guarded
+    the moment it is written; a list would have let it drift unseen, which is
+    the failure the sibling repaired in its own header audit (AWS #131).
+    """
+    found = {}
+    for name in all_workflow_names():
+        spec = dispatch_inputs(name).get("environment")
+        if isinstance(spec, dict) and spec.get("type") == "choice":
+            found[name] = spec
+    return found
+
+
+def estate_lock_workflows():
+    """Every workflow holding the shared `azure-environment-*` lock."""
+    found = {}
+    for name in all_workflow_names():
+        concurrency = parsed_workflow(name).get("concurrency") or {}
+        group = str(concurrency.get("group", ""))
+        if group.startswith("azure-environment-"):
+            found[name] = concurrency
+    return found
+
+
+def prod_to_hub_spellings():
+    """Every way the prod-to-hub mapping is written, as (file, line, text)."""
+    for name in all_workflow_names():
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        for number, line in enumerate(text.splitlines(), start=1):
+            if "'prod' && 'hub'" not in line or ":" not in line:
+                continue
+            if line.lstrip().startswith("#"):
+                continue
+            spelling = line.split(":", 1)[1].strip().replace(EVENT_INPUT_PREFIX, "inputs.")
+            yield name, number, spelling
+
+
+class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
+    def publish_job(self):
+        jobs = parsed_workflow(PUBLISH_WORKFLOW)["jobs"]
+        (job,) = jobs.values()
+        return job
+
+    def test_320_offers_the_environment_as_a_choice_with_a_safe_default(self):
+        spec = dispatch_inputs(PUBLISH_WORKFLOW)["environment"]
+        self.assertEqual(spec["type"], "choice")
+        self.assertEqual(spec["options"], ENVIRONMENT_CHOICES)
+        self.assertTrue(spec.get("required"))
+        self.assertEqual(
+            spec.get("default"),
+            ENVIRONMENT_DEFAULT,
+            "320 must keep behaving as `dev` for anyone who does not choose. "
+            "An omitted choice input on a REST dispatch has no documented "
+            "fallback to the first option, and an empty `inputs.environment` "
+            "makes the job's `environment:` expression resolve to the empty "
+            "string, which fails the run at job start",
+        )
+
+    def test_no_environment_choice_declares_a_default_other_than_dev(self):
+        """330 declares none on purpose -- it destroys, and asks for a typed
+        confirmation instead. What nothing may do is default to `prod`.
+        """
+        offending = {
+            name: spec["default"]
+            for name, spec in environment_choice_workflows().items()
+            if "default" in spec and spec["default"] != ENVIRONMENT_DEFAULT
+        }
+        self.assertEqual(offending, {}, "an environment input defaults away from dev")
+
+    def test_the_environment_choices_do_not_drift_between_workflows(self):
+        offered = {
+            name: tuple(spec["options"])
+            for name, spec in environment_choice_workflows().items()
+        }
+        self.assertTrue(offered, "no environment choice input was discovered at all")
+        self.assertEqual(
+            len(set(offered.values())),
+            1,
+            "the dispatch workflows offer different environments: %s" % offered,
+        )
+
+    def test_the_description_does_not_promise_the_storage_routing(self):
+        """The storage target is its own input, so the dialog must not say the
+        environment picks it. Mentioning the storage account is allowed only
+        to disclaim it, matched as a whole phrase.
+        """
+        inputs = dispatch_inputs(PUBLISH_WORKFLOW)
+        self.assertIn(
+            STORAGE_ACCOUNT_INPUT,
+            inputs,
+            "this test's premise is gone: the storage account is no longer a "
+            "separate dispatch input, so re-decide what the environment selects",
+        )
+        description = str(inputs["environment"].get("description", ""))
+        self.assertTrue(description.strip(), "the environment input has no description")
+        if STORAGE_CLAIM.lower() in description.lower():
+            self.assertIn(
+                STORAGE_DISCLAIMER.lower(),
+                description.lower(),
+                "the environment description claims the storage account, which "
+                "the `%s` input selects: %r" % (STORAGE_ACCOUNT_INPUT, description),
+            )
+
+    def test_the_job_resolves_both_the_environment_and_ENVIRONMENT_from_the_input(self):
+        job = self.publish_job()
+        self.assertEqual(
+            job["environment"],
+            ENVIRONMENT_EXPRESSION,
+            "320's job environment must be chosen, and `prod` must map to "
+            "`hub`: no `prod` environment exists in this repository",
+        )
+        self.assertEqual(job["env"]["ENVIRONMENT"], "${{ inputs.environment }}")
+
+    def test_the_prod_mapping_is_written_exactly_one_way(self):
+        spellings = {}
+        for name, number, spelling in prod_to_hub_spellings():
+            spellings.setdefault(spelling, []).append("%s:%d" % (name, number))
+        self.assertTrue(spellings, "the prod-to-hub mapping was not found at all")
+        self.assertEqual(
+            sorted(spellings),
+            [ENVIRONMENT_EXPRESSION],
+            "the prod-to-hub mapping is written more than one way: %s" % spellings,
+        )
+
+    def test_no_literal_environment_is_left_anywhere_in_320(self):
+        code = shell_commands((WORKFLOWS / PUBLISH_WORKFLOW).read_text(encoding="utf-8"))
+        for literal in ("environment: dev", "environment: prod", "ENVIRONMENT: dev",
+                        "ENVIRONMENT: prod"):
+            self.assertNotIn(
+                literal,
+                code,
+                "%s is written at a call site in %s" % (literal, PUBLISH_WORKFLOW),
+            )
+
+    def test_320_keeps_the_shared_estate_lock(self):
+        """The inverse of the sibling's assertion, for the opposite reason.
+
+        AWS keeps the environment OUT of 320's key because its group is
+        private to 320 and one bucket serves both selections. This group is
+        shared with 000, 210, 220, 330, 350 and 360, so the environment is
+        what gives it any exclusion at all: a publish opens a storage firewall
+        window that a concurrent deploy, teardown or drift run in the same
+        environment would move under it. Change this only together with the
+        storage target it protects.
+        """
+        concurrency = parsed_workflow(PUBLISH_WORKFLOW).get("concurrency") or {}
+        self.assertEqual(concurrency.get("group"), ESTATE_LOCK_GROUP)
+        self.assertIs(
+            concurrency.get("cancel-in-progress"),
+            False,
+            "an in-flight publish holds a storage firewall window open; "
+            "cancelling it leaves the rule behind rather than superseding it",
+        )
+
+    def test_the_estate_lock_is_spelled_the_same_in_every_holder(self):
+        holders = estate_lock_workflows()
+        self.assertIn(PUBLISH_WORKFLOW, holders)
+        drifted = {
+            name: concurrency.get("group")
+            for name, concurrency in holders.items()
+            if concurrency.get("group") not in (ESTATE_LOCK_GROUP,
+                                                "azure-environment-dev",
+                                                "azure-environment-prod")
+        }
+        self.assertEqual(drifted, {}, "the estate lock group has drifted")
+        cancelling = sorted(
+            name for name, concurrency in holders.items()
+            if concurrency.get("cancel-in-progress") is not False
+        )
+        self.assertEqual(
+            cancelling, [], "a holder of the estate lock cancels in progress"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
