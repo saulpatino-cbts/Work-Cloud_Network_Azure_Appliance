@@ -11,6 +11,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Confirmed the Front Door origin is unbypassable, and hardened the guard that keeps it
+  that way ([#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83),
+  the Azure half of
+  [AWS #82](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/82) /
+  [AWS PR #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/124)).**
+  The AWS appliance closed its equivalent exposure with a generated secret origin header and a
+  fixed ALB `403`. Azure does not need one: both workload roots give the Container Apps
+  environment an **Internal** virtual IP with public network access `Disabled`
+  (`infra/terraform/environments/{dev,prod}/workload/main.tf` lines 86–87), which Microsoft
+  documents as a property of the resource rather than a flippable setting, and Front Door
+  reaches the web app over Private Link. No origin-verify header was introduced, so the core's
+  logging allow-list
+  ([#91](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/91)) is
+  not engaged by this change.
+  The control was already guarded. The guard could be walked around — an independent review
+  confirmed **24 escapes by execution**, every one of which left
+  `test_container_apps_private_origin.py` exiting 0. All are now failures, and all are
+  mutation cases:
+  1. **HCL parsing.** The readers are now quote- and comment-aware: `/* */` is stripped
+     (a commented-out copy of a required line used to satisfy a "text is present"
+     assertion), and `resource` / `variable` / `module` anchors tolerate leading whitespace.
+     Quote awareness is load-bearing — `patterns_to_match = ["/*"]` and a prose comment
+     mentioning `/auth/*` both contain a block-comment opener.
+  2. **Discovery.** A workload root is now any `.tf` under `environments/` declaring
+     `module "compute"`, so `workload.tf` and `environments/prod/eu/workload/` are covered;
+     the previous `environments/*/workload/main.tf` glob saw neither. Resource declarations
+     are discovered tree-wide.
+  3. **Files Terraform reads and a `*.tf` glob does not.** `override.tf`, `*_override.tf`
+     and `.tf.json` are refused outright under `infra/terraform/`.
+  4. **Module indirection.** Each root's `compute` and `security` `source` must resolve to
+     the module directories the guard parses; pointing at a copy no longer blinds it.
+  5. **Expressions and meta-arguments.** The `private_link` gate is pinned to exactly
+     `? [1] : []` (inverted branches read as gated and are not); the WAF `mode` must be
+     exactly `var.frontdoor_waf_mode`; `enabled = false` is refused; and `count` / `for_each`
+     on any guarded resource is refused, because creating nothing leaves every pinned line
+     intact.
+  6. **WAF coverage.** Every `azurerm_cdn_frontdoor_endpoint` in the tree must appear in the
+     security policy's association — a second endpoint routed to the same origin group used
+     to serve the app with no WAF while every assertion about "the" endpoint stayed true.
+  7. **Out-of-band re-opening is now default-deny.** No workflow, shell, PowerShell, Python
+     helper or composite action may re-enable public ingress. Scoping to the literal
+     `az containerapp` was evadable by `$AZ containerapp`, a flag held in a shell variable,
+     or `az rest`, so any `--public-network-access Enabled` is a finding unless the command
+     is `az keyvault` — the deploy runner's deliberate, time-boxed firewall lease.
+     `--flag=value`, backslash continuations and YAML folded scalars are read as one command.
+  8. **The guard is mutation-tested.**
+     `scripts/ci/test_container_apps_private_origin_mutations.py` injects **44** mutations
+     into a copy of the tree — including the four classes that defeated the first AWS guard
+     and all 24 escapes above — and requires each to fail *through the assertion that claims
+     to catch it*. Two cases must still pass: an untouched tree, and the Key Vault firewall
+     lease. Removing any single defence makes exactly its own cases report "walked straight
+     past the guard", which is how the harness itself was checked for vacuity.
+     Wired into `300-validate` as its own step; `300-validate` is a shared-numbered
+     workflow, so the sibling's step list has moved.
+
+  **Not verified:** no Azure subscription is wired up, so nothing here was planned or applied
+  and no request was ever refused by a live Front Door, WAF or Container Apps environment.
+  This is a static read of the Terraform plus offline guards, not live proof.
+
 ### Fixed
 - **`330-teardown` deleted whole resource groups unreviewed, under a job named
   for a tool it never ran

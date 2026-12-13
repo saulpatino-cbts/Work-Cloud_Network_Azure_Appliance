@@ -108,6 +108,45 @@ in front of it. The appliance is configured so that no such route exists:
   compute module's defaults. The compute module also refuses the pairs Azure rejects: an
   Internal virtual IP with public network access `Enabled`, and an Internal virtual IP without
   an `infrastructure_subnet_id`.
+- **Pinning those values is necessary and not sufficient**, so the same guard pins the chain
+  that makes them mean something. Each of the following leaves all five literals above
+  intact and still reopens or unprotects the origin, and each now fails the build:
+  - **A second environment, or a root the guard never saw.** Resources and workload roots
+    are discovered from the tree. A root is any `.tf` under `environments/` declaring
+    `module "compute"` — not `environments/*/workload/main.tf`, because `main.tf` is a
+    convention, `*` does not cross a directory separator, and `workload.tf` beside it is
+    just as real to Terraform.
+  - **Files Terraform reads that a `*.tf` glob does not.** `override.tf`, `*_override.tf`
+    and `.tf.json` are refused outright under `infra/terraform/`: Terraform merges an
+    override over the block it names, so four lines can set `mode = "Detection"` with every
+    pinned literal untouched.
+  - **A module the guard is no longer reading.** Each root's `compute` and `security`
+    `source` must resolve to the two module directories the guard actually parses.
+  - **Expressions that look like they use the variable.** The `private_link` gate is pinned
+    to exactly `var.frontdoor_private_link_enabled ? [1] : []` (swapping the branches reads
+    as gated and is not), and the WAF `mode` must be exactly `var.frontdoor_waf_mode` — not
+    `var.frontdoor_waf_mode != "" ? "Detection" : "Detection"`.
+  - **`count = 0` / `for_each = {}`** on any guarded resource: it creates nothing while
+    every pinned line in the body stays exactly as written.
+  - **A WAF that enforces nothing.** `enabled = false` on the policy; deleting the
+    `azurerm_cdn_frontdoor_security_policy`; narrowing its `patterns_to_match`; dropping the
+    azurefd.net endpoint domain from its association; or adding a second Front Door endpoint
+    that the association does not cover.
+  - **Re-opening public ingress outside Terraform.** No workflow, shell, PowerShell, Python
+    helper or composite action may re-enable public ingress — a class no assertion that
+    reads Terraform can see. The scan is **default-deny** on `--public-network-access
+    Enabled`, with one documented exemption (`az keyvault`, the deploy runner's firewall
+    lease), because scoping it to the literal `az containerapp` was evadable by
+    `$AZ containerapp`, a flag held in a shell variable, or `az rest`. `--flag=value`,
+    backslash continuations and YAML folded scalars are all read as one command.
+- `scripts/ci/test_container_apps_private_origin_mutations.py` is why those are believed. It
+  copies the tree, applies exactly one of **44** mutations, and requires the guard to fail
+  **through the named assertion** — a mutation caught by the wrong test is not evidence. Two
+  cases must still *pass*: an untouched copy, so no case is green because the harness read
+  nothing; and the legitimate `az keyvault update --public-network-access Enabled` lease in
+  `210-deploy`, because a guard that fires on correct code is one somebody deletes.
+  **What it does not cover:** it is still a textual guard over HCL. It proves the tree says
+  the right thing, never that a deployed environment does.
 - That guard is **a required step of `300-validate`, and cannot be switched off in the usual
   ways**, and nor can any other guard in `scripts/ci/`.
   `scripts/ci/test_guard_wiring_contract.py` fails the build if any `scripts/ci/test_*` file
