@@ -35,6 +35,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [AWS #159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159).
 
 ### Security
+
+- **The production approval is now bound to the plan that is applied
+  ([#126](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/126),
+  mirroring [AWS #68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68)).**
+  A GitHub environment gate runs before a job *starts*. The single `apply` job
+  therefore collected its `hub` approval and only then re-planned the platform,
+  applied it, planned the workload and applied that too. The only plan a
+  reviewer had seen was the speculative one from the `plan` job — which is
+  `continue-on-error: true` and fails outright on a greenfield subscription, so
+  for the workload the approver could see *nothing at all* and still approve its
+  apply. Nothing tied the approval to what `terraform apply -auto-approve
+  tfplan` applied on the far side of the gate.
+
+  The apply is now two jobs on the same protected environment.
+  `apply_platform` applies the platform, produces the **final** post-platform
+  workload plan, and publishes a SHA-256 fingerprint of it
+  (`scripts/ci/plan_fingerprint.py`) as a job output, alongside the workload
+  state's lineage and serial and a value-free table of planned addresses and
+  actions in the job summary. `apply` is a second `hub` job, so it waits for
+  its own approval — given with that table in front of the reviewer — then
+  re-plans the workload with a byte-identical step and refuses, before the
+  destructive-data guard and before any apply, to proceed unless its own plan
+  fingerprints to the published value and the state has not moved.
+  Environment-gated jobs in `210` went from four to five: one extra prod
+  approval per deploy.
+
+  The plan file itself still never leaves the runner. A workload plan holds
+  every `TF_VAR_*` secret in plaintext (DEVOPS-002 is why the `plan` job stopped
+  uploading one), so the binding is a one-way digest: the hashed material
+  includes the planned values and the plan's variables, which makes a
+  value-only change fail the gate, while the published material is addresses
+  and actions only.
+
+  **Two Azure-only adaptations**, because the sibling's version could not be
+  copied as it stands. First, `secret_expiration_date` was `date -u -d "+90
+  days"` read inside the plan body: two jobs minutes apart would put different
+  values in the two plans and the gate could never pass, so the publishing job
+  pins it once and hands it to the applying job as an output — no weakening,
+  the two plans genuinely agree. Second, `deploy_runner_ip` and `github_token`
+  *cannot* agree: the two jobs run on different runners, and the runner IP is
+  not merely a variable but the `CnaRunnerIp` tag of the Key Vault and the
+  storage account, the durable journal
+  `scripts/ci/runner_firewall_window.sh` reconciles abandoned firewall leases
+  from. Hashing either would fail every production deploy, so
+  `PLAN_NEUTRALISED_VARIABLES` folds both out of the digest and the published
+  summary names them, because a reviewer is entitled to know which inputs the
+  binding does not cover. `apply_platform`'s GitHub App token is narrowed to
+  `permission-environments: read`, since that job plans the workload and never
+  applies it.
+
+  What this does **not** protect against, stated plainly: the platform apply,
+  which must happen before a workload plan can exist and is still covered only
+  by its own job's approval; anything reached through `deploy_runner_ip` or
+  `github_token`, which are excluded from the digest; drift inside a resource
+  that plans as `no-op` both times (deliberately excluded, or unrelated drift
+  would break every release); anything applied outside `210`, by
+  `220-fast-redeploy`, by hand, or by another identity; the database migration,
+  revision-restart, Front Door private-link approval and evidence steps after
+  the workload apply, which are in no plan; a reviewer who approves without
+  reading; and a change to `210-deploy.yml` itself on the branch being run,
+  which only branch protection governs. The `hub` environment allows admin
+  bypass (`can_admins_bypass: true`) and does not prevent self-review
+  (`prevent_self_review: false`), so one person can still open, approve and
+  deploy — the binding proves *which plan* was approved, never *by whom*.
+
+  Guarded by `ApprovedPlanBindingStructureTests`,
+  `ApprovedPlanBindingBehaviourTests`, `ApprovedSecretExpiryBehaviourTests` and
+  `PlanFingerprintTests` in `scripts/ci/test_workflow_regressions.py`: the
+  structural guards fail if the two jobs are collapsed, if the check is
+  removed, if the applying job stops depending on the publishing one, if the
+  two workload plan steps drift apart, if they fold out different variables, or
+  if a clock returns to the plan body; the behavioural guards run the step's
+  real shell and prove it exits non-zero on a changed plan, a value-only
+  change, an empty approved fingerprint, a drifted fold-out list, a moved
+  state and a failed `terraform show`. Validated statically and by guard tests
+  only — no environment was deployed and nothing was applied.
 - **Observed peer-to-peer encryption on the deployed environment, because Terraform cannot
   (AZURE [#114](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/114),
   follow-up to [#46](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/46)).**
