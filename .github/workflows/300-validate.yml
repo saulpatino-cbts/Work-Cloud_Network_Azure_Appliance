@@ -154,12 +154,22 @@ jobs:
       - name: Terraform fmt check (all roots and modules)
         run: terraform fmt -check -recursive infra/terraform/
 
-      - name: Terraform validate (all roots)
+      - name: Terraform validate (every discovered root)
+        # The root list is DISCOVERED, never enumerated here (issue #109).
+        # `scripts/ci/terraform_roots.py` is the one discovery rule, shared
+        # with the #97 lock-file guard in test_workflow_regressions.py: a
+        # directory under infra/terraform/ holding Terraform source that no
+        # other directory calls as a local module. Before this, that guard
+        # discovered the roots while this step listed four of them, so a new
+        # environments/<env>/<stack> was required to carry a lock file and
+        # never validated -- silently, with the build green. Add a root here
+        # by adding the directory; this step needs no edit.
         run: |
           set -euo pipefail
           failed=0
-          for root in dev/platform dev/workload prod/platform prod/workload; do
-            dir="infra/terraform/environments/${root}"
+          roots="$(python3 scripts/ci/terraform_roots.py)"
+          while IFS= read -r dir; do
+            [ -n "${dir}" ] || continue
             echo "::group::terraform validate ${dir}"
             if ! terraform -chdir="${dir}" init -backend=false -input=false >/dev/null; then
               echo "::error::terraform init failed for ${dir}"
@@ -169,10 +179,19 @@ jobs:
               failed=1
             fi
             echo "::endgroup::"
-          done
+          done <<< "${roots}"
           exit "$failed"
 
       - name: Test client BYO egress policy (mock providers, no cloud)
+        # Discovered as well (issue #109): every root that carries a
+        # *.tftest.hcl suite, not two paths written out here. A new root's
+        # tests would otherwise sit in the tree and never run.
         run: |
-          terraform -chdir=infra/terraform/environments/dev/platform test
-          terraform -chdir=infra/terraform/environments/prod/platform test
+          set -euo pipefail
+          roots="$(python3 scripts/ci/terraform_roots.py --with-tests)"
+          while IFS= read -r dir; do
+            [ -n "${dir}" ] || continue
+            echo "::group::terraform test ${dir}"
+            terraform -chdir="${dir}" test
+            echo "::endgroup::"
+          done <<< "${roots}"

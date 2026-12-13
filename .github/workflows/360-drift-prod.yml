@@ -319,7 +319,13 @@ jobs:
           DRAWIO_MCP_URL=$(optional_var "${{ vars.CNA_DRAWIO_MCP_URL }}")
           ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
           FOUNDRY_PROJECT_ENDPOINT=$(optional_var "${{ vars.FOUNDRY_PROJECT_ENDPOINT }}")
-          FOUNDRY_RECOMMENDATION_AGENT_ID=$(optional_var "${{ vars.FOUNDRY_RECOMMENDATION_AGENT_ID }}")
+          FOUNDRY_RECOMMENDATION_AGENT_NAME=$(optional_var "${{ vars.FOUNDRY_RECOMMENDATION_AGENT_NAME }}")
+          # Deprecated spelling, read only when the one above is unset, so a
+          # drift plan still matches what 210 applied on an appliance that
+          # has not renamed its repository variable yet (issue #106).
+          if [ -z "$FOUNDRY_RECOMMENDATION_AGENT_NAME" ]; then
+            FOUNDRY_RECOMMENDATION_AGENT_NAME=$(optional_var "${{ vars.FOUNDRY_RECOMMENDATION_AGENT_ID }}")
+          fi
 
           terraform plan -detailed-exitcode \
             -var="api_image=${API_IMAGE}" \
@@ -336,7 +342,7 @@ jobs:
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
             -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
-            -var="foundry_recommendation_agent_id=${FOUNDRY_RECOMMENDATION_AGENT_ID}" \
+            -var="foundry_recommendation_agent_name=${FOUNDRY_RECOMMENDATION_AGENT_NAME}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${{ github.repository }}" \
             || EXIT=$?

@@ -216,8 +216,13 @@ variable "foundry_project_endpoint" {
   default     = ""
 }
 
-variable "foundry_recommendation_agent_id" {
-  description = "Id of the portal-configured Foundry recommendation agent (MCP tools + instructions). Empty disables the agent transport."
+variable "foundry_recommendation_agent_name" {
+  # NAME, not id. The core moved to azure-ai-projects 2.x (core #228,
+  # this appliance's #106): the 2.x client addresses a Foundry agent by
+  # name and has no lookup that accepts an `asst_...` id. A value that is
+  # still an id is rejected by the client, and recommendation enrichment
+  # degrades silently to MCP and then the offline library.
+  description = "Name of the portal-configured Foundry recommendation agent (MCP tools + instructions), as shown in the Microsoft Foundry portal. Not an `asst_...` id: azure-ai-projects 2.x addresses an agent by name. Empty disables the agent transport."
   type        = string
   default     = ""
 }
