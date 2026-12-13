@@ -189,6 +189,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **No core change is needed.** The core already treats gateway BGP depth as an optional
   capability and degrades; its documentation of the gap is why this was findable. AWS is
   unaffected — this is Azure RBAC grammar, and the AWS appliance grants no Azure role.
+- **One Terraform-toolchain defence shipped without a mutation case
+  ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97)
+  follow-up to [#107](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/107)).**
+  `TerraformToolchainPinTests.test_claude_md_names_the_single_source_of_truth` was the one
+  assertion in that class with nothing proving it refuses anything, because the case was
+  written after #107 was merged. `CLAUDE_MD_STOPS_NAMING_THE_SOURCE_OF_TRUTH` rewrites the
+  convention out of `CLAUDE.md` while every mechanism stays intact, which is precisely the
+  shape the cosign pin took: the sentence described two places while eight files carried the
+  literal. The harness now holds **33** cases, and removing any one of the class's **14**
+  assertions moves exactly its own cases and no others — checked by deleting each in turn.
+
 - **The Terraform toolchain was unpinned: `setup-terraform` installed `latest`, and no
   root carried a provider lock file
   ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97),

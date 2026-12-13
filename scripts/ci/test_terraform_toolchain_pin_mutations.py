@@ -387,6 +387,20 @@ def a_module_loses_its_only_caller(sandbox):
         )
 
 
+def claude_md_stops_naming_the_source_of_truth(sandbox):
+    """Rewrite the convention out of CLAUDE.md while every mechanism stays.
+
+    The cosign precedent: the sentence described two places while eight files
+    carried the pin. A reader who cannot find where the version lives bumps it
+    at a call site, which is the defect this section exists to stop.
+    """
+    substitute(
+        sandbox / Path("CLAUDE.md"),
+        ".github/actions/setup-terraform/action.yml",
+        "the usual place",
+    )
+
+
 # --- mutations the guard must NOT fire on ----------------------------------
 
 
@@ -557,6 +571,11 @@ MUTATIONS = (
         "test_every_required_provider_is_in_its_root_lock_file",
     ),
     (
+        "CLAUDE_MD_STOPS_NAMING_THE_SOURCE_OF_TRUTH",
+        claude_md_stops_naming_the_source_of_truth,
+        "test_claude_md_names_the_single_source_of_truth",
+    ),
+    (
         "ROOTS_DISAGREE_ON_A_PROVIDER",
         roots_disagree_on_a_provider,
         "test_the_roots_agree_on_every_provider_they_share",
@@ -641,7 +660,7 @@ class GuardRefusesEachMutationTests(unittest.TestCase):
 
     def test_each_mutation_is_caught_and_correct_trees_pass(self):
         self.assertGreater(
-            len(MUTATIONS), 30, "the mutation set shrank; that is a finding"
+            len(MUTATIONS), 32, "the mutation set shrank; that is a finding"
         )
         for name, mutate, expected in MUTATIONS:
             with self.subTest(mutation=name):
