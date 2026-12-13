@@ -87,22 +87,121 @@ _HEREDOC = re.compile(r"<<[-~]?(?P<tag>[A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
 def workload_mains():
-    """Every workload root, discovered rather than listed.
+    """Every workload root DIRECTORY, discovered by what it declares.
 
-    A hardcoded ("dev", "prod") tuple would let a third environment be added fully exposed
-    without the guard noticing.
+    Not `environments/*/workload/main.tf`. Three things make that glob the wrong tool, and
+    all three were demonstrated to let a fully exposed root through:
+
+      * `main.tf` is a convention, not a rule — Terraform loads every `.tf` in a directory,
+        so `workload.tf` next to it is just as real;
+      * `*` does not cross a directory separator, so `environments/prod/eu/workload/` is
+        invisible;
+      * a hardcoded ("dev", "prod") tuple would go stale the same way.
+
+    A workload root is therefore any `.tf` under `environments/` that declares
+    `module "compute"` — which is what makes it a root that can expose the app.
+
+    Returns FILES. `test_workload_root_parity.py` imports this and reads each result, so the
+    return type is a contract between the two guards.
     """
-    return sorted(TERRAFORM.glob("environments/*/workload/main.tf"))
+    found = []
+    for path in sorted(TERRAFORM.glob("environments/**/*.tf")):
+        if block_body(code_lines(path), r"^\s*module\s+\"compute\"\s*\{") is not None:
+            found.append(path)
+    return found
+
+
+def workload_roots():
+    """Every workload root DIRECTORY, deduplicated from `workload_mains()`.
+
+    A root's modules need not all sit in one file, so the exposure assertions read the
+    directory rather than the file that happened to declare `module "compute"`.
+    """
+    return sorted({path.parent for path in workload_mains()})
+
+
+def root_module_body(root, module_name):
+    """The body of `module "<module_name>"` among every `.tf` in the root directory `root`."""
+    for path in sorted(root.glob("*.tf")):
+        body = block_body(
+            code_lines(path), r"^\s*module\s+\"%s\"\s*\{" % re.escape(module_name)
+        )
+        if body is not None:
+            return body
+    raise AssertionError("module %r is not declared in %s" % (module_name, root))
+
+
+def strip_block_comments(line, in_block_comment):
+    """Remove `/* ... */` from `line`, honouring double-quoted strings.
+
+    Quote and comment awareness are not decoration. `patterns_to_match = ["/*"]` — the
+    argument that makes the WAF cover every path — contains the two characters that open a
+    block comment, and so does a prose comment mentioning a path such as "/auth/*". Both
+    appear in modules/security/main.tf, and a naive scrubber deletes the rest of the file
+    from either one.
+
+    Returns the scrubbed line and whether a block comment is still open.
+    """
+    out = []
+    index = 0
+    in_string = False
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if in_block_comment:
+            if line.startswith("*/", index):
+                in_block_comment = False
+                index += 2
+                continue
+            index += 1
+            continue
+        if in_string:
+            out.append(character)
+            if character == "\\" and index + 1 < length:
+                out.append(line[index + 1])
+                index += 2
+                continue
+            if character == '"':
+                in_string = False
+            index += 1
+            continue
+        if character == '"':
+            in_string = True
+            out.append(character)
+            index += 1
+            continue
+        if character == "#" or line.startswith("//", index):
+            # A line comment outside a string ends the line. This must run BEFORE the
+            # block-comment test: a prose comment mentioning a URL path such as
+            # "/auth/*" contains the two characters that open a block comment, and
+            # treating it as one swallows the rest of the file.
+            break
+        if line.startswith("/*", index):
+            in_block_comment = True
+            index += 2
+            continue
+        out.append(character)
+        index += 1
+    return "".join(out), in_block_comment
 
 
 def code_lines(path):
-    """`path` with heredoc bodies and whole-line comments removed."""
+    """`path` with heredoc bodies, block comments and whole-line comments removed.
+
+    `/* ... */` matters as much as the other two: a commented-out copy of a required line
+    satisfies a "this text must be present" assertion while the line that actually takes
+    effect, two lines below, says something else.
+    """
     lines = []
     tag = None
+    in_block_comment = False
     for line in path.read_text(encoding="utf-8").splitlines():
         if tag is not None:
             if line.strip() == tag:
                 tag = None
+            continue
+        line, in_block_comment = strip_block_comments(line, in_block_comment)
+        if not line.strip():
             continue
         stripped = line.lstrip()
         if stripped.startswith("#") or stripped.startswith("//"):
@@ -147,7 +246,7 @@ def module_body(path, module_name):
 def resource_body(path, resource_type, resource_name):
     body = block_body(
         code_lines(path),
-        r"^resource\s+\"%s\"\s+\"%s\"\s*\{" % (re.escape(resource_type), re.escape(resource_name)),
+        r"^\s*resource\s+\"%s\"\s+\"%s\"\s*\{" % (re.escape(resource_type), re.escape(resource_name)),
     )
     if body is None:
         raise AssertionError(
@@ -163,7 +262,7 @@ def argument_values(lines, name):
 
 
 def variable_block(path, name):
-    body = block_body(code_lines(path), r"^variable\s+\"%s\"\s*\{" % re.escape(name))
+    body = block_body(code_lines(path), r"^\s*variable\s+\"%s\"\s*\{" % re.escape(name))
     if body is None:
         raise AssertionError("variable %r is not declared in %s" % (name, path))
     return body
@@ -190,7 +289,16 @@ def shell_logical_lines(text):
         buffer = ""
     if buffer:
         joined.append(buffer)
-    return joined
+    # A YAML folded scalar (`run: >-`) joins its lines on whitespace, not on a backslash, so
+    # a command written over several lines arrives here already split with each flag on its
+    # own line. Re-join a line onto the previous one when it begins with a flag.
+    folded = []
+    for line in joined:
+        if folded and line.lstrip().startswith("-") and not line.lstrip().startswith("- "):
+            folded[-1] = folded[-1].rstrip() + " " + line.strip()
+            continue
+        folded.append(line)
+    return folded
 
 
 def terraform_files():
@@ -231,7 +339,7 @@ def resource_declarations(resource_type):
     Discovered, not listed: a hardcoded file list is exactly how a declaration in a new
     module escapes a guard, and this repository has already been bitten by a stale inventory.
     """
-    header = r"^resource\s+\"%s\"\s+\"[^\"]+\"\s*\{" % re.escape(resource_type)
+    header = r"^\s*resource\s+\"%s\"\s+\"[^\"]+\"\s*\{" % re.escape(resource_type)
     found = []
     for path in terraform_files():
         for body in all_block_bodies(code_lines(path), header):
@@ -239,23 +347,69 @@ def resource_declarations(resource_type):
     return found
 
 
+# Guards own their own fixtures: a guard that asserts "this command must not appear" has to
+# write the command down to test itself. Only scripts/ci/test_* are exempt, and nothing in
+# that directory runs during a deploy.
+_GUARD_FIXTURES = re.compile(r"^test_.*\.(py|sh)$")
+
+
 def shell_bearing_files():
-    """Every file in the tree that can run an `az` command: workflows and shell scripts."""
-    paths = [path for pattern in ("*.yml", "*.yaml") for path in WORKFLOWS.glob(pattern)]
-    paths += list(SCRIPTS.rglob("*.sh"))
-    return sorted(paths)
+    """Every file in the tree that can run an `az` command.
+
+    Not just workflows and `scripts/*.sh`. The repository already calls PowerShell
+    (`scripts/Initialize-CnaGitHubSecrets.ps1`) and Python (`scripts/ci/*.py`) from
+    workflows, and a composite action under `.github/actions/` runs commands exactly like a
+    workflow step does. A scan that covers only two of those five is a scan an author
+    steps around without meaning to.
+    """
+    paths = []
+    for pattern in ("*.yml", "*.yaml"):
+        paths += list(WORKFLOWS.glob(pattern))
+        paths += list((ROOT / ".github" / "actions").rglob(pattern))
+    for pattern in ("*.sh", "*.ps1", "*.py"):
+        for path in ROOT.rglob(pattern):
+            if ".git" in path.parts or ".terraform" in path.parts:
+                continue
+            if _GUARD_FIXTURES.match(path.name):
+                continue
+            paths.append(path)
+    return sorted(set(paths))
 
 
-# `az containerapp ...` flags that re-open the environment's public ingress. Scoped to
-# `az containerapp` on purpose: 210-deploy legitimately runs
-# `az keyvault update --public-network-access Enabled` for the deploy runner's deny-by-default
-# firewall lease, which is a different resource and a deliberate, time-boxed control.
-_REOPEN_INGRESS = (
-    re.compile(r"--public-network-access\s+Enabled"),
-    re.compile(r"--ingress\s+external"),
-    re.compile(r"--internal-only\s+false"),
-    re.compile(r"--type\s+external"),
-)
+# Re-opening public ingress is matched DEFAULT-DENY rather than by scoping to
+# `az containerapp`. Scoping to that literal was demonstrably evadable: `$AZ containerapp`,
+# a flag held in a shell variable, or `az rest` against the management API all reach the
+# same setting without the literal ever appearing beside the flag.
+# `[=\s"',]` rather than `[=\s]`: `az` accepts `--flag=value` as readily as `--flag value`,
+# and a Python helper that shells out passes the flag and its value as adjacent list items,
+# which puts a quote and a comma between them.
+_SEPARATOR = r"[=\s\"',]+"
+_PUBLIC_ACCESS_ENABLED = re.compile(r"--public-network-access" + _SEPARATOR + "Enabled")
+_INGRESS_EXTERNAL = re.compile(r"--ingress" + _SEPARATOR + "external")
+_INTERNAL_ONLY_FALSE = re.compile(r"--internal-only" + _SEPARATOR + "false")
+_CONTAINERAPP_TYPE_EXTERNAL = re.compile(r"--type" + _SEPARATOR + "external")
+_AZ_REST_PUBLIC_ACCESS = re.compile(r"publicNetworkAccess\"?\s*:\s*\"?Enabled", re.IGNORECASE)
+
+# The one legitimate user of `--public-network-access Enabled` in this repository:
+# 210-deploy opens a deny-by-default Key Vault firewall window for the deploy runner, then
+# closes it. A different resource and a deliberate, time-boxed control.
+_PUBLIC_ACCESS_ALLOWED_ON = re.compile(r"\baz\s+keyvault\b")
+
+
+def reopen_findings(line):
+    """Reasons `line` re-opens the Container Apps environment's public ingress, if any."""
+    reasons = []
+    if _PUBLIC_ACCESS_ENABLED.search(line) and not _PUBLIC_ACCESS_ALLOWED_ON.search(line):
+        reasons.append("--public-network-access Enabled")
+    if _INGRESS_EXTERNAL.search(line):
+        reasons.append("--ingress external")
+    if _INTERNAL_ONLY_FALSE.search(line):
+        reasons.append("--internal-only false")
+    if "containerapp" in line and _CONTAINERAPP_TYPE_EXTERNAL.search(line):
+        reasons.append("--type external")
+    if "az rest" in line and _AZ_REST_PUBLIC_ACCESS.search(line):
+        reasons.append("az rest publicNetworkAccess=Enabled")
+    return reasons
 
 
 # `VAR=$( ... ingress.fqdn ... )` — a shell variable holding the container app's own FQDN.
@@ -268,19 +422,19 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
     def test_workload_roots_are_discovered(self):
         # A renamed or moved root would make every assertion below vacuous, and a root this
         # glob does not reach is a root the guard does not protect.
-        roots = workload_mains()
-        self.assertTrue(roots, "no environments/*/workload/main.tf under %s" % TERRAFORM)
+        roots = workload_roots()
+        self.assertTrue(roots, "no workload root declaring module \"compute\" under %s" % TERRAFORM)
         for path in roots:
             with self.subTest(root=path):
-                self.assertTrue(module_body(path, "compute"), path)
+                self.assertTrue(root_module_body(path, "compute"), path)
         self.assertTrue(COMPUTE_VARIABLES.is_file(), COMPUTE_VARIABLES)
         self.assertTrue(COMPUTE_MAIN.is_file(), COMPUTE_MAIN)
 
     def test_workload_roots_request_an_internal_virtual_ip(self):
-        for path in workload_mains():
+        for path in workload_roots():
             with self.subTest(root=path):
                 self.assertEqual(
-                    argument_values(module_body(path, "compute"), "container_apps_internal_only"),
+                    argument_values(root_module_body(path, "compute"), "container_apps_internal_only"),
                     ["true"],
                     "%s must pass container_apps_internal_only = true exactly once, as a literal "
                     "in the compute module block: an External virtual IP leaves an internet-facing "
@@ -289,11 +443,11 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
                 )
 
     def test_workload_roots_disable_public_network_access(self):
-        for path in workload_mains():
+        for path in workload_roots():
             with self.subTest(root=path):
                 self.assertEqual(
                     argument_values(
-                        module_body(path, "compute"), "container_apps_public_network_access"
+                        root_module_body(path, "compute"), "container_apps_public_network_access"
                     ),
                     ['"Disabled"'],
                     "%s must pass container_apps_public_network_access = \"Disabled\" exactly "
@@ -307,8 +461,8 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
         for name in ("container_apps_internal_only", "container_apps_public_network_access"):
             with self.subTest(argument=name):
                 values = {
-                    str(path): argument_values(module_body(path, "compute"), name)
-                    for path in workload_mains()
+                    str(path): argument_values(root_module_body(path, "compute"), name)
+                    for path in workload_roots()
                 }
                 self.assertEqual(
                     len(set(map(tuple, values.values()))),
@@ -348,7 +502,7 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
     def test_environment_resource_still_reads_both_variables(self):
         # The assertions above are only meaningful while the resource consumes the inputs.
         lines = block_body(
-            code_lines(COMPUTE_MAIN), r"^resource\s+\"azurerm_container_app_environment\""
+            code_lines(COMPUTE_MAIN), r"^\s*resource\s+\"azurerm_container_app_environment\""
         )
         self.assertIsNotNone(
             lines, "azurerm_container_app_environment is not declared in %s" % COMPUTE_MAIN
@@ -378,10 +532,10 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
 
     def test_front_door_private_link_origin_stays_enabled(self):
         # An internal environment with no Private Link origin is unreachable, not secure.
-        for path in workload_mains():
+        for path in workload_roots():
             with self.subTest(root=path):
                 self.assertEqual(
-                    argument_values(module_body(path, "security"), "frontdoor_private_link_enabled"),
+                    argument_values(root_module_body(path, "security"), "frontdoor_private_link_enabled"),
                     ["true"],
                     "%s must keep frontdoor_private_link_enabled = true: with an Internal "
                     "virtual IP it is the only route to the web Container App." % path,
@@ -391,10 +545,10 @@ class ContainerAppsPrivateOriginTests(unittest.TestCase):
         # Front Door being the only route is worth nothing if its WAF only watches. In
         # "Detection" the WAF logs and forwards, so the sole route to the origin would run
         # through an unenforcing WAF.
-        for path in workload_mains():
+        for path in workload_roots():
             with self.subTest(root=path):
                 self.assertEqual(
-                    argument_values(module_body(path, "security"), "frontdoor_waf_mode"),
+                    argument_values(root_module_body(path, "security"), "frontdoor_waf_mode"),
                     ['"Prevention"'],
                     "%s must keep frontdoor_waf_mode = \"Prevention\": the Front Door WAF is the "
                     "only enforcement point in front of the Private Link origin, and "
@@ -476,10 +630,12 @@ class OriginEnforcementChainTests(unittest.TestCase):
         )
         self.assertRegex(
             body,
-            r"for_each\s*=\s*var\.frontdoor_private_link_enabled\s*\?",
-            "%s: the web origin's private_link block must stay gated on "
-            "var.frontdoor_private_link_enabled, so the roots' literal `true` is what decides "
-            "whether Front Door reaches the origin privately." % SECURITY_MAIN,
+            r"for_each\s*=\s*var\.frontdoor_private_link_enabled\s*\?\s*\[1\]\s*:\s*\[\]",
+            "%s: the web origin's private_link block must stay gated on exactly "
+            "`var.frontdoor_private_link_enabled ? [1] : []`. Pinning only the condition is "
+            "not enough: swapping the branches to `? [] : [1]` reads as gated, keeps the "
+            "roots' literal `true`, and drops the private_link block — the origin then "
+            "reaches host_name over the public internet." % SECURITY_MAIN,
         )
         self.assertRegex(
             body,
@@ -503,11 +659,140 @@ class OriginEnforcementChainTests(unittest.TestCase):
             "var.frontdoor_waf_mode, which is what the workload roots pin to \"Prevention\"."
             % SECURITY_MAIN,
         )
-        self.assertRegex(
-            "\n".join(lines),
-            r"(?m)^\s*mode\s*=\s*var\.frontdoor_waf_mode\s*(?:#.*)?$",
-            "%s: the WAF policy's mode must come from var.frontdoor_waf_mode." % SECURITY_MAIN,
+        assignments = [
+            line for line in lines if re.match(r"^\s*mode\s*=", line)
+        ]
+        self.assertEqual(
+            len(assignments),
+            1,
+            "%s: the WAF policy must assign `mode` exactly once; %r" % (SECURITY_MAIN, assignments),
         )
+        self.assertRegex(
+            assignments[0],
+            r"^\s*mode\s*=\s*var\.frontdoor_waf_mode\s*$",
+            "%s: the WAF policy's mode must be exactly var.frontdoor_waf_mode. An expression "
+            "such as `var.frontdoor_waf_mode != \"\" ? \"Detection\" : \"Detection\"` reads as "
+            "though it uses the variable and hardcodes Detection." % SECURITY_MAIN,
+        )
+
+    def test_waf_policy_is_not_disabled(self):
+        # azurerm_cdn_frontdoor_firewall_policy.enabled is Optional and defaults to true
+        # (provider docs, website/docs/r/cdn_frontdoor_firewall_policy.html.markdown:
+        # "`enabled` - (Optional) Is the Front Door Firewall Policy enabled? Defaults to
+        # `true`."). "Prevention" on a disabled policy enforces nothing, and nothing else in
+        # this file reads `enabled`.
+        lines = resource_body(
+            SECURITY_MAIN, "azurerm_cdn_frontdoor_firewall_policy", "platform"
+        )
+        self.assertNotIn(
+            "false",
+            argument_values(lines, "enabled"),
+            "%s: the WAF policy must not set enabled = false." % SECURITY_MAIN,
+        )
+
+    def test_no_terraform_override_or_json_files_exist(self):
+        # Terraform loads override files LAST and MERGES them over the matching block, and it
+        # loads `.tf.json` exactly like `.tf`. Both are invisible to every path-based and
+        # `*.tf`-glob-based assertion in this file, so a four-line override.tf can set
+        # mode = "Detection" or public_network_access = "Enabled" with every pinned literal
+        # in main.tf untouched. This repository uses neither form, so the cheapest correct
+        # guard is to refuse the whole category rather than try to parse it.
+        offenders = sorted(
+            str(path.relative_to(ROOT))
+            for path in TERRAFORM.rglob("*")
+            if path.is_file()
+            and (
+                path.name.endswith(".tf.json")
+                or path.name == "override.tf"
+                or path.name.endswith("_override.tf")
+                or path.name == "override.tf.json"
+                or path.name.endswith("_override.tf.json")
+            )
+        )
+        self.assertEqual(
+            offenders,
+            [],
+            "Terraform override and .tf.json files are refused under infra/terraform/: they "
+            "are loaded by Terraform but read by none of the assertions here, so they can "
+            "silently replace any pinned value: %s" % offenders,
+        )
+
+    def test_guarded_resources_are_not_disabled_by_a_meta_argument(self):
+        # `count = 0` or `for_each = {}` creates nothing while leaving every pinned line in
+        # the body exactly as written — the same end state as deleting the resource, which
+        # resource_body does catch, reached by an argument resource_body never reads.
+        guarded = (
+            (COMPUTE_MAIN, "azurerm_container_app_environment", "this"),
+            (SECURITY_MAIN, "azurerm_cdn_frontdoor_origin", "web"),
+            (SECURITY_MAIN, "azurerm_cdn_frontdoor_firewall_policy", "platform"),
+            (SECURITY_MAIN, "azurerm_cdn_frontdoor_security_policy", "platform"),
+            (SECURITY_MAIN, "azurerm_cdn_frontdoor_endpoint", "platform"),
+            (SECURITY_MAIN, "azurerm_cdn_frontdoor_route", "web"),
+        )
+        for path, resource_type, name in guarded:
+            with self.subTest(resource="%s.%s" % (resource_type, name)):
+                lines = resource_body(path, resource_type, name)
+                for meta in ("count", "for_each"):
+                    self.assertEqual(
+                        [line for line in lines if re.match(r"^\s{2}%s\s*=" % meta, line)],
+                        [],
+                        "%s: %s.%s must not carry a top-level `%s`; it decides whether the "
+                        "resource exists at all, and every assertion here reads the body as "
+                        "though it does." % (path, resource_type, name, meta),
+                    )
+
+    def test_every_front_door_endpoint_is_covered_by_the_waf(self):
+        # The security policy associates the endpoint it names. A SECOND endpoint on the same
+        # profile, with a route to the same origin group, serves the app on another hostname
+        # with no WAF in front of it — and every assertion about "the" endpoint stays true.
+        policy = "\n".join(
+            resource_body(SECURITY_MAIN, "azurerm_cdn_frontdoor_security_policy", "platform")
+        )
+        endpoints = []
+        for path in terraform_files():
+            for line in code_lines(path):
+                match = re.match(
+                    r"^\s*resource\s+\"azurerm_cdn_frontdoor_endpoint\"\s+\"([^\"]+)\"", line
+                )
+                if match:
+                    endpoints.append((path, match.group(1)))
+        self.assertTrue(endpoints, "no azurerm_cdn_frontdoor_endpoint found in the tree")
+        uncovered = [
+            "%s: azurerm_cdn_frontdoor_endpoint.%s" % (path, name)
+            for path, name in endpoints
+            if "azurerm_cdn_frontdoor_endpoint.%s.id" % name not in policy
+        ]
+        self.assertEqual(
+            uncovered,
+            [],
+            "every Front Door endpoint must appear in the security policy's association, or "
+            "it serves the origin with no WAF: %s" % uncovered,
+        )
+
+    def test_workload_roots_use_the_modules_this_guard_reads(self):
+        # Every assertion about module internals reads two fixed directories. A root that
+        # points `source` at a copy keeps all its pinned call-site literals, and the guard
+        # goes on reading a module that is no longer used.
+        expected = {
+            "compute": (TERRAFORM / "modules" / "compute").resolve(),
+            "security": (TERRAFORM / "modules" / "security").resolve(),
+        }
+        for root in workload_roots():
+            for module_name, directory in expected.items():
+                with self.subTest(root=root, module=module_name):
+                    sources = argument_values(
+                        root_module_body(root, module_name), "source"
+                    )
+                    self.assertEqual(
+                        len(sources), 1, "%s: module %r must set source once" % (root, module_name)
+                    )
+                    resolved = (root / sources[0].strip('"')).resolve()
+                    self.assertEqual(
+                        resolved,
+                        directory,
+                        "%s: module %r must source %s, which is the module this guard reads; "
+                        "it sources %s" % (root, module_name, directory, resolved),
+                    )
 
     def test_waf_policy_stays_associated_with_every_front_door_domain(self):
         # "Prevention" is a property of a policy, and a policy enforces nothing until a
@@ -560,11 +845,17 @@ class OriginEnforcementChainTests(unittest.TestCase):
         self.assertTrue(files, "no workflows or shell scripts found under %s" % ROOT)
         offenders = []
         for path in files:
-            for line in shell_logical_lines(path.read_text(encoding="utf-8")):
-                if "az containerapp" not in line:
-                    continue
-                if any(pattern.search(line) for pattern in _REOPEN_INGRESS):
-                    offenders.append("%s: %s" % (path.name, line.strip()))
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for line in shell_logical_lines(text):
+                reasons = reopen_findings(line)
+                if reasons:
+                    offenders.append(
+                        "%s: %s -> %s"
+                        % (path.relative_to(ROOT), line.strip()[:160], ", ".join(reasons))
+                    )
         self.assertEqual(
             offenders,
             [],

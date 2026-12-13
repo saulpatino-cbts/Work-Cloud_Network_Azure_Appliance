@@ -26,28 +26,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logging allow-list
   ([#91](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/91)) is
   not engaged by this change.
-  The control was already guarded. The guard could be walked around, and now cannot be:
-  1. **Five mutations were confirmed to pass the previous guard** before anything was written
-     against them. `scripts/ci/test_container_apps_private_origin.py` now also pins that the
-     tree declares exactly one Container Apps environment (discovered, not listed); that the
-     Front Door origin's `private_link` block still reads
-     `var.frontdoor_private_link_enabled` and still targets the environment; that the WAF
-     policy's `mode` still reads `var.frontdoor_waf_mode` rather than a literal; and that the
-     `azurerm_cdn_frontdoor_security_policy` still associates that policy with the azurefd.net
-     endpoint domain on `/*`. A `Prevention` policy associated with nothing enforces nothing.
-  2. **Out-of-band re-opening is now a finding.** No workflow or shell script may run an
-     `az containerapp` command that re-enables public ingress (`--public-network-access
-     Enabled`, `--ingress external`, `--internal-only false`, `--type external`) after
-     Terraform has closed it. Commands are read as logical lines, so the backslash-wrapped
-     form this repository writes is covered. The deliberate `az keyvault update
-     --public-network-access Enabled` firewall lease in `210-deploy` is a different resource
-     and stays allowed.
-  3. **The guard is mutation-tested.** New
-     `scripts/ci/test_container_apps_private_origin_mutations.py` injects 18 mutations into a
-     copy of the tree — including the four classes that defeated the first AWS guard — and
-     requires each to fail through the assertion that claims to catch it, plus two cases that
-     must still pass. Wired into `300-validate` as its own step; `300-validate` is a
-     shared-numbered workflow, so the sibling's step list has moved.
+  The control was already guarded. The guard could be walked around — an independent review
+  confirmed **24 escapes by execution**, every one of which left
+  `test_container_apps_private_origin.py` exiting 0. All are now failures, and all are
+  mutation cases:
+  1. **HCL parsing.** The readers are now quote- and comment-aware: `/* */` is stripped
+     (a commented-out copy of a required line used to satisfy a "text is present"
+     assertion), and `resource` / `variable` / `module` anchors tolerate leading whitespace.
+     Quote awareness is load-bearing — `patterns_to_match = ["/*"]` and a prose comment
+     mentioning `/auth/*` both contain a block-comment opener.
+  2. **Discovery.** A workload root is now any `.tf` under `environments/` declaring
+     `module "compute"`, so `workload.tf` and `environments/prod/eu/workload/` are covered;
+     the previous `environments/*/workload/main.tf` glob saw neither. Resource declarations
+     are discovered tree-wide.
+  3. **Files Terraform reads and a `*.tf` glob does not.** `override.tf`, `*_override.tf`
+     and `.tf.json` are refused outright under `infra/terraform/`.
+  4. **Module indirection.** Each root's `compute` and `security` `source` must resolve to
+     the module directories the guard parses; pointing at a copy no longer blinds it.
+  5. **Expressions and meta-arguments.** The `private_link` gate is pinned to exactly
+     `? [1] : []` (inverted branches read as gated and are not); the WAF `mode` must be
+     exactly `var.frontdoor_waf_mode`; `enabled = false` is refused; and `count` / `for_each`
+     on any guarded resource is refused, because creating nothing leaves every pinned line
+     intact.
+  6. **WAF coverage.** Every `azurerm_cdn_frontdoor_endpoint` in the tree must appear in the
+     security policy's association — a second endpoint routed to the same origin group used
+     to serve the app with no WAF while every assertion about "the" endpoint stayed true.
+  7. **Out-of-band re-opening is now default-deny.** No workflow, shell, PowerShell, Python
+     helper or composite action may re-enable public ingress. Scoping to the literal
+     `az containerapp` was evadable by `$AZ containerapp`, a flag held in a shell variable,
+     or `az rest`, so any `--public-network-access Enabled` is a finding unless the command
+     is `az keyvault` — the deploy runner's deliberate, time-boxed firewall lease.
+     `--flag=value`, backslash continuations and YAML folded scalars are read as one command.
+  8. **The guard is mutation-tested.**
+     `scripts/ci/test_container_apps_private_origin_mutations.py` injects **44** mutations
+     into a copy of the tree — including the four classes that defeated the first AWS guard
+     and all 24 escapes above — and requires each to fail *through the assertion that claims
+     to catch it*. Two cases must still pass: an untouched tree, and the Key Vault firewall
+     lease. Removing any single defence makes exactly its own cases report "walked straight
+     past the guard", which is how the harness itself was checked for vacuity.
+     Wired into `300-validate` as its own step; `300-validate` is a shared-numbered
+     workflow, so the sibling's step list has moved.
 
   **Not verified:** no Azure subscription is wired up, so nothing here was planned or applied
   and no request was ever refused by a live Front Door, WAF or Container Apps environment.
