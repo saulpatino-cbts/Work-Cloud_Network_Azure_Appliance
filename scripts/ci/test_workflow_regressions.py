@@ -2087,6 +2087,7 @@ class RollbackDecisionPathTests(unittest.TestCase):
             "EFFECTIVE_API_IMAGE": "",
             "EFFECTIVE_WEB_IMAGE": "",
             "EFFECTIVE_MIGRATOR_IMAGE": "",
+            "EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID": "",
             "ENVIRONMENT": "dev",
             "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
             "GITHUB_WORKSPACE": str(self.bin),
@@ -2357,6 +2358,7 @@ class RollbackDecisionPathTests(unittest.TestCase):
             EFFECTIVE_API_IMAGE=pinned("api", "a"),
             EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
             EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID="900",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for role in ("api", "web", "migrator"):
@@ -2375,12 +2377,50 @@ class RollbackDecisionPathTests(unittest.TestCase):
             EFFECTIVE_API_IMAGE=pinned("api", "a"),
             EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
             EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID="900",
         )
         summary = self.github_summary.read_text(encoding="utf-8")
         self.assertIn("Rollback target", summary)
         self.assertIn("resolved from the release catalog", summary)
         for role in ("api", "web", "migrator"):
             self.assertIn(pinned(role, "a"), summary)
+
+    def test_the_summary_names_the_release_the_resolver_excluded(self):
+        # AWS #136 / Azure #96. The exclusion of the release deployed now is
+        # the control that stops a rollback resolving to the thing the
+        # operator is rolling away from. The run summary is the only
+        # operator-facing surface before the apply approval, so the control
+        # has to be visible there rather than taken on trust.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID="900",
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("excluding the release deployed now (run 900)", summary)
+
+    def test_a_catalog_resolution_with_no_named_exclusion_is_refused(self):
+        # AWS #136 / Azure #96. resolve_rollback_target.py refuses outright
+        # when it cannot identify the release deployed now, and writes
+        # EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID beside the references on every
+        # exit 0. References arriving without it therefore mean the exclusion
+        # cannot be shown -- which is precisely the state the fail-open defect
+        # produced. Refuse, rather than print a summary claiming a clean
+        # catalog resolution over a target nobody can examine.
+        result, _, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("did not report which release it excluded", result.stdout)
+        self.assertNotIn(
+            "resolved from the release catalog",
+            self.github_summary.read_text(encoding="utf-8"),
+        )
 
     def test_a_pasted_rollback_target_is_shown_as_pasted(self):
         # The same summary must not claim the catalog chose a target the
@@ -2410,6 +2450,26 @@ class RollbackDecisionPathTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(written, {})
 
+    def test_a_call_passing_only_the_migrator_is_refused_not_displaced(self):
+        # AWS #136 / Azure #96 finding 2. With the resolver's `if:` now also
+        # requiring previous_migrator_image to be empty, a workflow_call
+        # rollback that passes only that reference gets no EFFECTIVE_* at all
+        # -- which is this fixture's state -- and must hit the same hard
+        # error as any other half-filled rollback. Before the fix the
+        # resolver ran, MIGRATOR_IMAGE took the catalog's value over the
+        # caller's, and the summary said no references were supplied.
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(written, {})
+        self.assertIn("Rollback could not determine a complete target", result.stdout)
+        self.assertNotIn(
+            "resolved from the release catalog",
+            self.github_summary.read_text(encoding="utf-8"),
+        )
+
     def test_the_resolver_cannot_run_when_one_reference_was_pasted(self):
         # The static half of the test above: the behavioural fixture cannot
         # prove the step did not run, because the `if:` is evaluated by the
@@ -2430,6 +2490,17 @@ class RollbackDecisionPathTests(unittest.TestCase):
                     condition,
                     "%s: the resolver must run only when BOTH references are "
                     "empty: %r" % (job, condition),
+                )
+                self.assertIn(
+                    "inputs.previous_migrator_image == ''",
+                    condition,
+                    "%s: AWS #136 / Azure #96 finding 2 -- a workflow_call "
+                    "rollback passing previous_migrator_image alone satisfied "
+                    "this condition, the resolver ran, and its migrator "
+                    "displaced the caller's while the summary reported that no "
+                    "references were supplied. All THREE previous_* references "
+                    "must be empty before the catalog chooses: %r"
+                    % (job, condition),
                 )
 
     def test_a_pasted_rollback_is_never_reported_as_catalog_resolved(self):

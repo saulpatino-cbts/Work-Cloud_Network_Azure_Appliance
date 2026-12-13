@@ -530,17 +530,27 @@ An environment that has never been deployed is never touched by `230`.
 
 ### Everything else
 
-- **Rollback:** `210` with `deploy_mode: rollback`. With `previous_api_image` and
-  `previous_web_image` **both** empty, `scripts/ci/resolve_rollback_target.py` picks the newest
-  approved, healthy, promotion-ready record in `.deployment-catalog/<env>/` whose run id is lower
-  than the one `latest.json` names — the release that is deployed now is never a rollback target,
-  or the rollback would change nothing — and the run fails if there is none. Paste **both** pinned
-  references from a `<run_id>.json` archive to target a specific release instead; the migrator
-  then comes from the catalog record that deployed that api image (`workflow_call` callers may
-  pass `previous_migrator_image`). One reference without the other is refused. The three
+- **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
+  `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
+  record in `.deployment-catalog/<env>/` older than the release that is running — the release
+  deployed now is never a rollback target, or the rollback would change nothing — and the run
+  fails if there is none. **It identifies the running release by the images `latest.json`
+  carries, not by that file's own run id**: `210` copies its manifest to `latest.json` after a
+  successful rollback too, so the pointer is often a `rollback` record whose run id is newer than
+  every release in the catalog, and excluding by run id would then exclude nothing. If the
+  pointer is absent, unreadable, not an object, carries no usable `workflow_run_id`, or names
+  images no release record in the catalog carries, the running release cannot be identified and
+  the run is **refused** rather than resolved: resolving anyway could pick the release you are
+  rolling away from and the rollback would finish green having changed nothing. The refusal lists
+  the newest candidate references with their commits, in the log and in the run summary, so
+  re-running with one pasted is a copy and paste. Paste **both** pinned references from a
+  `<run_id>.json` archive to target a specific release instead; the migrator then comes from the
+  catalog record that deployed that api image (`workflow_call` callers may pass
+  `previous_migrator_image`, and must then pass all three — passing it alone is refused, not
+  silently displaced by the catalog's). One reference without the other is refused. The three
   references and their origin appear in the run summary in the policy-gates job, in time for the
-  apply gate; on prod that job itself sits behind the `hub` reviewer, so it is the apply approval
-  the summary informs.
+  apply gate, naming the release that was excluded; on prod that job itself sits behind the `hub`
+  reviewer, so it is the apply approval the summary informs.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
   real `210` release.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and

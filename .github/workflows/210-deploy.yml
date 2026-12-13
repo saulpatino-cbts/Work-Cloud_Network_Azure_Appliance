@@ -57,13 +57,22 @@ on:
       # precedence over the inputs, so resolving on a half-filled dialog would
       # silently discard the reference the operator did paste.
       #
-      # That refusal covers previous_api_image and previous_web_image only. A
-      # workflow_call rollback must pass all three previous_* references or
-      # none: passing previous_migrator_image alone satisfies the resolver's
-      # condition, and the resolver's migrator then displaces the caller's.
-      # No caller does this today (230 calls 210 in release mode only). Shared
-      # with the sibling appliance — raised there as well, not fixed
-      # unilaterally.
+      # That refusal used to cover previous_api_image and previous_web_image
+      # only (AWS #136 / Azure #96 finding 2): a workflow_call rollback that
+      # passed previous_migrator_image alone still satisfied the resolver's
+      # condition, the resolver ran, and MIGRATOR_IMAGE below took the
+      # catalog's migrator over the caller's — the same silent-discard hazard
+      # the AND closed for the other two references, left open for the third,
+      # with the summary then reporting "no references were supplied". The
+      # resolver's condition in BOTH jobs now also requires
+      # previous_migrator_image to be empty, so that call refuses as a
+      # half-filled rollback instead. previous_migrator_image is declared on
+      # workflow_call only, and an input a trigger does not declare is falsy
+      # on that trigger — the same property `inputs.source_repo ||
+      # github.repository` in `env:` below already relies on — so a
+      # workflow_dispatch rollback with both references empty still resolves.
+      # No caller passes it today (230 calls 210 in release mode only); the
+      # fix is here because this change set already lands in both appliances.
       deploy_mode:
         description: Deployment mode
         required: true
@@ -246,7 +255,9 @@ jobs:
       # discard the reference the operator typed and deploy the catalog's
       # choice instead, while the run summary claimed nothing was supplied.
       # A half-filled rollback is an operator mistake and stays a hard error
-      # below. Both jobs carry the identical condition and
+      # below. The third reference, previous_migrator_image, is in the AND for
+      # the same reason (AWS #136 / Azure #96) — see the NOTE at the inputs.
+      # Both jobs carry the identical condition and
       # test_workflow_regressions.py asserts that they still do.
       - name: Set up Python
         if: inputs.deploy_mode == 'rollback'
@@ -255,7 +266,7 @@ jobs:
           python-version: "3.12"
 
       - name: Resolve rollback targets from release catalog
-        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
+        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == '' && inputs.previous_migrator_image == ''
         env:
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py
@@ -323,7 +334,7 @@ jobs:
             WEB_IMAGE="${EFFECTIVE_WEB_IMAGE:-$PREVIOUS_WEB_IMAGE}"
             MIGRATOR_IMAGE="${EFFECTIVE_MIGRATOR_IMAGE:-$PREVIOUS_MIGRATOR_IMAGE}"
             if [[ -z "$API_IMAGE" || -z "$WEB_IMAGE" || -z "$MIGRATOR_IMAGE" ]]; then
-              echo "::error::Rollback could not determine a complete target. Leave previous_api_image AND previous_web_image both empty to roll back to the newest approved, healthy, promotion-ready release older than the one deployed now, or supply BOTH — a half-filled rollback is refused rather than guessed at. The migrator comes from previous_migrator_image (workflow_call) or from the release-catalog record under .deployment-catalog/<env>/ whose api_image matches previous_api_image."
+              echo "::error::Rollback could not determine a complete target. Leave EVERY previous_* reference empty to roll back to the newest approved, healthy, promotion-ready release older than the one deployed now, or supply previous_api_image AND previous_web_image — a half-filled rollback is refused rather than guessed at, including a workflow_call that passes previous_migrator_image on its own. The migrator comes from previous_migrator_image (workflow_call) or from the release-catalog record under .deployment-catalog/<env>/ whose api_image matches previous_api_image."
               exit 1
             fi
           else
@@ -348,7 +359,23 @@ jobs:
           # summary exists; it is the apply approval that this informs.
           if [ "$DEPLOY_MODE" = "rollback" ]; then
             if [ -n "${EFFECTIVE_API_IMAGE:-}" ] && [ -z "$PREVIOUS_API_IMAGE" ] && [ -z "$PREVIOUS_WEB_IMAGE" ]; then
-              ROLLBACK_SOURCE="resolved from the release catalog (no references were supplied)"
+              # Both previous_* inputs are empty here, so EFFECTIVE_API_IMAGE
+              # can only have come from resolve_rollback_target.py, and that
+              # script writes EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID beside it on
+              # every exit 0. Since AWS #136 / Azure #96 it REFUSES when it
+              # cannot identify the release deployed now, rather than failing
+              # open and resolving the release the operator is rolling away
+              # from. An empty id here would mean a catalog resolution whose
+              # exclusion cannot be shown, which is the state that defect
+              # produced; refuse it rather than print a summary that implies
+              # a clean resolution.
+              if [ -z "${EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID:-}" ]; then
+                echo "::error::The rollback target was resolved from the release catalog, but resolve_rollback_target.py did not report which release it excluded, so this run cannot show that the release deployed now was kept out of the candidates. Refusing rather than deploying an unexaminable target. Supply previous_api_image and previous_web_image explicitly to name the release you want."
+                exit 1
+              fi
+              # Naming the excluded run puts the control on the page the apply
+              # approver reads, instead of asking them to take it on trust.
+              ROLLBACK_SOURCE="resolved from the release catalog (no references were supplied), excluding the release deployed now (run ${EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID})"
             else
               ROLLBACK_SOURCE="supplied as workflow inputs"
             fi
@@ -635,7 +662,7 @@ jobs:
       # path could never have worked here. It is `${{ github.workspace }}`
       # now, which the expression evaluator does expand.
       - name: Resolve rollback targets from release catalog
-        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == ''
+        if: inputs.deploy_mode == 'rollback' && inputs.previous_api_image == '' && inputs.previous_web_image == '' && inputs.previous_migrator_image == ''
         env:
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: python3 ${{ github.workspace }}/scripts/ci/resolve_rollback_target.py
