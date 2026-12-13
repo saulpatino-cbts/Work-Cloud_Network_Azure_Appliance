@@ -137,6 +137,26 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   build on any finding not in `.secrets.baseline`; the baseline holds only
   hand-audited false positives (this repository does not enable the inline
   pragma filter — a pragma comment does nothing).
+- **The Terraform CLI version is pinned once**, in
+  `.github/actions/setup-terraform/action.yml`. Every job that runs Terraform
+  reaches it through that composite action: no workflow may call
+  `hashicorp/setup-terraform` directly, and no call site may pass `with:` at
+  all. Pinning the action's SHA pins the *installer*, not what it installs —
+  omitting `terraform_version` installs whatever `latest` is on the day the job
+  runs, which it did at all seven call sites until issue #97. Bump the version
+  in that one file, keep it inside the `required_version` range the roots
+  declare (`>= 1.9.0, < 2.0.0`), and tell the sibling appliance.
+- **Every Terraform root carries a tracked `.terraform.lock.hcl`**, generated
+  with `terraform providers lock -platform=linux_amd64 -platform=windows_amd64`
+  — the runner's platform and the development machine's. A lock file missing
+  CI's platform does not warn; `terraform init` fails the run. Terraform
+  honours a lock file only at the ROOT it runs in, so one must never appear in
+  a module directory: it would pin nothing while looking as though it did,
+  which is what `infra/terraform/modules/ai/.terraform.lock.hcl` quietly did
+  until #97 deleted it. `scripts/ci/test_workflow_regressions.py`
+  (`TerraformToolchainPinTests`) and
+  `scripts/ci/test_terraform_toolchain_pin_mutations.py` enforce both of these
+  bullets, and discover the roots from the tree rather than listing them.
 - Start with the CNA Total Workboard when picking up work; an item whose
   **Waiting on** is `Human decision` needs a human before work starts.
 - **Working a backlog item** (a board issue, or the appliance half of a core
