@@ -95,6 +95,13 @@ jobs:
           pip install "pyyaml==6.0.3"
           python3 scripts/ci/test_workflow_regressions.py
           python3 scripts/ci/test_signing_identity_preflight.py
+      - name: Terraform toolchain pin mutation self-test (issue #97)
+        # The positive half lives in the regression suite above
+        # (TerraformToolchainPinTests). This proves each of its defences
+        # refuses what it claims to: one mutated tree per case, run in a
+        # sandbox. Standard library only, but it shells out to git, which
+        # ubuntu-latest has.
+        run: python3 scripts/ci/test_terraform_toolchain_pin_mutations.py
       - name: Secrets-on-a-command-line guard (issue #62)
         # Its own step, so a failure names this guard rather than the
         # workflow suite above. It needs the same PyYAML the step before
@@ -120,9 +127,8 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       - name: Set up Terraform
-        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
-        with:
-          terraform_wrapper: false
+        # The Terraform CLI version is pinned once, in the composite action.
+        uses: ./.github/actions/setup-terraform
 
       - name: Terraform fmt check (all roots and modules)
         run: terraform fmt -check -recursive infra/terraform/

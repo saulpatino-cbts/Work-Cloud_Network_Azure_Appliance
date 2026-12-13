@@ -1,0 +1,35 @@
+name: Set up Terraform
+description: >-
+  Install the one Terraform CLI release this repository runs, for every job
+  that runs Terraform. This file is the single source of truth for that
+  version: no workflow may call hashicorp/setup-terraform directly, and no
+  call site may override the version. scripts/ci/test_workflow_regressions.py
+  (TerraformToolchainPinTests) enforces both.
+
+  Why it exists: hashicorp/setup-terraform installs `latest` when
+  terraform_version is omitted, which it was at all seven call sites until
+  Azure #97. Two runs of the same commit weeks apart could therefore use
+  different Terraform minors against the same state, so a plan reviewed on
+  Monday was not evidence about an apply on Friday. Pinning the action's SHA
+  pins the installer, not what it installs.
+
+  Bumping the version is a one-line change here. Keep it inside the
+  `required_version` range every root declares (>= 1.9.0, < 2.0.0); the guard
+  checks that too, and a bump should be mirrored into the sibling appliance.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Terraform CLI
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      with:
+        # The single source of truth for the Terraform CLI version.
+        terraform_version: 1.17.3
+        # Every call site set this; keeping it here removes the second
+        # repeated literal. The wrapper rewrites stdout and breaks
+        # `$(terraform output -raw ...)`, which 210 and 350/360 rely on.
+        terraform_wrapper: false
+
+    - name: Record which Terraform ran
+      shell: bash
+      run: terraform version

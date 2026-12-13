@@ -3336,6 +3336,605 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
             cancelling, [], "a holder of the estate lock cancels in progress"
         )
 
+# ---------------------------------------------------------------------------
+# Terraform toolchain pinning (issue #97)
+#
+# `hashicorp/setup-terraform` installs `latest` when `terraform_version` is
+# omitted, and it was omitted at all seven call sites here. The action's SHA
+# pin -- which this repository does carry -- pins the INSTALLER, not what it
+# installs. So two runs of the same commit could resolve different Terraform
+# minors, and `terraform init` could resolve different provider builds: a plan
+# reviewed on Monday was not evidence about an apply on Friday.
+#
+# The fix has two halves and this section guards both.
+#
+#   CLI. One composite action, `.github/actions/setup-terraform`, holds the
+#   version. No workflow may call the upstream action directly and no call
+#   site may pass `with:` at all, so there is exactly one literal to bump.
+#   COSIGN_VERSION is the cautionary tale: three literals here, eight across
+#   the platform, and one of them in the sibling appliance sat a release
+#   behind inside a job's `env:` while every guard stayed green. One literal
+#   cannot disagree with itself.
+#
+#   PROVIDERS. Every Terraform ROOT carries a tracked `.terraform.lock.hcl`.
+#   Terraform honours a lock file only at the root it runs in, so one inside a
+#   module directory pins nothing while looking as though it does. This
+#   repository tracked exactly that file -- `modules/ai/.terraform.lock.hcl`,
+#   inert since the day it was committed -- until #97 removed it, and
+#   `test_no_module_directory_carries_a_lock_file` refuses its return.
+#
+# Roots are DISCOVERED, never listed: a directory holding Terraform files that
+# no other directory names as a local module `source`. A hardcoded list is how
+# a new `environments/<env>/<stack>` arrives unguarded -- `300-validate`
+# already carries such a list in its own `for root in ...` loop, which is why
+# this guard does not copy it. `.tf.json` counts, because Terraform loads it
+# exactly like `.tf` and a `*.tf` glob never sees it.
+#
+# WHAT THIS SECTION DOES NOT PROVE. Nothing about a live run: no `init`, no
+# plan, no apply, no Azure call, and no evidence about which CLI any past run
+# used. A lock file records hashes and never names a platform, so platform
+# coverage is inferred from the number of `h1:` package hashes -- see
+# LOCKED_PLATFORMS. And nothing here can read the sibling appliance, so the
+# claim that the two pin the same release is a human's job, as with cosign.
+# ---------------------------------------------------------------------------
+
+#: The one place the Terraform CLI version may be written.
+SETUP_TERRAFORM_ACTION = PurePosixPath(".github/actions/setup-terraform/action.yml")
+#: How a workflow must reach it. A local action, so there is no SHA to pin:
+#: it is this commit's own tree, which is what CLAUDE.md's SHA-pin rule is
+#: protecting against in the first place. The upstream action it wraps is
+#: SHA-pinned inside it, and `test_the_composite_pins_the_upstream_action_by_sha`
+#: holds that.
+COMPOSITE_USES = "./.github/actions/setup-terraform"
+UPSTREAM_SETUP_ACTION = "hashicorp/setup-terraform"
+#: Platforms a lock file here must carry packages for. `linux_amd64` is every
+#: GitHub-hosted runner this repository uses; `windows_amd64` is the
+#: development machine. A lock file missing the runner's platform does not
+#: warn -- `terraform init` fails the run outright.
+#:
+#: LIMIT, stated because it is easy to overread this check: `.terraform.lock.hcl`
+#: records hashes, not platform names, so nothing in the file says which
+#: platforms were locked. What is checkable is that each provider carries at
+#: least as many `h1:` package hashes as there are platforms above. Locking a
+#: different pair of platforms would satisfy the count; only CI's own
+#: `terraform init` on ubuntu proves the runner's platform is really there.
+LOCKED_PLATFORMS = ("linux_amd64", "windows_amd64")
+LOCK_FILE_NAME = ".terraform.lock.hcl"
+#: A local module reference, in HCL (`source = "../x"`) and in `.tf.json`
+#: (`"source": "../x"`) alike. Only relative paths: a registry or git source
+#: does not make a directory of this repository a module.
+LOCAL_MODULE_SOURCE = re.compile(r'"?source"?\s*[:=]\s*"(\.[^"]*)"')
+TERRAFORM_FILE_SUFFIXES = (".tf", ".tf.json")
+#: A `terraform` that is the command being run, not the word appearing in a
+#: path, a message or a URL. Command position only: start of a line, after a
+#: separator, inside `$(...)`, or after a keyword that introduces a command.
+TERRAFORM_INVOCATION = re.compile(
+    r"(?:^|[;&|(]|!\s*|\b(?:if|then|else|elif|do|while|until|time|env|exec|xargs)\s+)"
+    r"\s*terraform\b"
+)
+#: Parsed out of a lock file. Non-greedy to the first closing brace at column
+#: zero, which is the form `terraform providers lock` writes.
+LOCK_PROVIDER_BLOCK = re.compile(r'provider\s+"([^"]+)"\s*\{(.*?)\r?\n\}', re.DOTALL)
+H1_HASH = re.compile(r'"h1:[^"]+"')
+REQUIRED_VERSION = re.compile(r'required_version\s*=\s*"([^"]+)"')
+#: `source = "hashicorp/azurerm"` inside a `required_providers` block.
+REQUIRED_PROVIDER_SOURCE = re.compile(r'source\s*=\s*"([a-z0-9-]+/[a-z0-9-]+)"')
+
+
+def strip_hcl_comments(text):
+    """`text` with `#`, `//` and `/* */` comments blanked, quotes respected.
+
+    A guard that reads HCL as text and does not do this can be walked past by
+    commenting the real line out and leaving a decoy -- the class that let 29
+    escapes past the private-origin guard. Here the dangerous direction is a
+    commented-out `source = "./x"`: it would mark a directory as a module and
+    excuse it from carrying a lock file.
+
+    Characters are replaced with spaces rather than removed, so offsets and
+    line structure survive.
+    """
+    out = []
+    index = 0
+    quote = None
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = length if end == -1 else end + 2
+            out.append("".join(" " if c not in "\r\n" else c for c in text[index:end]))
+            index = end
+            continue
+        if char == "#" or text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end == -1 else end
+            out.append(" " * (end - index))
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def terraform_file_directories():
+    """Every directory under infra/terraform that holds Terraform source.
+
+    Discovered, so a new environment, a nested stack or a file named anything
+    other than `main.tf` is covered the day it lands. `.tf.json` is included:
+    Terraform loads it like `.tf`, and a `*.tf` glob does not see it.
+    """
+    directories = set()
+    for path in TERRAFORM.rglob("*"):
+        if path.is_file() and path.name.endswith(TERRAFORM_FILE_SUFFIXES):
+            directories.add(path.parent)
+    return directories
+
+
+def terraform_files(directory):
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file() and path.name.endswith(TERRAFORM_FILE_SUFFIXES)
+    )
+
+
+def local_module_directories():
+    """Directories some other directory calls as a local module."""
+    referenced = set()
+    for directory in terraform_file_directories():
+        for path in terraform_files(directory):
+            body = strip_hcl_comments(path.read_text(encoding="utf-8"))
+            for relative in LOCAL_MODULE_SOURCE.findall(body):
+                try:
+                    referenced.add((directory / relative).resolve())
+                except OSError:
+                    continue
+    return referenced
+
+
+def terraform_roots():
+    """Every ROOT: a Terraform directory that nothing calls as a module.
+
+    This is exactly the set Terraform would honour a lock file in. A directory
+    that becomes unreferenced -- a module whose only caller was deleted, say --
+    turns into a root here and starts demanding a lock file. That is a loud,
+    correct failure: it is also no longer a module.
+    """
+    return sorted(terraform_file_directories() - local_module_directories())
+
+
+def relative_to_root(path):
+    return PurePosixPath(path.resolve().relative_to(ROOT).as_posix())
+
+
+def tracked_paths():
+    """Every path git tracks, as posix strings relative to the repository."""
+    listing = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    return {name for name in listing.split("\0") if name}
+
+
+def strip_heredoc_bodies(body):
+    """A run body with heredoc contents removed.
+
+    A `cat <<EOF` that prints a run summary mentioning `terraform plan` is
+    text, not an invocation, and the summary steps of 350 and 360 do exactly
+    that kind of thing.
+    """
+    kept = []
+    terminator = None
+    opener = re.compile(r"<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
+    for line in body.splitlines():
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        kept.append(line)
+        match = opener.search(line)
+        if match:
+            terminator = match.group(1)
+    return "\n".join(kept)
+
+
+def without_quoted_spans(line):
+    """`line` with the contents of quoted strings blanked.
+
+    `SUMMARY="... a \\`terraform init\\` error ..."` is a message, and 350 and
+    360 both write one. Blanking quoted spans is what tells it apart from
+    `terraform init \\` on its own line.
+    """
+    out = []
+    quote = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\" and quote == '"' and index + 1 < len(line):
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                out.append(" ")
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            out.append(" ")
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def runs_terraform_cli(step):
+    """True when this step executes the `terraform` binary."""
+    body = strip_heredoc_bodies(shell_commands(str(step.get("run", ""))))
+    return any(
+        TERRAFORM_INVOCATION.search(without_quoted_spans(line))
+        for line in body.splitlines()
+    )
+
+
+def uses_pinned_setup(step):
+    return str(step.get("uses", "")).strip() == COMPOSITE_USES
+
+
+def version_parts(text):
+    numbers = [int(part) for part in re.findall(r"\d+", text)[:3]]
+    return tuple(numbers + [0] * (3 - len(numbers)))
+
+
+def satisfies_constraint(version, constraint):
+    """Whether `version` satisfies a Terraform version constraint string.
+
+    Covers the operators this repository's roots and modules actually use, and
+    raises on one it does not understand rather than passing it silently.
+    """
+    current = version_parts(version)
+    for clause in constraint.split(","):
+        clause = clause.strip()
+        match = re.fullmatch(r"(>=|<=|!=|~>|>|<|=)?\s*v?([0-9][0-9.]*)", clause)
+        if match is None:
+            raise AssertionError(f"unsupported version constraint clause: {clause!r}")
+        operator = match.group(1) or "="
+        wanted_text = match.group(2)
+        wanted = version_parts(wanted_text)
+        if operator == "=" and current != wanted:
+            return False
+        if operator == "!=" and current == wanted:
+            return False
+        if operator == ">=" and current < wanted:
+            return False
+        if operator == "<=" and current > wanted:
+            return False
+        if operator == ">" and current <= wanted:
+            return False
+        if operator == "<" and current >= wanted:
+            return False
+        if operator == "~>":
+            given = len(wanted_text.split("."))
+            if current < wanted:
+                return False
+            if given >= 3:
+                ceiling = (wanted[0], wanted[1] + 1, 0)
+            else:
+                ceiling = (wanted[0] + 1, 0, 0)
+            if current >= ceiling:
+                return False
+    return True
+
+
+def lock_file_providers(path):
+    """provider source -> (version, number of h1 package hashes)."""
+    text = path.read_text(encoding="utf-8")
+    providers = {}
+    for match in LOCK_PROVIDER_BLOCK.finditer(text):
+        body = match.group(2)
+        version = re.search(r'version\s*=\s*"([^"]+)"', body)
+        providers[match.group(1)] = (
+            version.group(1) if version else None,
+            len(H1_HASH.findall(body)),
+        )
+    return providers
+
+
+def required_provider_sources(directory):
+    """The `source` of every provider a directory's `required_providers` names."""
+    sources = set()
+    for path in terraform_files(directory):
+        body = strip_hcl_comments(path.read_text(encoding="utf-8"))
+        for block in re.finditer(r"required_providers\s*\{", body):
+            depth = 0
+            index = block.end() - 1
+            while index < len(body):
+                if body[index] == "{":
+                    depth += 1
+                elif body[index] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                index += 1
+            sources.update(REQUIRED_PROVIDER_SOURCE.findall(body[block.end() : index]))
+    return sources
+
+
+class TerraformToolchainPinTests(unittest.TestCase):
+    """Issue #97. One Terraform CLI version, one lock file per root."""
+
+    def setUp(self):
+        self.action = yaml.safe_load(
+            (ROOT / SETUP_TERRAFORM_ACTION).read_text(encoding="utf-8")
+        )
+
+    def composite_step(self):
+        for step in self.action["runs"]["steps"]:
+            if UPSTREAM_SETUP_ACTION in str(step.get("uses", "")):
+                return step
+        raise AssertionError(
+            f"{SETUP_TERRAFORM_ACTION} no longer calls {UPSTREAM_SETUP_ACTION}"
+        )
+
+    def pinned_version(self):
+        # `.get`, not `[...]`: a dropped pin must fail through the assertion
+        # below that names the problem, not a KeyError in a helper.
+        return str((self.composite_step().get("with") or {}).get("terraform_version", ""))
+
+    # -- the CLI version ---------------------------------------------------
+
+    def test_the_composite_pins_an_exact_terraform_version(self):
+        version = self.pinned_version()
+        self.assertRegex(
+            version,
+            r"^\d+\.\d+\.\d+$",
+            "the Terraform CLI must be pinned to one exact release; a range or "
+            "`latest` is the unpinned toolchain of issue #97 under another name",
+        )
+
+    def test_the_composite_pins_the_upstream_action_by_sha(self):
+        uses = str(self.composite_step()["uses"])
+        self.assertRegex(
+            uses,
+            r"^hashicorp/setup-terraform@[0-9a-f]{40}(\s|#|$)",
+            "CLAUDE.md: every GitHub Action is pinned to a SHA digest",
+        )
+
+    def test_the_composite_disables_the_output_wrapper(self):
+        # `$(terraform output -raw ...)` in 210 and the drift workflows reads
+        # stdout. The wrapper rewrites it, so this is behaviour, not taste.
+        self.assertIs(self.composite_step()["with"]["terraform_wrapper"], False)
+
+    def test_nothing_but_the_composite_calls_the_upstream_action(self):
+        offenders = sorted(
+            name
+            for name in tracked_paths()
+            if name != str(SETUP_TERRAFORM_ACTION)
+            and name.endswith((".yml", ".yaml"))
+            and UPSTREAM_SETUP_ACTION in (ROOT / name).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            offenders,
+            [],
+            f"these files call {UPSTREAM_SETUP_ACTION} directly instead of going "
+            f"through {COMPOSITE_USES}, so they install whatever `latest` is on "
+            f"the day they run: {offenders}",
+        )
+
+    def test_no_call_site_passes_the_version_itself(self):
+        overrides = []
+        for name in all_workflow_names():
+            workflow = parsed_workflow(name)
+            for job_id, job in (workflow.get("jobs") or {}).items():
+                for step in job_steps(job):
+                    if uses_pinned_setup(step) and step.get("with"):
+                        overrides.append(f"{name}:{job_id}")
+        self.assertEqual(
+            overrides,
+            [],
+            "a call site passes `with:` to the composite. The version is "
+            "declared once, in the action, and must not be re-stated or "
+            "overridden anywhere: that is the drift CLAUDE.md's "
+            "'never hardcode a value at a call site' rule exists to stop",
+        )
+
+    def test_every_job_that_runs_terraform_installs_the_pinned_cli_first(self):
+        missing, late = [], []
+        for name in all_workflow_names():
+            workflow = parsed_workflow(name)
+            for job_id, job in (workflow.get("jobs") or {}).items():
+                steps = job_steps(job)
+                first_run = next(
+                    (i for i, step in enumerate(steps) if runs_terraform_cli(step)),
+                    None,
+                )
+                if first_run is None:
+                    continue
+                setup = next(
+                    (i for i, step in enumerate(steps) if uses_pinned_setup(step)),
+                    None,
+                )
+                if setup is None:
+                    missing.append(f"{name}:{job_id}")
+                elif setup > first_run:
+                    late.append(f"{name}:{job_id}")
+        self.assertEqual(
+            missing,
+            [],
+            "these jobs run the terraform binary without going through "
+            f"{COMPOSITE_USES}: {missing}",
+        )
+        self.assertEqual(late, [], f"setup runs after the first terraform call: {late}")
+
+    def test_the_pinned_cli_satisfies_every_declared_required_version(self):
+        version = self.pinned_version()
+        violations = []
+        for directory in sorted(terraform_file_directories()):
+            for path in terraform_files(directory):
+                body = strip_hcl_comments(path.read_text(encoding="utf-8"))
+                for constraint in REQUIRED_VERSION.findall(body):
+                    if not satisfies_constraint(version, constraint):
+                        violations.append(f"{relative_to_root(path)}: {constraint}")
+        self.assertEqual(
+            violations,
+            [],
+            f"the pinned CLI {version} does not satisfy: {violations}. Terraform "
+            "would refuse to run, in CI and on every developer machine",
+        )
+
+    # -- the provider lock files -------------------------------------------
+
+    def test_the_root_inventory_is_discovered_and_not_empty(self):
+        roots = [str(relative_to_root(path)) for path in terraform_roots()]
+        self.assertNotEqual(
+            roots,
+            [],
+            "no Terraform root was discovered: every assertion below would pass "
+            "vacuously. The discovery is broken, not the tree",
+        )
+        outside = [name for name in roots if "/environments/" not in name]
+        self.assertEqual(
+            outside,
+            [],
+            "a Terraform directory outside environments/ is reachable as a root, "
+            f"meaning nothing calls it as a module: {outside}. Either it is a "
+            "real root and needs a lock file and a backend, or its caller was "
+            "deleted and it is dead code",
+        )
+
+    def test_every_root_has_a_tracked_lock_file(self):
+        tracked = tracked_paths()
+        missing = [
+            str(relative_to_root(root))
+            for root in terraform_roots()
+            if str(relative_to_root(root / LOCK_FILE_NAME)) not in tracked
+        ]
+        self.assertEqual(
+            missing,
+            [],
+            f"these roots have no tracked {LOCK_FILE_NAME}, so `terraform init` "
+            f"re-resolves providers against the registry on every run: {missing}",
+        )
+
+    def test_no_module_directory_carries_a_lock_file(self):
+        roots = set(terraform_roots())
+        strays = sorted(
+            str(relative_to_root(path))
+            for path in TERRAFORM.rglob(LOCK_FILE_NAME)
+            if path.parent not in roots
+        )
+        self.assertEqual(
+            strays,
+            [],
+            "Terraform honours a lock file only at the root it runs in. A lock "
+            "file in a module directory pins nothing while looking as though it "
+            f"does -- which is worse than having none: {strays}",
+        )
+
+    def test_every_lock_file_covers_the_required_platforms(self):
+        thin = []
+        for root in terraform_roots():
+            lock = root / LOCK_FILE_NAME
+            if not lock.is_file():
+                continue
+            for source, (_, h1_count) in sorted(lock_file_providers(lock).items()):
+                if h1_count < len(LOCKED_PLATFORMS):
+                    thin.append(
+                        f"{relative_to_root(lock)}: {source} has {h1_count} h1 "
+                        f"hashes, fewer than the {len(LOCKED_PLATFORMS)} platforms "
+                        "this repository locks"
+                    )
+        self.assertEqual(
+            thin,
+            [],
+            "regenerate with `terraform providers lock "
+            + " ".join(f"-platform={p}" for p in LOCKED_PLATFORMS)
+            + f". A lock file missing the runner's platform fails `terraform "
+            f"init` outright: {thin}",
+        )
+
+    def test_every_required_provider_is_in_its_root_lock_file(self):
+        gaps = []
+        for root in terraform_roots():
+            lock = root / LOCK_FILE_NAME
+            if not lock.is_file():
+                continue
+            locked = {
+                source.split("/", 1)[1] if source.count("/") == 2 else source
+                for source in lock_file_providers(lock)
+            }
+            for wanted in sorted(required_provider_sources(root)):
+                if wanted not in locked:
+                    gaps.append(f"{relative_to_root(root)}: {wanted}")
+        self.assertEqual(
+            gaps,
+            [],
+            "a provider the root requires is absent from its lock file, so that "
+            f"one is still resolved fresh on every run: {gaps}",
+        )
+
+    def test_claude_md_names_the_single_source_of_truth(self):
+        """The rule and the mechanism must not part company.
+
+        The cosign pin is the precedent: CLAUDE.md described "pinned
+        identically here and in the core", which reads as two places, while
+        eight files carried the literal. A reader who cannot find where the
+        version lives bumps it at a call site, which is the defect this
+        section exists to stop.
+        """
+        contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        for phrase in (
+            str(SETUP_TERRAFORM_ACTION),
+            LOCK_FILE_NAME,
+            "terraform providers lock",
+            *LOCKED_PLATFORMS,
+        ):
+            self.assertIn(
+                phrase,
+                contract,
+                f"CLAUDE.md no longer names {phrase!r}; the convention is only "
+                "as durable as the sentence that tells the next reader about it",
+            )
+
+    def test_the_roots_agree_on_every_provider_they_share(self):
+        versions = {}
+        for root in terraform_roots():
+            lock = root / LOCK_FILE_NAME
+            if not lock.is_file():
+                continue
+            for source, (version, _) in lock_file_providers(lock).items():
+                versions.setdefault(source, {})[str(relative_to_root(root))] = version
+        drifted = {
+            source: byroot
+            for source, byroot in versions.items()
+            if len(set(byroot.values())) > 1
+        }
+        self.assertEqual(
+            drifted,
+            {},
+            "dev and prod resolve different builds of the same provider, so a "
+            f"change proven in dev is not the change prod applies: {drifted}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

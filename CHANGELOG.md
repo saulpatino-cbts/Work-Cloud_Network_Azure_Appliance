@@ -134,6 +134,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **No core change is needed.** The core already treats gateway BGP depth as an optional
   capability and degrades; its documentation of the gap is why this was findable. AWS is
   unaffected — this is Azure RBAC grammar, and the AWS appliance grants no Azure role.
+- **The Terraform toolchain was unpinned: `setup-terraform` installed `latest`, and no
+  root carried a provider lock file
+  ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97),
+  the Azure half of
+  [AWS #138](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/138)).**
+  `hashicorp/setup-terraform` installs `latest` when `terraform_version` is omitted, and it
+  was omitted at all seven uses (`000`, `210` ×3, `300`, `350`, `360`). The action's SHA pin,
+  which this repository does carry, pins the *installer* and not what it installs. With no
+  `.terraform.lock.hcl` at any root, `terraform init` also re-resolved providers against the
+  registry on every run. Two runs of the same commit could therefore use a different Terraform
+  minor and a different provider build, so a plan reviewed on Monday was not evidence about an
+  apply on Friday. (Not the classic break: `210` carries no saved plan between its plan and
+  apply jobs — it re-plans after approval — and the repository has no workflow artifacts at all.)
+  - The CLI version is now declared **once**, in the new composite action
+    `.github/actions/setup-terraform/action.yml` (Terraform **1.17.3**, matching the toolchain
+    this programme's work is done on). All seven call sites became
+    `uses: ./.github/actions/setup-terraform` and pass no `with:`, so there is one literal to
+    bump rather than seven to keep equal — the failure mode `COSIGN_VERSION` demonstrated when
+    a pin hid in a job's `env:` and drifted a release behind while every guard stayed green.
+  - `.terraform.lock.hcl` is now tracked at each of the four roots
+    (`environments/{dev,prod}/{platform,workload}`), generated with
+    `terraform providers lock -platform=linux_amd64 -platform=windows_amd64` so both the
+    GitHub-hosted runner and the development machine can verify every package.
+  - **Removed `infra/terraform/modules/ai/.terraform.lock.hcl`**, the repository's only tracked
+    lock file before this change. Terraform honours a lock file only at the ROOT it runs in, so
+    that file pinned nothing while reading like protection — worse than having none. The
+    providers it named (`azapi`, `azurerm`, `time`) are now locked where Terraform will actually
+    read them, in the two workload roots that call the module.
+  - `required_version` is left at `>= 1.9.0, < 2.0.0`. An exact CI pin beside a permissive
+    range is deliberate: the range is a floor for anyone running Terraform locally or from
+    another appliance checkout, while the composite action decides what CI runs. Narrowing it
+    to one patch would break every local run on a different 1.x for no gain CI does not already
+    have, and the guard asserts the CI pin satisfies every declared range.
+  - Guarded by `TerraformToolchainPinTests` in `scripts/ci/test_workflow_regressions.py` and the
+    new `scripts/ci/test_terraform_toolchain_pin_mutations.py` (32 mutation cases, 3 of which
+    require the guard to stay quiet). The guard **discovers** roots from the tree — a directory
+    with Terraform files that nothing calls as a local module — rather than listing paths, so a
+    new `environments/<env>/<stack>` or a `.tf.json` root is covered the day it lands.
 
 - **`320-publish-portal`'s environment choice had no default and described a
   routing it does not perform
