@@ -1,0 +1,34 @@
+# Line endings are decided here, once, for every clone (Azure #111).
+#
+# Without this file each clone's `core.autocrlf` decided the working tree. On
+# a Windows checkout with `core.autocrlf=true` every text file was smudged to
+# CRLF, so pre-commit's `mixed-line-ending` and `end-of-file-fixer` hooks
+# rewrote 100+ untouched files on every run and failed the commit -- while
+# `git status` stayed clean, because the clean filter put the LF back before
+# git ever compared anything. The recorded answer to that was
+# `git commit --no-verify`.
+#
+# Unlike the AWS sibling, whose blobs were already LF but one, this
+# repository's index really was mixed: of 131 tracked blobs, 111 were pure LF,
+# 16 were pure CRLF and 2 (`.gitignore` and
+# `infra/terraform/modules/security/outputs.tf`) held both. The 18 that were
+# not pure LF are renormalised in the same commit as this file; `eol=lf`
+# changes nothing else, and from here a Windows checkout and `ubuntu-latest`
+# hold the same bytes. It also makes the shell guards under `scripts/ci/`
+# byte-identical in both places.
+#
+# The Terraform and workflow guards still normalise line endings on every read
+# (`scripts/ci/tf_source.py`), and the mutation suites still rewrite their
+# sandboxed trees as CRLF to prove it. That belt stays on: this file governs
+# what a checkout looks like, not what a guard is handed at runtime.
+* text=auto eol=lf
+
+# Binary formats: never line-ending converted, never diffed as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary

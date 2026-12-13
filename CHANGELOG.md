@@ -217,6 +217,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This is a static read of the Terraform plus offline guards, not live proof.
 
 ### Notified
+- **[AWS #150](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/150)
+  is the sibling half of [#111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)
+  and landed first** (AWS appliance
+  [#155](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/155)). This
+  change mirrors it: `.gitattributes` and the `300-validate` `ruff` job are the
+  AWS text with the issue reference changed, and `ruff.toml` differs only where
+  this tree measured differently — the ignored `F401`/`F541`/`W605`, and the
+  renormalisation footprint (18 blobs here, one there). No new notification is
+  owed to AWS for the mirror itself. The narrower ruff gate is a divergence the
+  sibling has not been told about: **still to do**, an issue in the AWS
+  appliance naming the three ignored rules, so it can decide whether it wants
+  the same follow-up.
+  The core is not affected — it has a `pyproject.toml` and `300-test-codebase`
+  already gates `ruff check .` and `ruff format --check .`.
 - **Sibling and core notification for [#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109).** The AWS appliance carries the
   identical `for root in dev/platform dev/workload prod/platform prod/workload` loop in its own
   `300-validate.yml` and the identical `scripts/ci/tf_source.py`, so the defect and the fix are
@@ -225,6 +239,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145) already tracks the sibling half.
 
 ### Fixed
+- **`pre-commit run --all-files` rewrote 120+ untouched files, so nobody ran
+  it ([#111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)).**
+  Two independent causes, both measured here before anything was changed
+  rather than inherited from the AWS sibling's answer.
+
+  **No ruff configuration existed anywhere** — no `pyproject.toml`, no
+  `ruff.toml`, no `.ruff.toml` — so the `ruff` and `ruff-format` hooks ran on
+  ruff's built-in defaults, which nothing here had agreed to, and
+  `300-validate` ran no ruff at all (`grep -c ruff
+  .github/workflows/300-validate.yml` → 0). A hook that gates nothing and
+  rewrites the tree is the worst of both.
+
+  **`core.autocrlf` decided the working tree, because there was no
+  `.gitattributes`.** Measured with `git cat-file blob` rather than `git show
+  :path`, which applies the smudge filter and cannot answer the question: of
+  131 tracked blobs, 111 were pure LF, 16 pure CRLF and 2 (`.gitignore`,
+  `infra/terraform/modules/security/outputs.tf`) genuinely mixed. On a Windows
+  clone `core.autocrlf=true` (from Git for Windows' system config) then
+  smudged every text file to CRLF on checkout, and `mixed-line-ending` rewrote
+  130 of them back to LF on every run and failed the commit — while `git
+  status` stayed clean, because the clean filter put the LF back before git
+  compared anything. The tree you saw and the tree git saw disagreed. The
+  recorded answer to that was `git commit --no-verify`.
+
+  Fixed as three things, not one. `.gitattributes` pins every checkout to
+  `* text=auto eol=lf`, so the hooks have nothing to convert and a Windows
+  checkout and `ubuntu-latest` hold the same bytes; the 18 blobs that were not
+  already pure LF are renormalised in the same commit by `git add
+  --renormalize .` and are the only content this changes — `.gitignore` and 17
+  Terraform files under `infra/terraform/modules/`. `ruff.toml` states the
+  settings (`line-length = 100` to match the core, `target-version = "py314"`
+  for the interpreter `300-validate` installs, `select = ["E", "W", "F"]`).
+  `300-validate` gains a gating `ruff` job, which runs `pre-commit run ruff
+  --all-files` rather than its own `pip install ruff==…` so that the hook's
+  `rev:` stays the single pin and the two cannot report different results.
+
+  **This repository's ruff gate is narrower than the AWS sibling's, and says
+  so.** `E`/`W`/`F` with only `E501` ignored is green there and is not green
+  here: ruff v0.15.10, the pinned hook version, reports seven findings in six
+  files — four `F401` unused imports in guards that deliberately re-export the
+  shared Terraform reader, one `F541`, one `W605`. Fixing them is a code
+  change to guards, not a tooling change, so the three rules are ignored in
+  `ruff.toml` with every finding's file and line named, rather than silenced
+  with `# noqa`. Deleting those three entries is a follow-up.
+
+  **`ruff-format` was removed rather than configured.** No configuration makes
+  a formatter a no-op on code that was never formatted: measured here, `ruff
+  format` rewrites 29 of the 30 Python files at ruff's default width and
+  29/26/26/28/29 at line lengths 88, 100, 120, 160 and 200, because the
+  differences are structural — it joins hand-wrapped comprehensions and splits
+  long calls — not a width setting. The choice was to reformat 26+ files
+  inside a tooling change, or to stop running a formatter this repository
+  never adopted. The hook set no longer claims the tree is formatted. Adopting
+  formatting later is `ruff format .` plus a `300-validate` step, and
+  `line-length` is already the value it would use.
+
+  Verified by running it: `pre-commit run --all-files` on a fresh
+  `git clone --no-hardlinks` of the branch rewrites nothing and leaves
+  `git status --porcelain` empty. `gitleaks` is the one hook that still fails,
+  identically on `main`: its binary is blocked by this machine's Application
+  Control policy (`WinError 4551`), which is a local condition and not a
+  finding. The four `.gitattributes`-is-absent comments in `scripts/ci/` were
+  corrected; **no guard assertion changed**, and the line-ending normalisation
+  in `tf_source.py` and the CRLF mutation suites stay exactly as they were —
+  `.gitattributes` governs a checkout, not the text a guard is handed.
 - **`300-validate` enumerated its Terraform roots while the #97 guard discovered them, so the
   next root would have been locked and never validated
   ([#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109)).**

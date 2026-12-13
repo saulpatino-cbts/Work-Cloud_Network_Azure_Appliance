@@ -137,6 +137,28 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   build on any finding not in `.secrets.baseline`; the baseline holds only
   hand-audited false positives (this repository does not enable the inline
   pragma filter — a pragma comment does nothing).
+- **`pre-commit run --all-files` must rewrite nothing, and it is runnable.**
+  It was not, until AZURE #111: with no ruff configuration the `ruff` and
+  `ruff-format` hooks ran on ruff's defaults and reformatted 29 of the 30
+  Python files, and with no `.gitattributes` a Windows checkout was CRLF, so
+  `mixed-line-ending` rewrote 130 more. `--no-verify` was the workaround and
+  it is not one: **never commit with `--no-verify`**. If a hook rewrites a
+  file you did not touch, that is a defect in the hook set, to be fixed here
+  rather than skipped. Three things hold the line. `.gitattributes` pins every
+  checkout to `* text=auto eol=lf`, so Windows and `ubuntu-latest` hold the
+  same bytes — do not override it per clone with `core.autocrlf`. `ruff.toml`
+  at the root holds the ruff settings (it is not a `pyproject.toml`: nothing
+  here is a Python distribution); widening `select` there is a code change,
+  not a tooling change, because the tree must pass what it selects and a
+  sprayed `# noqa` is worse than an unselected rule — which is why `F401`,
+  `F541` and `W605` are ignored there with their seven findings named, a
+  narrowing the AWS sibling did not need. `300-validate`'s `ruff` job runs
+  `pre-commit run ruff --all-files`, not its own `pip install ruff==…`, so the
+  hook's `rev:` stays the one pin. There is deliberately **no formatter**: no
+  configuration makes `ruff format` a no-op on code that was never formatted,
+  so it was removed from the hooks rather than being allowed to rewrite the
+  tree. Adopting it is a decision, one command (`ruff format .`) and a new
+  gate — not something to add back quietly.
 - **The Terraform CLI version is pinned once**, in
   `.github/actions/setup-terraform/action.yml`. Every job that runs Terraform
   reaches it through that composite action: no workflow may call
@@ -167,7 +189,8 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   delivery step diffs the sibling's hunks. Definition of done here, on the
   final tree — the gates `300-validate` runs: `pre-commit run detect-secrets
   --all-files` (the hook rewrites line numbers in `.secrets.baseline` — stage
-  it and re-run); `scripts/validate_documentation_model.py`;
+  it and re-run); `pre-commit run ruff --all-files`;
+  `scripts/validate_documentation_model.py`;
   `terraform fmt -check -recursive infra/terraform/` and `terraform validate`
   on all four roots. Local only (not a CI gate): `actionlint` on every changed
   workflow. The sibling PR is opened and linked, with the merge order when it

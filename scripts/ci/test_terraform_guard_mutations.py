@@ -53,10 +53,12 @@ because the guardrails job has no Terraform CLI -- it is a property of the
 mutation bodies, and anyone changing one should re-check it.
 
 LINE ENDINGS. Every case runs twice, once with the whole sandbox normalised to
-LF and once to CRLF. This repository has no `.gitattributes`, its files are
-mixed in git, and `core.autocrlf` differs between a Windows checkout and
-`ubuntu-latest`; a guard with a hardcoded ending is green locally and red in
-CI. `scripts/ci/tf_source.py` normalises on read, and these runs are what says
+LF and once to CRLF. `.gitattributes` has pinned every checkout to LF since
+AZURE #111 -- before it this repository's files were mixed in git and
+`core.autocrlf` differed between a Windows checkout and `ubuntu-latest` -- but
+that governs a checkout, not the text a guard is handed, so a guard with a
+hardcoded ending is still green locally and red in CI.
+`scripts/ci/tf_source.py` normalises on read, and these runs are what says
 so.
 
 NOT COVERED HERE. `TerraformToolchainPinTests` in

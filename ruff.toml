@@ -1,0 +1,111 @@
+# Ruff configuration for this repository (Azure #111).
+#
+# Why this file exists
+# --------------------
+# Until it did, there was no ruff configuration anywhere here, so the `ruff`
+# pre-commit hook silently fell back to ruff's built-in defaults. Nothing
+# stated what this repository's Python is held to, and `300-validate` ran no
+# ruff at all -- a hook that gated nothing and rewrote the tree for anyone who
+# ran it. `300-validate` now enforces the settings below, so the hook and CI
+# agree.
+#
+# Why `ruff.toml` and not `pyproject.toml`
+# ----------------------------------------
+# This repository is not a Python distribution: it has no package, no
+# `[project]` table, no build backend and nothing to install. The 30 Python
+# files under `scripts/` are CI guards run as `python3 <path>`. A bare
+# `pyproject.toml` would invite pip, uv and build backends to treat the root
+# as a distribution it is not. The core repository
+# (`Work-Cloud_Network_Core`) does ship a package, so its equivalent settings
+# live in its `pyproject.toml` `[tool.ruff]` table; the values here are kept
+# in step with it, and with the AWS sibling's `ruff.toml`, where they mean the
+# same thing.
+#
+# Formatting is deliberately NOT enforced
+# ---------------------------------------
+# `ruff-format` was removed from `.pre-commit-config.yaml` in the same change.
+# No configuration can make a formatter a no-op on code that was never
+# formatted. Measured on this tree: `ruff format` rewrites 29 of the 30 files
+# at ruff's default width, and 29 / 26 / 26 / 28 / 29 at line lengths 88, 100,
+# 120, 160 and 200 -- the differences are structural (it joins hand-wrapped
+# comprehensions and splits long calls), not a line-length setting. The
+# options were to reformat 26+ files in a tooling pull request, or to stop
+# running a formatter this repository never adopted. The second is what the
+# hook set now does, and it is honest: nothing claims the tree is formatted.
+# Adopting it later is one command plus a `300-validate` step -- `ruff format
+# .` -- and `line-length` below is already the value it would use. The AWS
+# sibling measured 29 of 31 and made the same choice.
+
+# Matches `[tool.ruff] line-length` in the core's pyproject.toml, and the AWS
+# sibling. It is documentary here (E501 is off, see below) and is the width a
+# future `ruff format` would use.
+line-length = 100
+
+# The guards run on the interpreter `300-validate` installs
+# (`actions/setup-python` with `python-version: "3.14"`, in every job of
+# `.github/workflows/300-validate.yml`). Unlike the core, nothing here is
+# installed by a consumer on an older floor, so the target is the version that
+# actually runs.
+target-version = "py314"
+
+# `.claude`, `.agents` and `.codex` are vendored agent configuration, not this
+# repository's source; `.deployment-catalog` is workflow-owned release
+# catalogs. The same four directories the detect-secrets hook excludes in
+# `.pre-commit-config.yaml`. Markdown is excluded because ruff formats and
+# lints Python fenced blocks inside it, and the snippets in `README.md` and
+# `CHANGELOG.md` are prose.
+extend-exclude = [".claude", ".agents", ".codex", ".deployment-catalog", "*.md"]
+
+[lint]
+# Wider than ruff's default (`E4`, `E7`, `E9`, `F`): `W` adds
+# trailing-whitespace and invalid-escape-sequence checks that complement the
+# `trailing-whitespace` hook. Anything wider than `E`/`W`/`F` was measured on
+# this tree and is not green -- `UP` reports 224 findings, `S` 47, `PL` 42,
+# `RUF` 42, `N` 11, `I` 7, `SIM` 6, `B` 5, `C4` 2. Widening the set is a code
+# change, not a tooling change, so it is left to a follow-up rather than
+# smuggled into this one. Do not add a rule here without making the tree pass
+# it; a `# noqa` sprayed to keep a rule green is worse than not selecting it.
+select = ["E", "W", "F"]
+ignore = [
+    # Line length. Off for the same reason the core turns it off: a formatter
+    # is the thing that enforces width, and this repository does not run one.
+    # 156 of the ~18,400 Python lines here exceed 100 characters and the
+    # longest is 233; flagging them would be churn with no formatter to
+    # resolve it.
+    "E501",
+
+    # ---------------------------------------------------------------------
+    # The three rules below are where this file is NARROWER than the AWS
+    # sibling's, which selects `E`/`W`/`F` with only `E501` ignored. That set
+    # is green on the AWS tree and is NOT green here: ruff v0.15.10 (the pin
+    # in `.pre-commit-config.yaml`) reports exactly seven findings, in six
+    # files. Each is a code change rather than a tooling change, so each rule
+    # is turned off here and named, instead of being silenced at the call
+    # site with `# noqa` or papered over by reformatting. Fixing the seven and
+    # deleting these three entries is a follow-up -- and the point of naming
+    # them is that the follow-up is findable.
+
+    # Four findings, all unused imports in guards that deliberately re-export
+    # the shared Terraform reader:
+    #   scripts/ci/test_container_apps_private_origin.py:78  (tf_source.read)
+    #   scripts/ci/test_least_privilege_rbac.py:96           (tf_source.read)
+    #   scripts/ci/test_prereq_role_checks.py:58             (ROOT)
+    #   scripts/ci/test_workload_root_parity.py:54, :57      (module_body, read)
+    # `scripts/ci/test_terraform_source_integrity.py` has a guard
+    # (`test_the_shared_reader_is_what_every_terraform_guard_imports`) that
+    # treats importing through `test_container_apps_private_origin` as using
+    # the one reader, so these import lists are load-bearing in a way ruff
+    # cannot see. Deleting a name from one is a change to a guard's import
+    # surface and belongs in its own review, not in a tooling pull request.
+    "F401",
+
+    # One finding: scripts/ci/test_frontdoor_viewer_header_strip.py:677, an
+    # f-string with no placeholders. Trivial, but still an edit to a guard's
+    # assertion text.
+    "F541",
+
+    # One finding: scripts/ci/test_workflow_regressions.py:3562, a `\S` in a
+    # non-raw docstring. Worth fixing (it is a latent escape bug), and worth
+    # fixing where someone is reading that docstring rather than here.
+    "W605",
+]
