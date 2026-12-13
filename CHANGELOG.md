@@ -461,6 +461,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Not verified:** no teardown has been dispatched or simulated against Azure;
   there is no subscription wired to this checkout. Everything above is static
   reading plus shell executed against a mock CLI.
+- **A rollback could target the release it was launched to get away from: a
+  corrupt `latest.json` made the resolver fail open, and a pointer left by an
+  earlier rollback made its exclusion a no-op
+  ([#96](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/96),
+  mirror of
+  [AWS #136](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/136)).**
+  `scripts/ci/resolve_rollback_target.py` excludes the currently deployed
+  release by reading `.deployment-catalog/<env>/latest.json`. Two ways that
+  failed, both ending in the same place — the rollback redeploys the release
+  the operator is escaping from, finishes green having changed nothing, during
+  the incident it was called for, on prod after a human has spent a `hub`
+  approval, with the run summary reporting a clean catalog resolution.
+  - **Fail open on a corrupt pointer (the reported defect).** `load()` returns
+    `None` both for "the file is absent" and for "the file is present but
+    unreadable", and the warning was guarded by `current is not None`, so it
+    fired for exactly one of the ways the pointer can fail. A truncated, empty,
+    half-written or syntactically broken pointer — and one that parses to `{}`,
+    to `null`, or to something that is not an object — left **every** record
+    eligible and printed nothing. The newest qualifying record then won, which
+    after a successful `210` is normally the release already running.
+  - **An exclusion that excluded nothing.** `210`'s "Persist release catalog
+    entry" step has no `deploy_mode` condition and the manifest carries
+    `deploy_mode: $DEPLOY_MODE`, so a successful **rollback** also overwrites
+    `latest.json` — with a record whose run id is newer than every release in
+    the catalog. Excluding "at or above the pointer's run id" then excluded
+    nothing at all, and the second rollback of an incident resolved the
+    release the first one escaped from while reporting that it had excluded
+    the deployment running now. The running release is now identified by the
+    **images** the pointer carries: a `release` pointer is its own answer, and
+    anything else is matched to the release record carrying the same api and
+    web references (the newest, when a release was deployed twice). A record
+    that deploys those same images is never eligible either, whatever its run
+    id.
+  - **Every unknown state now refuses instead of guessing.** Absent,
+    unreadable, not an object, no usable `workflow_run_id`, or images no
+    release record carries: the resolver exits 1, names which state it hit,
+    and says why resolving anyway would be worse than stopping.
+  - **The refusal keeps rollback available, and cheap.** The resolver only runs
+    when the `previous_*` references were left empty; naming
+    `previous_api_image` and `previous_web_image` explicitly never selects a
+    target from `latest.json` and never reaches the script, so that route is
+    open at every moment. The refusal prints the newest promotion-ready
+    candidates with their commits and three pinned references, in the step log
+    and in the run summary, and says plainly that the release running now could
+    not be identified and may be among them. A mistyped reference is refused
+    loudly by `validate_image_ref`; a wrongly inferred one is not refused at
+    all.
+  - **No override flag and no dev/prod split**, deliberately. An exception is
+    how a control comes back off by accident, and a control that behaves one
+    way in dev is one the operator first meets in prod.
+  - **The exclusion is now visible where the decision is taken.** The resolver
+    writes `EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID` beside the three references,
+    and `210`'s rollback summary — written in `policy-gates`, in time for the
+    apply gate — says "excluding the release deployed now (run N)". If that id
+    is missing while the references came from the catalog, `210` refuses: a
+    catalog resolution whose exclusion cannot be shown is the state the defect
+    produced.
+  - **A `workflow_call` rollback passing only `previous_migrator_image` is now
+    refused, not silently displaced** (finding 2 of the same issue). The
+    resolver's `if:` in both `policy-gates` and `plan` tested api and web only,
+    so that call ran the resolver and `MIGRATOR_IMAGE` took the catalog's
+    migrator over the caller's, while the summary said no references were
+    supplied. All three `previous_*` references must now be empty before the
+    catalog chooses, and the half-filled call hits the existing hard error.
+    `previous_migrator_image` is declared on `workflow_call` only and is falsy
+    on `workflow_dispatch`, so the dialog's own rollback is unaffected. The
+    documentation-only mitigation added in
+    [#95](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/95)
+    is replaced by the behaviour it described.
+  - Robustness, each with its own guard: a catalog record that parses to
+    something other than an object, or whose `validation_checks` is not an
+    object, is skipped rather than taking the whole resolution down; a record
+    with no api or web reference is not a target rather than a `KeyError` at
+    the write; a reference carrying a line break is refused rather than
+    written to `$GITHUB_ENV`, where it would define variables for every later
+    step of a job holding the deployment session; a reference that is not a
+    string is coerced and refused downstream by name rather than raising; the
+    catalog glob is sorted, so two records sharing a run id resolve the same
+    way every time.
+  - Guards: `scripts/ci/test_resolve_rollback_target.py` 20 → 49 tests,
+    `RollbackDecisionPathTests` + 3. The two tests that pinned the fail-open
+    (`test_an_unreadable_latest_pointer_leaves_every_record_eligible` and
+    `test_a_latest_pointer_with_an_unreadable_run_id_excludes_nothing`) were
+    **inverted, not deleted**: the scenarios they describe are still reachable
+    and still need a guard, only the right answer changed.
+  - `resolve_rollback_target.py` is shared with the AWS appliance and stays
+    byte-identical; `210-deploy.yml`'s resolver condition is shared too. This
+    change lands in both appliances in one change set.
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#31](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/31),
   mirror of
