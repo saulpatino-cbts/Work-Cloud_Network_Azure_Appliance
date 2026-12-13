@@ -45,8 +45,13 @@ text.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import code_mask, read, terraform_files  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -74,55 +79,6 @@ CITATION_PROXIMITY_LINES = 6
 
 
 # ── Lexing ────────────────────────────────────────────────────────────────────
-def code_mask(text):
-    """True for every character that is HCL code, False inside a comment, a
-    quoted string or a heredoc. Brace matching uses this, so a `{` in a
-    comment, a string or an interpolation never opens a block."""
-    mask = [True] * len(text)
-    n = len(text)
-    i = 0
-    while i < n:
-        c = text[i]
-        if c == "#" or (c == "/" and text.startswith("//", i)):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-        elif c == "/" and text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-        elif c == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                if text[j] == "\n":
-                    break
-                j += 1
-            else:
-                j = n
-        elif c == "<" and text.startswith("<<", i):
-            marker = re.match(r"<<-?([A-Za-z_][A-Za-z0-9_]*)", text[i:])
-            if not marker:
-                i += 1
-                continue
-            end = re.search(
-                r"^\s*" + re.escape(marker.group(1)) + r"\s*$",
-                text[i:],
-                re.MULTILINE,
-            )
-            j = n if end is None else i + end.end()
-        else:
-            i += 1
-            continue
-        for k in range(i, min(j, n)):
-            mask[k] = False
-        i = max(j, i + 1)
-    return mask
-
-
 def iter_blocks(text):
     """Yield (header, body) for every `header { body }` at every depth.
 
@@ -455,8 +411,8 @@ def citation_dates(text):
 
 def tree_sources():
     return {
-        str(path.relative_to(ROOT)).replace("\\", "/"): path.read_text(encoding="utf-8")
-        for path in sorted(TERRAFORM_DIR.rglob("*.tf"))
+        str(path.relative_to(ROOT)).replace("\\", "/"): read(path)
+        for path in terraform_files(TERRAFORM_DIR)
     }
 
 
@@ -478,7 +434,7 @@ class RepositoryTests(unittest.TestCase):
     def test_the_evidence_is_cited_next_to_the_code(self):
         # assertTrue, not assertIn: assertIn would print the whole module as
         # the container and bury the message under a few hundred lines.
-        text = SECURITY_MODULE.read_text(encoding="utf-8")
+        text = read(SECURITY_MODULE)
         for url, dated in citation_dates(text).items():
             self.assertTrue(
                 dated is not None,

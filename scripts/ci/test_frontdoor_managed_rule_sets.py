@@ -98,8 +98,13 @@ tree as text.
 
 import datetime
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import read  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -250,6 +255,15 @@ MANAGED_RULE_DATA_SOURCE = re.compile(
     r'data\s+"[A-Za-z0-9_]*managed_rule[A-Za-z0-9_]*"'
 )
 
+#: Deliberately WIDER than `tf_source.terraform_files()`, which returns `.tf`
+#: alone. A rule-set identifier can be written in a `.tfvars` default or a
+#: `.tftpl` template as easily as in HCL, and this sweep has to see all of
+#: them. `.tf.json` is listed for the same reason even though
+#: `test_terraform_source_integrity.py` refuses the form outright: the two
+#: belong to different guards, and this one must not go quiet if that refusal
+#: is ever relaxed. The shared reader is still used for READING
+#: (`tf_source.read`, which normalises line endings); only discovery is local,
+#: and `test_terraform_source_integrity.py` is what makes that visible.
 TERRAFORM_SUFFIXES = (".tf", ".tf.json", ".tfvars", ".tfvars.json", ".tftpl")
 
 
@@ -474,13 +488,13 @@ class RepositoryTests(unittest.TestCase):
         files = terraform_files()
         self.assertTrue(files, f"no Terraform source found under {TERRAFORM_DIR}")
         for path in files:
-            findings = audit_type_literals(path.read_text(encoding="utf-8"))
+            findings = audit_type_literals(read(path))
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(findings, [], "\n".join(findings))
 
     def test_nothing_in_the_tree_near_misses_a_rule_set_type(self):
         for path in terraform_files():
-            findings = audit_near_misses(path.read_text(encoding="utf-8"))
+            findings = audit_near_misses(read(path))
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(findings, [], "\n".join(findings))
 
@@ -492,7 +506,7 @@ class RepositoryTests(unittest.TestCase):
         paths = workflow_files()
         self.assertTrue(paths, "no workflows found")
         for path in paths:
-            text = path.read_text(encoding="utf-8")
+            text = read(path)
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(audit_type_literals(text), [])
                 self.assertEqual(audit_near_misses(text), [])
@@ -500,7 +514,7 @@ class RepositoryTests(unittest.TestCase):
     def test_every_managed_rule_block_names_a_pair_that_can_create_a_policy(self):
         today = datetime.date.today()
         for path in terraform_files():
-            text = path.read_text(encoding="utf-8")
+            text = read(path)
             for rule_set_type, version in managed_rule_pairs(text):
                 if rule_set_type is None or version is None:
                     continue
@@ -513,7 +527,7 @@ class RepositoryTests(unittest.TestCase):
     def test_the_module_has_exactly_one_managed_rule_block(self):
         # The pair audit and the locals audit between them cover one block. A
         # second one would need its own cited entry in both.
-        pairs = managed_rule_pairs(SECURITY_MAIN.read_text(encoding="utf-8"))
+        pairs = managed_rule_pairs(read(SECURITY_MAIN))
         self.assertEqual(
             len(pairs),
             1,
@@ -522,7 +536,7 @@ class RepositoryTests(unittest.TestCase):
         )
 
     def test_the_managed_rule_block_takes_its_pair_from_the_cited_locals(self):
-        text = SECURITY_MAIN.read_text(encoding="utf-8")
+        text = read(SECURITY_MAIN)
         head = MANAGED_RULE_HEAD.search(text)
         self.assertIsNotNone(head, "the security module has no managed_rule block")
         body = _without_nested_blocks(_block_body(text, head.end() - 1))
@@ -536,7 +550,7 @@ class RepositoryTests(unittest.TestCase):
                 )
 
     def test_the_locals_block_is_the_verified_pair_and_cites_its_sources(self):
-        findings = audit_locals_citations(SECURITY_LOCALS.read_text(encoding="utf-8"))
+        findings = audit_locals_citations(read(SECURITY_LOCALS))
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_the_verified_pair_can_still_create_a_policy_today(self):
@@ -551,14 +565,14 @@ class RepositoryTests(unittest.TestCase):
     def test_the_guard_reads_the_file_that_holds_the_pair(self):
         # If the locals move, this guard must move with them rather than pass
         # over a file that no longer declares anything.
-        text = SECURITY_LOCALS.read_text(encoding="utf-8")
+        text = read(SECURITY_LOCALS)
         self.assertIn("frontdoor_default_rule_set", text)
         self.assertRegex(text, r'type\s*=\s*"')
         self.assertRegex(text, r'version\s*=\s*"')
 
     def test_the_sweep_reads_every_terraform_source_form(self):
-        read = {path.suffix for path in terraform_files()}
-        self.assertIn(".tf", read)
+        suffixes = {path.suffix for path in terraform_files()}
+        self.assertIn(".tf", suffixes)
         on_disk = {
             path.name
             for path in TERRAFORM_DIR.rglob("*")
@@ -582,8 +596,8 @@ class RepositoryTests(unittest.TestCase):
         name mentions a managed rule set appears anywhere in the tree, the
         note is no longer true and the pair must come from it.
         """
-        locals_text = SECURITY_LOCALS.read_text(encoding="utf-8")
-        tree = "".join(path.read_text(encoding="utf-8") for path in terraform_files())
+        locals_text = read(SECURITY_LOCALS)
+        tree = "".join(read(path) for path in terraform_files())
         if MANAGED_RULE_DATA_SOURCE.search(tree):
             self.assertRegex(
                 locals_text,
@@ -638,7 +652,7 @@ class RepositoryTests(unittest.TestCase):
 class GuardCatchesTheDefectTests(unittest.TestCase):
     def test_the_real_tree_is_clean(self):
         for path in terraform_files() + workflow_files():
-            text = path.read_text(encoding="utf-8")
+            text = read(path)
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(audit_type_literals(text), [])
                 self.assertEqual(audit_near_misses(text), [])
@@ -843,7 +857,7 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
 
     def test_the_locals_audit_passes_on_the_real_file(self):
         self.assertEqual(
-            audit_locals_citations(SECURITY_LOCALS.read_text(encoding="utf-8")), []
+            audit_locals_citations(read(SECURITY_LOCALS)), []
         )
 
 

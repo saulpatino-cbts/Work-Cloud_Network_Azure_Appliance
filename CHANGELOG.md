@@ -12,6 +12,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Closed three classes of Terraform mutation every path-anchored guard was blind to
+  ([#105](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/105),
+  mirroring
+  [AWS #140](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/140) /
+  [AWS PR #144](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/144)).**
+  Measured by sandbox mutation probe, not by reading: copy the tree, apply one mutation, run
+  every guard, record the exit codes. The before state of the nine Terraform guards in
+  `scripts/ci/`, each mutation `terraform fmt -check` clean and loaded by Terraform exactly as
+  written:
+  - **`override.tf` / `*_override.tf` / `*.tf.json`** — caught by exactly one guard of nine
+    (`test_container_apps_private_origin.py`, hardened for
+    [#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83)),
+    and by nothing else. An override MERGES over the block it names, so a guard that reads
+    `modules/security/main.tf` cannot see one beside it by construction.
+  - **`count = 0` / `for_each = {}`** — four of five probes walked past every guard. The one
+    that was caught (the Front Door security policy) was caught only because the private-origin
+    guard names that resource specifically. The dangerous direction is a guard asserting "this
+    protective resource IS declared" being satisfied by a declaration that instantiates nothing.
+  - **`/* */` block comments** — no hole found here. The private-origin guard's stripper was
+    already quote-, comment- and heredoc-aware (#83), and both the multi-line and the
+    single-line probes were caught.
+
+  The fix is one reader and one fail-closed refusal rather than nine patched guards:
+  - `scripts/ci/tf_source.py`, the single reader. One-pass character classification, so quote,
+    heredoc and block-comment awareness are decided together — `patterns_to_match = ["/*"]`
+    stays code and `# the /auth/* path` stays a comment, the two cases that broke an earlier
+    single-regex stripper in opposite directions. It normalises CRLF and lone CR on every read:
+    this repository has no `.gitattributes`, its files are mixed in git, and a guard with
+    hardcoded endings is green on Windows and red on `ubuntu-latest`.
+  - `scripts/ci/test_terraform_source_integrity.py`, repo-wide and fail-closed: no override or
+    `.tf.json` file anywhere, no block declared with `count = 0` / `for_each = {}`, and a
+    meta-check that any `scripts/ci/test_*.py` finding Terraform files with a glob of its own
+    instead of through the shared reader fails the build.
+  - `scripts/ci/test_terraform_guard_mutations.py`, the probe itself, now a gate. Each of its
+    thirteen cases requires the set of guards that go red to **equal** the set it names, each
+    through its own named assertion; an unmutated copy must stay green and a tree with the
+    Terraform source removed must redden every Terraform guard. Every case runs under LF and
+    under CRLF.
+  - `scripts/ci/test_tf_source.py`, 21 cases for the reader itself.
+  - Three duplicate copies of `code_mask` and one of `code_lines`/`strip_block_comments` were
+    deleted in favour of the shared reader, and every `*.tf` glob moved onto
+    `tf_source.terraform_files()`. No assertion was changed: the whole removed-line set is
+    readers, globs and `read_text` calls.
+  - **Not converted:** `strip_comments` in `test_no_secrets_on_command_lines.py` (shell `run:`
+    bodies) and `powershell_code_lines` in `test_least_privilege_rbac.py` (`.ps1` files). `//`
+    and `/*` are not comments in either language, and `#` follows different rules; teaching
+    them HCL would introduce a bug rather than remove one. They stay where they are, documented
+    as shell-only and PowerShell-only.
+  - `300-validate.yml` gains a step per new guard, and the guardrails job timeout goes 5 → 15
+    minutes: the probe builds a sandbox per case and runs every guard against it twice, which
+    is around two minutes locally and left no margin at 5.
+
+  Scope: this is a source-tree result and says nothing about deployed state; nothing here runs
+  `terraform plan`. Nothing in the core ↔ appliance contract is touched, so the core needs no
+  notification; the AWS appliance already carries the equivalent change.
 - **Confirmed the Front Door origin is unbypassable, and hardened the guard that keeps it
   that way ([#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83),
   the Azure half of

@@ -37,7 +37,12 @@ jobs:
   repository-guardrails:
     name: Repository Guardrails
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # 15, not 5. The Terraform guard mutation probe below builds a sandbox copy
+    # of the tree per case and runs every guard against it, twice (LF and
+    # CRLF). It is around two minutes locally; 5 left no margin for a slow
+    # runner, and a guardrails job cancelled on time looks exactly like a
+    # guardrails job that passed.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -102,6 +107,22 @@ jobs:
         # sandbox. Standard library only, but it shells out to git, which
         # ubuntu-latest has.
         run: python3 scripts/ci/test_terraform_toolchain_pin_mutations.py
+      - name: Terraform source integrity guard (issue #105)
+        # Repo-wide and fail-closed: no Terraform override or `.tf.json` file
+        # anywhere, no block declared with `count = 0` / `for_each = {}`, and
+        # no guard in scripts/ci/ finding Terraform files with a glob of its
+        # own instead of through scripts/ci/tf_source.py. The three shapes
+        # defeat every path-anchored guard at once, which a mutation probe
+        # measured rather than assumed.
+        run: python3 scripts/ci/test_terraform_source_integrity.py
+      - name: Shared Terraform reader regression tests (issue #105)
+        run: python3 scripts/ci/test_tf_source.py
+      - name: Terraform guard mutation probe (issue #105)
+        # One mutated copy of the tree per case, every Terraform guard run
+        # against it, under LF and CRLF. Each case requires the set of guards
+        # that go red to EQUAL the set it names. This is the slowest step in
+        # the job; see the timeout note above.
+        run: python3 scripts/ci/test_terraform_guard_mutations.py
       - name: Secrets-on-a-command-line guard (issue #62)
         # Its own step, so a failure names this guard rather than the
         # workflow suite above. It needs the same PyYAML the step before
