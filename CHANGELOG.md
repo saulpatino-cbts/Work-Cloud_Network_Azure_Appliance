@@ -12,6 +12,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Encrypted the cna-web -> cna-api hop inside the Container Apps environment
+  (AZURE ARCH-03, [#46](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/46)).**
+  The finding left one question open: what actually travels on that wire. Microsoft's current
+  documentation answers it, and the answer was the bad one — "[b]y default, peer-to-peer
+  encryption is disabled" and "traffic between container apps in the same environment uses
+  HTTP". The hop was plaintext on the environment's subnet, and `CNA_API_TOKEN` rode it as a
+  bearer token on every request. Checked 2026-12-12:
+  [peer-to-peer encryption](https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment),
+  [inter-application traffic](https://learn.microsoft.com/azure/spring-apps/migration/migrate-to-azure-container-apps-custom-domain#inter-application-traffic),
+  [communicate between container apps](https://learn.microsoft.com/azure/container-apps/connect-apps).
+  - `azurerm_container_app_environment` now sets `mutual_tls_enabled`, fed by the new
+    `container_apps_peer_to_peer_encryption_enabled` variable — defaulted `true` in the compute
+    module and stated `true` in both workload roots, the same belt-and-braces shape the
+    private-origin pair uses. In azurerm 4.81.0 that one argument sets both ARM properties the
+    feature uses, `peerAuthentication.mtls.enabled` and
+    `peerTrafficConfiguration.encryption.enabled`; the provider exposes no separate
+    `peer_traffic_configuration`.
+  - **`CNA_API_INTERNAL_URL` deliberately stays `http://<app-name>`**, now with a comment
+    saying why. The owner asked for HTTPS; the documentation says the scheme is not the
+    control. A call by *app name* is "sent directly to app B and [is] TLS encrypted" once the
+    environment setting is on, while a call to an app's *FQDN* is routed through the edge
+    ingress proxy, which terminates TLS — so `https://` alone would leave the proxy-to-app leg
+    plaintext and merely move the exposure. Microsoft additionally warns that internal HTTPS
+    makes certificate verification the caller's problem, "because the domain name might not
+    match the certificate's Common Name (CN) or Subject Alternative Name (SAN)"; nothing here
+    does that verification and nothing here can test it without a deploy.
+  - New guard `scripts/ci/test_container_apps_peer_encryption.py`, wired into `300-validate`
+    and named in `REQUIRED_GUARDS`. It reads the two facts together, because they are one
+    fact: the setting must be on for every `azurerm_container_app_environment` in the tree
+    (discovered, not listed), in every workload root and in the module default, and a
+    plaintext `CNA_API_INTERNAL_URL` declared where no such setting governs it is a finding.
+    Proven by four in-place probes, each reverted: deleting the resource argument, flipping a
+    root to `false`, flipping the module default to `false`, and dropping a probe `.tf`
+    carrying a plaintext URL into an ungoverned module — each reddened the named assertion,
+    and the restored tree is green. Five of its twelve cases are synthetic-input detection
+    tests, so the detection stays proven whatever the tree later says.
+  - **Not verified:** no plan, no apply, no Azure call. That the setting is declared is static
+    evidence; that the wire is encrypted has not been observed against a deployed environment.
+    Peer-to-peer encryption also gives authentication, not authorization — Microsoft states the
+    runtime "doesn't support authorization for access control between applications", so
+    `CNA_API_TOKEN` remains what authorizes the call. The documented cost is performance, not
+    money: it "may increase response latency and reduce maximum throughput in high-load
+    scenarios". One discrepancy left open: the azurerm provider documentation still labels
+    `mutual_tls_enabled` "public preview", while the Azure Container Apps page carries no
+    preview banner.
+- **Closed three classes of Terraform mutation every path-anchored guard was blind to
+  ([#105](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/105),
+  mirroring
+  [AWS #140](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/140) /
+  [AWS PR #144](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/144)).**
+  Measured by sandbox mutation probe, not by reading: copy the tree, apply one mutation, run
+  every guard, record the exit codes. The before state of the nine Terraform guards in
+  `scripts/ci/`, each mutation `terraform fmt -check` clean and loaded by Terraform exactly as
+  written:
+  - **`override.tf` / `*_override.tf` / `*.tf.json`** — caught by exactly one guard of nine
+    (`test_container_apps_private_origin.py`, hardened for
+    [#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83)),
+    and by nothing else. An override MERGES over the block it names, so a guard that reads
+    `modules/security/main.tf` cannot see one beside it by construction.
+  - **`count = 0` / `for_each = {}`** — four of five probes walked past every guard. The one
+    that was caught (the Front Door security policy) was caught only because the private-origin
+    guard names that resource specifically. The dangerous direction is a guard asserting "this
+    protective resource IS declared" being satisfied by a declaration that instantiates nothing.
+  - **`/* */` block comments** — no hole found here. The private-origin guard's stripper was
+    already quote-, comment- and heredoc-aware (#83), and both the multi-line and the
+    single-line probes were caught.
+
+  The fix is one reader and one fail-closed refusal rather than nine patched guards:
+  - `scripts/ci/tf_source.py`, the single reader. One-pass character classification, so quote,
+    heredoc and block-comment awareness are decided together — `patterns_to_match = ["/*"]`
+    stays code and `# the /auth/* path` stays a comment, the two cases that broke an earlier
+    single-regex stripper in opposite directions. It normalises CRLF and lone CR on every read:
+    this repository has no `.gitattributes`, its files are mixed in git, and a guard with
+    hardcoded endings is green on Windows and red on `ubuntu-latest`.
+  - `scripts/ci/test_terraform_source_integrity.py`, repo-wide and fail-closed: no override or
+    `.tf.json` file anywhere, no block declared with `count = 0` / `for_each = {}`, and a
+    meta-check that any `scripts/ci/test_*.py` finding Terraform files with a glob of its own
+    instead of through the shared reader fails the build.
+  - `scripts/ci/test_terraform_guard_mutations.py`, the probe itself, now a gate. Each of its
+    thirteen cases requires the set of guards that go red to **equal** the set it names, each
+    through its own named assertion; an unmutated copy must stay green and a tree with the
+    Terraform source removed must redden every Terraform guard. Every case runs under LF and
+    under CRLF.
+  - `scripts/ci/test_tf_source.py`, 21 cases for the reader itself.
+  - Three duplicate copies of `code_mask` and one of `code_lines`/`strip_block_comments` were
+    deleted in favour of the shared reader, and every `*.tf` glob moved onto
+    `tf_source.terraform_files()`. No assertion was changed: the whole removed-line set is
+    readers, globs and `read_text` calls.
+  - **Not converted:** `strip_comments` in `test_no_secrets_on_command_lines.py` (shell `run:`
+    bodies) and `powershell_code_lines` in `test_least_privilege_rbac.py` (`.ps1` files). `//`
+    and `/*` are not comments in either language, and `#` follows different rules; teaching
+    them HCL would introduce a bug rather than remove one. They stay where they are, documented
+    as shell-only and PowerShell-only.
+  - `300-validate.yml` gains a step per new guard, and the guardrails job timeout goes 5 → 15
+    minutes: the probe builds a sandbox per case and runs every guard against it twice, which
+    is around two minutes locally and left no margin at 5.
+
+  Scope: this is a source-tree result and says nothing about deployed state; nothing here runs
+  `terraform plan`. Nothing in the core ↔ appliance contract is touched, so the core needs no
+  notification; the AWS appliance already carries the equivalent change.
 - **Confirmed the Front Door origin is unbypassable, and hardened the guard that keeps it
   that way ([#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83),
   the Azure half of
@@ -71,7 +171,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and no request was ever refused by a live Front Door, WAF or Container Apps environment.
   This is a static read of the Terraform plus offline guards, not live proof.
 
+### Notified
+- **Sibling and core notification for [#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109).** The AWS appliance carries the
+  identical `for root in dev/platform dev/workload prod/platform prod/workload` loop in its own
+  `300-validate.yml` and the identical `scripts/ci/tf_source.py`, so the defect and the fix are
+  byte-shareable. Issues opened in both; nothing compares the three repositories, so the mirror
+  is a human job. [#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106) needed no new notification: the core raised it and
+  [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145) already tracks the sibling half.
+
 ### Fixed
+- **`300-validate` enumerated its Terraform roots while the #97 guard discovered them, so the
+  next root would have been locked and never validated
+  ([#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109)).**
+  The workflow carried `for root in dev/platform dev/workload prod/platform prod/workload`;
+  `TerraformToolchainPinTests` discovered roots from the tree instead — a directory under
+  `infra/terraform/` holding Terraform source that no other directory names as a local module
+  `source`. Two authoritative lists of the same thing, with nothing reconciling them. A new
+  `environments/<env>/<stack>` would have been **required** to carry a tracked
+  `.terraform.lock.hcl` (the guard discovers it) and **never** `fmt`-checked, `validate`d or
+  tested (the loop had not heard of it): the weaker treatment, applied silently, with the build
+  green. No current defect — the four roots that exist were all covered — which is why this is
+  recorded as the removal of a second source of truth rather than as an outage.
+  It is the shape [#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97) was about, and the shape `COSIGN_VERSION` demonstrated
+  when one of its eight pins sat a release behind inside a job's `env:` while every guard passed.
+  - Discovery now lives once, in `scripts/ci/tf_source.py` — beside the file discovery, comment
+    classifier and line-ending normalisation issue [#105](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/105) consolidated there —
+    as `terraform_source_directories()`, `local_module_directories()` and `terraform_roots()`.
+    `.tf.json` counts: Terraform loads it exactly like `.tf` and it matches no `*.tf` glob.
+  - `scripts/ci/terraform_roots.py` is how a shell reaches that one rule. It prints each root as
+    a repository-relative posix path, and `--with-tests` narrows the list to the roots carrying a
+    `*.tftest.hcl` suite. It exits 1 with nothing on stdout when discovery finds no root, because
+    a caller looping over an empty list would validate nothing and report success.
+  - `300-validate`'s validate step and its `terraform test` step both loop over that output. The
+    test step had hardcoded two paths for the same reason the validate step had hardcoded four,
+    and would have skipped a new root's tests just as quietly. The `fmt` step needs no list — it
+    is `-recursive` over the whole tree — and a new assertion holds it that way.
+  - `TerraformToolchainPinTests` no longer carries its own copy of the discovery or of
+    `strip_hcl_comments`; both now come from `tf_source`. No assertion was weakened: the local
+    stripper it replaces was strictly worse, treating an apostrophe in a comment (`# don't`) as
+    the start of a string and swallowing what followed.
+  - The new assertions **measure** coverage rather than reading intent out of the YAML. They
+    execute each step's own shell body against a `terraform` that records its arguments instead
+    of running, and require the set of `-chdir=` directories the step actually reaches to EQUAL
+    the discovered set. A second hardcoded list that happened to agree today would satisfy a
+    textual check; it does not satisfy this one, and a separate assertion refuses a root path
+    written in the workflow at all.
+  - Six cases added to `test_terraform_toolchain_pin_mutations.py`, which runs every case twice
+    over a staged sandbox. `NEW_ROOT_IS_LOCKED_BUT_NEVER_VALIDATED` reproduces the defect end to
+    end — a complete new root with its lock file, plus the pre-#109 workflow — and the guard goes
+    red through `test_300_validate_reaches_every_discovered_root`.
+    `A_NEW_ROOT_NEEDS_NO_EDIT_TO_300` is the same tree with the workflow left alone and must stay
+    green: that pair is the acceptance criterion of #109, measured rather than asserted.
+- **`FOUNDRY_RECOMMENDATION_AGENT_ID` stopped being an id
+  ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106),
+  [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228),
+  sibling [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145)).**
+  Core PR [#243](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/243) migrated `cna/ai_engine/foundry_agent_client.py` to the
+  `azure-ai-projects` 2.x Responses surface. **2.x addresses a Foundry agent by name; there is no
+  lookup that accepts an `asst_...` id.** This is a change to runtime-contract item 4 — a variable
+  the images read and this appliance's Terraform injects — so the whole chain is renamed to
+  `FOUNDRY_RECOMMENDATION_AGENT_NAME`: the repository variable, the `VAR_*` plumbing in `210`
+  (both jobs), `350` and `360`, the Terraform variable
+  `foundry_recommendation_agent_name` in both workload roots, and the container env key in both
+  `locals.tf`.
+  - **The value is now an agent *name*, not an id.** A value that is still an `asst_...` id is
+    rejected by the 2.x client, and recommendation enrichment degrades to MCP and then the
+    offline library — silently, by design. Change the repository variable's value before the
+    images carrying core #228 are deployed; renaming the variable can follow.
+  - The deprecated `FOUNDRY_RECOMMENDATION_AGENT_ID` repository variable is still read, only when
+    the new name is unset, so an appliance that has not been renamed yet still deploys and its
+    drift plan still matches what `210` applied. `210` emits a `::warning::` when it falls back.
+    Core keeps accepting the old env key as an alias, so only the new key is injected.
+  - Not renamed: `architecture-blueprint/`. It is a point-in-time snapshot (a generator, its
+    `.drawio` output and its data files), no CI gate reads it, and regenerating a diagram is a
+    separate, change-controlled operation. Its `FOUNDRY_RECOMMENDATION_AGENT_ID` mentions are
+    therefore stale until it is next regenerated.
+  - **Not verified:** neither repository has a live Microsoft Foundry project, so nothing here
+    proves a 2.x call succeeds. What is proven is that the appliance injects the current key and
+    that the old repository variable still reaches Terraform.
+
 - **The assessment scanner was granted Reader only, so three gateway BGP lookups could never
   succeed, with no way to opt in and nothing saying what the client lost
   ([#103](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/103),
@@ -134,6 +312,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **No core change is needed.** The core already treats gateway BGP depth as an optional
   capability and degrades; its documentation of the gap is why this was findable. AWS is
   unaffected — this is Azure RBAC grammar, and the AWS appliance grants no Azure role.
+- **One Terraform-toolchain defence shipped without a mutation case
+  ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97)
+  follow-up to [#107](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/107)).**
+  `TerraformToolchainPinTests.test_claude_md_names_the_single_source_of_truth` was the one
+  assertion in that class with nothing proving it refuses anything, because the case was
+  written after #107 was merged. `CLAUDE_MD_STOPS_NAMING_THE_SOURCE_OF_TRUTH` rewrites the
+  convention out of `CLAUDE.md` while every mechanism stays intact, which is precisely the
+  shape the cosign pin took: the sentence described two places while eight files carried the
+  literal. The harness now holds **33** cases, and removing any one of the class's **14**
+  assertions moves exactly its own cases and no others — checked by deleting each in turn.
+
+- **The Terraform toolchain was unpinned: `setup-terraform` installed `latest`, and no
+  root carried a provider lock file
+  ([#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97),
+  the Azure half of
+  [AWS #138](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/138)).**
+  `hashicorp/setup-terraform` installs `latest` when `terraform_version` is omitted, and it
+  was omitted at all seven uses (`000`, `210` ×3, `300`, `350`, `360`). The action's SHA pin,
+  which this repository does carry, pins the *installer* and not what it installs. With no
+  `.terraform.lock.hcl` at any root, `terraform init` also re-resolved providers against the
+  registry on every run. Two runs of the same commit could therefore use a different Terraform
+  minor and a different provider build, so a plan reviewed on Monday was not evidence about an
+  apply on Friday. (Not the classic break: `210` carries no saved plan between its plan and
+  apply jobs — it re-plans after approval — and the repository has no workflow artifacts at all.)
+  - The CLI version is now declared **once**, in the new composite action
+    `.github/actions/setup-terraform/action.yml` (Terraform **1.17.3**, matching the toolchain
+    this programme's work is done on). All seven call sites became
+    `uses: ./.github/actions/setup-terraform` and pass no `with:`, so there is one literal to
+    bump rather than seven to keep equal — the failure mode `COSIGN_VERSION` demonstrated when
+    a pin hid in a job's `env:` and drifted a release behind while every guard stayed green.
+  - `.terraform.lock.hcl` is now tracked at each of the four roots
+    (`environments/{dev,prod}/{platform,workload}`), generated with
+    `terraform providers lock -platform=linux_amd64 -platform=windows_amd64` so both the
+    GitHub-hosted runner and the development machine can verify every package.
+  - **Removed `infra/terraform/modules/ai/.terraform.lock.hcl`**, the repository's only tracked
+    lock file before this change. Terraform honours a lock file only at the ROOT it runs in, so
+    that file pinned nothing while reading like protection — worse than having none. The
+    providers it named (`azapi`, `azurerm`, `time`) are now locked where Terraform will actually
+    read them, in the two workload roots that call the module.
+  - `required_version` is left at `>= 1.9.0, < 2.0.0`. An exact CI pin beside a permissive
+    range is deliberate: the range is a floor for anyone running Terraform locally or from
+    another appliance checkout, while the composite action decides what CI runs. Narrowing it
+    to one patch would break every local run on a different 1.x for no gain CI does not already
+    have, and the guard asserts the CI pin satisfies every declared range.
+  - Guarded by `TerraformToolchainPinTests` in `scripts/ci/test_workflow_regressions.py` and the
+    new `scripts/ci/test_terraform_toolchain_pin_mutations.py` (32 mutation cases, 3 of which
+    require the guard to stay quiet). The guard **discovers** roots from the tree — a directory
+    with Terraform files that nothing calls as a local module — rather than listing paths, so a
+    new `environments/<env>/<stack>` or a `.tf.json` root is covered the day it lands.
 
 - **`320-publish-portal`'s environment choice had no default and described a
   routing it does not perform

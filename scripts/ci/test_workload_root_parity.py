@@ -51,10 +51,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_container_apps_private_origin import (  # noqa: E402
     argument_values,
     block_body,
-    code_lines,
     module_body,
     workload_mains,
 )
+from tf_source import code_lines, read  # noqa: E402
 
 # Module arguments whose absence or divergence means a resource is not created at all.
 # flag -> module block it belongs to. Keep this list short and specific; see the module

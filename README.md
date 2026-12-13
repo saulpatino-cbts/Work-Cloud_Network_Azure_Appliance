@@ -179,6 +179,47 @@ post-deploy health check cannot quietly come to depend on the route this design 
 
 [ca-networking]: https://learn.microsoft.com/azure/container-apps/networking#public-network-access
 
+### Traffic *inside* the environment
+
+Front Door protects the way in. It says nothing about the hop that happens next: cna-web
+calls cna-api at `http://<prefix>-ca-api`, and presents `CNA_API_TOKEN` as a bearer token on
+every request. Microsoft is explicit about what that hop carries by default —
+"traffic between container apps in the same environment uses HTTP", and
+"[b]y default, peer-to-peer encryption is disabled" ([peer-to-peer encryption][ca-p2p]).
+So until AZURE ARCH-03 (issue #46) the hop was plaintext on the environment's subnet, with a
+credential on it.
+
+- The environment now has **peer-to-peer TLS encryption** on
+  (`container_apps_peer_to_peer_encryption_enabled = true`, stated in every workload root and
+  defaulted on in the compute module). Azure encrypts every leg inside the environment with a
+  private certificate it manages and rotates itself.
+- **The `http://` in `CNA_API_INTERNAL_URL` is correct and deliberate, not an oversight.** It
+  is the scheme the application speaks to its local proxy, not what travels on the wire. A
+  call by *app name* is "sent directly to app B and [is] TLS encrypted" once the setting is
+  on, and Microsoft's guidance is that the application "usually doesn't need to care whether
+  the traffic is encrypted".
+- **Writing `https://` instead would be worse, not better.** A call to an app's *FQDN* is
+  first routed to the edge ingress proxy, which terminates TLS — so without the environment
+  setting the proxy-to-app leg stays plaintext and the scheme change only moves the
+  plaintext. Microsoft also warns that internal HTTPS makes certificate verification the
+  caller's problem, "because the domain name might not match the certificate's Common Name
+  (CN) or Subject Alternative Name (SAN)". Nothing here does that verification.
+- `scripts/ci/test_container_apps_peer_encryption.py` fails the build if the setting drifts —
+  on **any** `azurerm_container_app_environment` in the tree, in any workload root, or in the
+  compute module's default — and if a plaintext `CNA_API_INTERNAL_URL` is declared anywhere no
+  such setting governs. The two facts are read together, because a plaintext URL is only safe
+  while the encryption is on.
+- **What this does not give you.** Peer-to-peer encryption authenticates the apps in the
+  environment, but Microsoft states the runtime "doesn't support authorization for access
+  control between applications". `CNA_API_TOKEN` is still what authorizes the call, and
+  anything else running in the environment can still reach cna-api. The tradeoff is
+  performance: enabling it "may increase response latency and reduce maximum throughput in
+  high-load scenarios". There is no separate charge.
+- **Static evidence only.** That the setting is declared is checked here. That the wire is
+  encrypted has not been observed against a deployed environment.
+
+[ca-p2p]: https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment
+
 ---
 
 ## Operating the appliance
@@ -590,7 +631,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT`, `AZURE_TARGET_SUBSCRIPTION_NAME` | Client state backend, region and optional subscription-name check |
 | Variable | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL`, `KEY_VAULT_NAME`, `APPLICATION_INSIGHTS_NAME`, `FRONTDOOR_CERTIFICATE_NAME`, `AZURE_SHARED_PRINCIPAL_OBJECT_ID` | Environment wiring (several are written back by Terraform). `ALZ_DIAGNOSTICS_MANAGE` is **advisory only**: it changes what 210's ALZ detection step reports and nothing else — Terraform's diagnostics are governed by `manage_diagnostic_settings`, which defaults false and is only turned on by exporting `TF_VAR_manage_diagnostic_settings=true` on a root's plan and apply steps. |
-| Variable | `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_RECOMMENDATION_AGENT_ID`, `CNA_AZURE_MCP_ENDPOINT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_DRAWIO_MCP_URL` | Optional AI / MCP integrations |
+| Variable | `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_RECOMMENDATION_AGENT_NAME`, `CNA_AZURE_MCP_ENDPOINT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_DRAWIO_MCP_URL` | Optional AI / MCP integrations. `FOUNDRY_RECOMMENDATION_AGENT_NAME` is the agent's **name** in the Microsoft Foundry portal, not an `asst_...` id: the core's `azure-ai-projects` 2.x client has no lookup that accepts an id ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106), [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228)). The old `FOUNDRY_RECOMMENDATION_AGENT_ID` is still read when the new name is unset, so a deploy that has not been renamed yet still works — provided its value is already a name. |
 | Variable | `CNA_AI_ENGINE_DEFAULT` | Tie-break engine when both BYO keys exist (`anthropic` \| `openai`); ignored in `saas` |
 | Variable | `CNA_BYO_AI_PROVIDERS`, `FOUNDRY_LOCATION`, `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` | Approved public BYO providers or client Foundry region/names; see client checklist |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address Azure Monitor alerts are sent to. Unset, the action group is still created and every alert still points at it — the alerts fire and are visible in Azure Monitor, nobody is emailed. Set, `210` and both drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform adds it as an email receiver; unlike AWS SNS there is no confirmation step, so delivery starts at the first apply. Use a monitored role or distribution address, never an individual's: the value appears in CI logs and in the plan |

@@ -67,8 +67,18 @@ Standard library only: CI runs this with a bare `python3`.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import (  # noqa: E402
+    code_lines,
+    read,
+    terraform_files,
+    terraform_files_in,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM = ROOT / "infra" / "terraform"
@@ -81,9 +91,6 @@ SCRIPTS = ROOT / "scripts"
 
 # `name = value` in HCL, ignoring alignment padding and trailing comments.
 _ARGUMENT = r"^\s*{name}\s*=\s*(?P<value>\"[^\"]*\"|true|false)\s*(?:#.*)?$"
-
-# `<<EOT`, `<<-EOT`, `<<~EOT`: everything up to a line holding only the tag is free text.
-_HEREDOC = re.compile(r"<<[-~]?(?P<tag>[A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
 def workload_mains():
@@ -105,7 +112,7 @@ def workload_mains():
     return type is a contract between the two guards.
     """
     found = []
-    for path in sorted(TERRAFORM.glob("environments/**/*.tf")):
+    for path in terraform_files(TERRAFORM / "environments"):
         if block_body(code_lines(path), r"^\s*module\s+\"compute\"\s*\{") is not None:
             found.append(path)
     return found
@@ -122,96 +129,13 @@ def workload_roots():
 
 def root_module_body(root, module_name):
     """The body of `module "<module_name>"` among every `.tf` in the root directory `root`."""
-    for path in sorted(root.glob("*.tf")):
+    for path in terraform_files_in(root):
         body = block_body(
             code_lines(path), r"^\s*module\s+\"%s\"\s*\{" % re.escape(module_name)
         )
         if body is not None:
             return body
     raise AssertionError("module %r is not declared in %s" % (module_name, root))
-
-
-def strip_block_comments(line, in_block_comment):
-    """Remove `/* ... */` from `line`, honouring double-quoted strings.
-
-    Quote and comment awareness are not decoration. `patterns_to_match = ["/*"]` — the
-    argument that makes the WAF cover every path — contains the two characters that open a
-    block comment, and so does a prose comment mentioning a path such as "/auth/*". Both
-    appear in modules/security/main.tf, and a naive scrubber deletes the rest of the file
-    from either one.
-
-    Returns the scrubbed line and whether a block comment is still open.
-    """
-    out = []
-    index = 0
-    in_string = False
-    length = len(line)
-    while index < length:
-        character = line[index]
-        if in_block_comment:
-            if line.startswith("*/", index):
-                in_block_comment = False
-                index += 2
-                continue
-            index += 1
-            continue
-        if in_string:
-            out.append(character)
-            if character == "\\" and index + 1 < length:
-                out.append(line[index + 1])
-                index += 2
-                continue
-            if character == '"':
-                in_string = False
-            index += 1
-            continue
-        if character == '"':
-            in_string = True
-            out.append(character)
-            index += 1
-            continue
-        if character == "#" or line.startswith("//", index):
-            # A line comment outside a string ends the line. This must run BEFORE the
-            # block-comment test: a prose comment mentioning a URL path such as
-            # "/auth/*" contains the two characters that open a block comment, and
-            # treating it as one swallows the rest of the file.
-            break
-        if line.startswith("/*", index):
-            in_block_comment = True
-            index += 2
-            continue
-        out.append(character)
-        index += 1
-    return "".join(out), in_block_comment
-
-
-def code_lines(path):
-    """`path` with heredoc bodies, block comments and whole-line comments removed.
-
-    `/* ... */` matters as much as the other two: a commented-out copy of a required line
-    satisfies a "this text must be present" assertion while the line that actually takes
-    effect, two lines below, says something else.
-    """
-    lines = []
-    tag = None
-    in_block_comment = False
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if tag is not None:
-            if line.strip() == tag:
-                tag = None
-            continue
-        line, in_block_comment = strip_block_comments(line, in_block_comment)
-        if not line.strip():
-            continue
-        stripped = line.lstrip()
-        if stripped.startswith("#") or stripped.startswith("//"):
-            continue
-        opening = _HEREDOC.search(line)
-        if opening is not None:
-            tag = opening.group("tag")
-            continue
-        lines.append(line)
-    return lines
 
 
 def block_body(lines, header):
@@ -299,11 +223,6 @@ def shell_logical_lines(text):
             continue
         folded.append(line)
     return folded
-
-
-def terraform_files():
-    """Every `.tf` file under infra/terraform/, discovered rather than listed."""
-    return sorted(TERRAFORM.rglob("*.tf"))
 
 
 def all_block_bodies(lines, header):

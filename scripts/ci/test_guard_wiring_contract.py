@@ -94,6 +94,7 @@ PRIVATE_ORIGIN_GUARD = "test_container_apps_private_origin.py"
 #: one only when the finding it covers is genuinely gone.
 REQUIRED_GUARDS = (
     PRIVATE_ORIGIN_GUARD,
+    "test_container_apps_peer_encryption.py",
     "test_no_secrets_on_command_lines.py",
     "test_refuse_destructive_plan.py",
     "test_frontdoor_managed_rule_sets.py",
@@ -105,6 +106,7 @@ REQUIRED_GUARDS = (
     "test_least_privilege_rbac.py",
     "test_workload_root_parity.py",
     "test_workflow_regressions.py",
+    "test_terraform_toolchain_pin_mutations.py",
     "test_verify_image_signature.sh",
     "test_validate_client_config.sh",
     "test_runner_firewall_window.sh",

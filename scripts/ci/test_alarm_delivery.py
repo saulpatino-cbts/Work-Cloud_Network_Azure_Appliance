@@ -85,8 +85,18 @@ Python standard library only; no Terraform, no cloud, no init.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import (  # noqa: E402
+    code_mask,
+    read,
+    terraform_files,
+    terraform_files_in,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -211,50 +221,6 @@ class CannotResolve(Exception):
 # ─── Lexing: HCL as text, with comments, strings and heredocs masked out ─────
 
 
-def code_mask(text):
-    """True for every character that is HCL code, False inside a comment, a
-    quoted string or a heredoc, so a brace in any of those never opens a block."""
-    mask = [True] * len(text)
-    n = len(text)
-    i = 0
-    while i < n:
-        c = text[i]
-        if c == "#" or (c == "/" and text.startswith("//", i)):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-        elif c == "/" and text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-        elif c == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                if text[j] == "\n":
-                    break
-                j += 1
-        elif text.startswith("<<", i):
-            opener = re.match(r"<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\n", text[i:])
-            if not opener:
-                i += 1
-                continue
-            closer = re.search(
-                r"\n[ \t]*" + re.escape(opener.group(1)) + r"[ \t]*(\n|$)", text[i:]
-            )
-            j = i + (closer.end() if closer else n - i)
-        else:
-            i += 1
-            continue
-        for k in range(i, min(j, n)):
-            mask[k] = False
-        i = max(j, i + 1)
-    return mask
-
-
 def _matching_brace(text, mask, open_index, opener="{", closer="}"):
     depth = 0
     for i in range(open_index, len(text)):
@@ -371,15 +337,7 @@ def documents(directory):
     """Every .tf file in one directory, concatenated (locals, variables and
     resources of a module or root are visible to each other)."""
     return "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(directory.glob("*.tf"))
-        if ".terraform" not in path.parts
-    )
-
-
-def terraform_files():
-    return sorted(
-        path for path in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in path.parts
+        read(path) for path in terraform_files_in(directory)
     )
 
 
@@ -1050,7 +1008,7 @@ def workflow_findings(name, expected_paths):
     path = WORKFLOWS / name
     if not path.exists():
         return [f"{name}: missing"]
-    return workflow_text_findings(name, path.read_text(encoding="utf-8"), expected_paths)
+    return workflow_text_findings(name, read(path), expected_paths)
 
 
 # ─── Tests over the real tree ────────────────────────────────────────────────
@@ -1058,11 +1016,11 @@ def workflow_findings(name, expected_paths):
 
 class RepositoryTests(unittest.TestCase):
     def test_no_alert_anywhere_can_notify_nobody(self):
-        files = terraform_files()
+        files = terraform_files(TERRAFORM_DIR)
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")
         checked = 0
         for path in files:
-            text = path.read_text(encoding="utf-8")
+            text = read(path)
             if not resources(text, {ALERT_TYPE}):
                 continue
             checked += 1
@@ -1119,8 +1077,8 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(default, '""')
 
     def test_no_alert_carries_a_literal_address(self):
-        for path in terraform_files():
-            text = path.read_text(encoding="utf-8")
+        for path in terraform_files(TERRAFORM_DIR):
+            text = read(path)
             mask = code_mask(text)
             for match in re.finditer(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
                 if mask[match.start()]:

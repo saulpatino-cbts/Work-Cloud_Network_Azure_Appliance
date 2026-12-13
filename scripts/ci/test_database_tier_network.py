@@ -91,8 +91,13 @@ Python standard library only; no Terraform, no cloud, no init.
 """
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import code_mask, read, terraform_files_in  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -194,50 +199,6 @@ class CannotResolve(Exception):
 # ─── Lexing: HCL as text, with comments, strings and heredocs masked out ─────
 
 
-def code_mask(text):
-    """True for every character that is HCL code, False inside a comment, a
-    quoted string or a heredoc, so a brace in any of those never opens a block."""
-    mask = [True] * len(text)
-    n = len(text)
-    i = 0
-    while i < n:
-        c = text[i]
-        if c == "#" or (c == "/" and text.startswith("//", i)):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-        elif c == "/" and text.startswith("/*", i):
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
-        elif c == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                if text[j] == "\n":
-                    break
-                j += 1
-        elif text.startswith("<<", i):
-            opener = re.match(r"<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\n", text[i:])
-            if not opener:
-                i += 1
-                continue
-            closer = re.search(
-                r"\n[ \t]*" + re.escape(opener.group(1)) + r"[ \t]*(\n|$)", text[i:]
-            )
-            j = i + (closer.end() if closer else n - i)
-        else:
-            i += 1
-            continue
-        for k in range(i, min(j, n)):
-            mask[k] = False
-        i = max(j, i + 1)
-    return mask
-
-
 def _matching_brace(text, mask, open_index, opener="{", closer="}"):
     depth = 0
     for i in range(open_index, len(text)):
@@ -295,9 +256,7 @@ def attribute_expression(body, attribute):
 
 def documents(directory):
     return "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(directory.glob("*.tf"))
-        if ".terraform" not in path.parts
+        read(path) for path in terraform_files_in(directory)
     )
 
 
