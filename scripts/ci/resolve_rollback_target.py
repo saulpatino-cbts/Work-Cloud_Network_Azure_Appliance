@@ -59,13 +59,16 @@ catalog resolution. An exclusion that cannot be performed is not reported as
 performed.
 
 Refusing does not take rollback away from the operator. This script runs only
-when BOTH previous_api_image and previous_web_image were left empty — that is,
-when the operator asked the catalog to choose. Naming the two references
-explicitly never reaches this script and never selects a target from
-`latest.json`, so that route stays open at every moment, and the refusal below
-prints the candidate references so re-dispatching is a copy and paste rather
-than a transcription from memory. A mistyped reference is refused loudly by
-validate_image_ref in 210; a wrongly inferred one is not refused at all.
+when EVERY previous_* reference was left empty — previous_api_image,
+previous_web_image and previous_migrator_image alike — that is, when the
+operator asked the catalog to choose. The migrator joined that condition in
+AWS #136 / AZURE #96: a workflow_call passing it on its own is refused rather
+than silently displaced. Naming the references explicitly never reaches this
+script and never selects a target from `latest.json`, so that route stays open
+at every moment, and the refusal below prints the candidate references so
+re-dispatching is a copy and paste rather than a transcription from memory. A
+mistyped reference is refused loudly by validate_image_ref in 210; a wrongly
+inferred one is not refused at all.
 
 There is deliberately no override flag and no dev/prod split. An exception is
 how a control comes back off by accident, and a control that behaves one way in
