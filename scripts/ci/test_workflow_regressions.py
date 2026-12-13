@@ -3551,7 +3551,7 @@ def _stub_directory(directory, record):
 
 
 def terraform_calls_of_step(step):
-    """Every `terraform` argument list the step's shell body really makes.
+    r"""Every `terraform` argument list the step's shell body really makes.
 
     Executes the body, so a root list built by a command, a glob, a variable or
     a here-string is measured the same way a literal one is.

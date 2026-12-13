@@ -51,10 +51,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_container_apps_private_origin import (  # noqa: E402
     argument_values,
     block_body,
-    module_body,
+    # Not called here, bound for the loud-failure reason in the comment above.
+    module_body,  # noqa: F401
     workload_mains,
 )
-from tf_source import code_lines, read  # noqa: E402
+# Same again for `read`, which this guard does not call.
+from tf_source import code_lines, read  # noqa: E402,F401
 
 # Module arguments whose absence or divergence means a resource is not created at all.
 # flag -> module block it belongs to. Keep this list short and specific; see the module

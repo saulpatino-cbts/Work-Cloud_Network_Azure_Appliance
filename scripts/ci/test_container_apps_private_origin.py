@@ -75,7 +75,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tf_source import (  # noqa: E402
     code_lines,
-    read,
+    # `read` is not called here. It is bound anyway because this module is how
+    # the sibling guards reach the one reader, so the whole surface of
+    # `tf_source` is named in one place: a rename there then fails loudly at
+    # import, instead of silently narrowing a guard. Not an export ruff can see.
+    read,  # noqa: F401
     terraform_files,
     terraform_files_in,
 )
