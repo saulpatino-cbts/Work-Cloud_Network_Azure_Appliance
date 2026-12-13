@@ -124,6 +124,15 @@ variable "container_apps_peer_to_peer_encryption_enabled" {
     `peerAuthentication.mtls.enabled` and `peerTrafficConfiguration.encryption.enabled`.
     The guard scripts/ci/test_container_apps_peer_encryption.py fails the build if this
     drifts while the internal URL is still plaintext-spelled.
+
+    WRITE-ONLY FROM TERRAFORM'S POINT OF VIEW (AZURE #114). The provider's Read function
+    refreshes only `peerAuthentication.mtls.enabled`; it never reads
+    `peerTrafficConfiguration.encryption.enabled` back. If peer-to-peer encryption is
+    turned off out of band, state still says true and `terraform plan` reports NO DRIFT.
+    A clean plan is therefore not evidence that the hop is encrypted. The only live check
+    is the post-deploy step in 210-deploy.yml, whose verdict the verify job's evaluator
+    requires before it will call a release healthy. See the note in providers.tf for when
+    an azurerm bump makes that workaround unnecessary.
   EOT
   type        = bool
   default     = true

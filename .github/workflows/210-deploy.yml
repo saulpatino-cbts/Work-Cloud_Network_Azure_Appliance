@@ -2175,6 +2175,51 @@ jobs:
           NEXTAUTH_URL: ${{ steps.export.outputs.nextauth_url }}
         run: python3 ${{ github.workspace }}/scripts/ci/update_apply_evidence.py
 
+      # AZURE #114. `mutual_tls_enabled = true` writes BOTH ARM properties the feature
+      # uses, but azurerm v4.81.0 reads only `peerAuthentication.mtls.enabled` back into
+      # state. `peerTrafficConfiguration.encryption.enabled` — the one that actually
+      # encrypts the cna-web -> cna-api hop — is never refreshed, so if it is turned off
+      # out of band (portal, `az containerapp env update`, a policy remediation, a support
+      # action) `terraform plan` reports no drift and the static guard
+      # scripts/ci/test_container_apps_peer_encryption.py stays green. This is the only
+      # place the live property is ever looked at. Like the AI Foundry path check above it
+      # never fails the apply itself — the evidence is the verdict, and the verify job's
+      # evaluator refuses to call the deployment healthy while the check is not `passed`.
+      # Reading it needs no permission the deploy identity does not already hold: it has
+      # `Container Apps ManagedEnvironments Contributor` on the workload resource group,
+      # and this job already calls `az containerapp env list` and `az containerapp show`
+      # there. An empty answer is NOT a pass — see record_peer_encryption_evidence.py.
+      - name: Verify peer-to-peer encryption on the live environment
+        id: peer_encryption
+        env:
+          MANIFEST_PATH: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/deployment-manifest.json
+          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
+          CONTAINER_APP_ENVIRONMENT_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
+        run: |
+          RG="${RESOURCE_GROUP_NAME}"
+          # The environment NAME is the last segment of the resource ID exported above;
+          # neither is reconstructed from naming conventions.
+          CAE_NAME="${CONTAINER_APP_ENVIRONMENT_ID##*/}"
+          RAW=""
+          EXIT=0
+          if [ -z "$RG" ] || [ -z "$CAE_NAME" ]; then
+            # No target to read. Deliberately left as a non-zero read status so the
+            # recorder reports `unreadable` rather than silently passing.
+            EXIT=2
+            echo "::warning::No resource group or Container Apps environment id was exported; the live peer-to-peer encryption property cannot be read."
+          else
+            # stderr is deliberately NOT silenced: when the read fails, the reason is
+            # the only thing that distinguishes a permissions problem from an az CLI
+            # whose API version does not surface the property at all.
+            RAW=$(az containerapp env show -n "$CAE_NAME" -g "$RG" \
+              --query "properties.peerTrafficConfiguration.encryption.enabled" \
+              -o tsv) || EXIT=$?
+          fi
+          PEER_ENCRYPTION_RAW="$RAW" \
+          PEER_ENCRYPTION_QUERY_EXIT="$EXIT" \
+          PEER_ENCRYPTION_TARGET="${CAE_NAME:-unknown} in ${RG:-unknown}" \
+            python3 "$GITHUB_WORKSPACE/scripts/ci/record_peer_encryption_evidence.py"
+
       - name: Upload staged manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
