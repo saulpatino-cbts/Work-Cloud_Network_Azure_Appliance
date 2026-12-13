@@ -8,12 +8,16 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -1663,7 +1667,7 @@ class RetiredWorkerTests(unittest.TestCase):
         # Azure needs no `removed` block: nothing the worker owned is a protected
         # type, so its Container App and role assignments are destroyed normally.
         # Comment lines may still explain the retirement.
-        files = [path for path in sorted(TERRAFORM.rglob("*.tf")) if ".terraform" not in path.parts]
+        files = tf_source.terraform_files(TERRAFORM)
         self.assertTrue(files)
         for path in files:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):

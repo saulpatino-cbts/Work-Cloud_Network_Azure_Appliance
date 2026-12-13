@@ -92,8 +92,8 @@ from test_container_apps_private_origin import (  # noqa: E402
     ROOT,
     TERRAFORM,
     block_body,
-    code_lines,
 )
+from tf_source import code_lines, read, terraform_files  # noqa: E402
 
 BOOTSTRAP = ROOT / "scripts" / "Initialize-CnaGitHubSecrets.ps1"
 DISCOVERY = ROOT / "scripts" / "New-CnaAssessmentServicePrincipal.ps1"
@@ -199,10 +199,6 @@ _STRING_ARGUMENT = r'^\s*{name}\s*=\s*"(?P<value>[^"]*)"\s*(?:#.*)?$'
 _ANY_ARGUMENT = r"^\s*{name}\s*="
 
 _GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def terraform_files():
-    return sorted(TERRAFORM.rglob("*.tf"))
 
 
 def role_assignment_blocks(path):

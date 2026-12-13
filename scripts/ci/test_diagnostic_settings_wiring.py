@@ -56,8 +56,8 @@ from test_container_apps_private_origin import (  # noqa: E402
     TERRAFORM,
     WORKFLOWS,
     block_body,
-    code_lines,
 )
+from tf_source import code_lines, read, terraform_files  # noqa: E402
 
 FLAG = "manage_diagnostic_settings"
 TF_VAR = "TF_VAR_manage_diagnostic_settings"
@@ -73,10 +73,6 @@ _JOB_HEADER = re.compile(r"^\s{2}(?P<job>[A-Za-z0-9_-]+)\s*:\s*$")
 _NEEDS_OUTPUT = re.compile(
     r"needs\.(?P<job>[A-Za-z0-9_-]+)\.outputs\.%s\b" % re.escape(FLAG)
 )
-
-
-def terraform_files(directory):
-    return sorted(directory.rglob("*.tf"))
 
 
 def module_directories():
@@ -259,7 +255,7 @@ class WorkflowWiringTests(unittest.TestCase):
         # workflow B.
         orphans = []
         for path in self.workflows:
-            text = path.read_text(encoding="utf-8")
+            text = read(path)
             consumed = {match.group("job") for match in _NEEDS_OUTPUT.finditer(text)}
             job = None
             in_outputs = False
@@ -293,7 +289,7 @@ class WorkflowWiringTests(unittest.TestCase):
             path.name
             for path in self.workflows
             if re.search(
-                r"^\s*%s\s*:" % re.escape(TF_VAR), path.read_text(encoding="utf-8"), re.MULTILINE
+                r"^\s*%s\s*:" % re.escape(TF_VAR), read(path), re.MULTILINE
             )
         ]
         # No skipTest. An export appearing is a reason to *re-read* this assertion, not a
@@ -307,7 +303,7 @@ class WorkflowWiringTests(unittest.TestCase):
             "rather than left to pass. Re-read it against the new wiring (issue #85)."
             % (TF_VAR, exports, OVERRIDE_VARIABLE),
         )
-        searched = sorted(TERRAFORM.rglob("*.tf")) + self.workflows + [
+        searched = terraform_files(TERRAFORM) + self.workflows + [
             ROOT / "scripts" / "ci" / "detect_alz_diagnostic_policies.sh",
             ROOT / "README.md",
             ROOT / "CLAUDE.md",
@@ -354,7 +350,7 @@ class WorkflowWiringTests(unittest.TestCase):
         offenders = []
         for path in searched:
             for number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), start=1
+                read(path).splitlines(), start=1
             ):
                 if OVERRIDE_VARIABLE not in line:
                     continue

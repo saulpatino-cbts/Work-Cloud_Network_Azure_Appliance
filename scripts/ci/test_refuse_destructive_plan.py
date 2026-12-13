@@ -61,6 +61,9 @@ import subprocess
 import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tf_source import read, terraform_files  # noqa: E402
 
 GUARD = Path(__file__).with_name("refuse_destructive_plan.py")
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,10 +88,8 @@ REMOVED_BLOCK = re.compile(r"(?m)^[ \t]*removed[ \t]*\{")
 def _terraform_sources(directory=TERRAFORM_DIR):
     """Every .tf file in the tree, as {relative path: text}."""
     return {
-        str(path.relative_to(ROOT)).replace("\\", "/"): path.read_text(
-            encoding="utf-8"
-        )
-        for path in sorted(directory.rglob("*.tf"))
+        str(path.relative_to(ROOT)).replace("\\", "/"): read(path)
+        for path in terraform_files(directory)
     }
 
 
