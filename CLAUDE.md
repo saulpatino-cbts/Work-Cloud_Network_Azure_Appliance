@@ -150,9 +150,14 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   at the root holds the ruff settings (it is not a `pyproject.toml`: nothing
   here is a Python distribution); widening `select` there is a code change,
   not a tooling change, because the tree must pass what it selects and a
-  sprayed `# noqa` is worse than an unselected rule — which is why `F401`,
-  `F541` and `W605` are ignored there with their seven findings named, a
-  narrowing the AWS sibling did not need. `300-validate`'s `ruff` job runs
+  sprayed `# noqa` is worse than an unselected rule. `F401`, `F541` and `W605`
+  were ignored there between AZURE #111 and AZURE #121, a narrowing the AWS
+  sibling did not need; their seven findings in six files are fixed, so
+  `select = ["E", "W", "F"]` and `ignore = ["E501"]` are now byte-identical to
+  the sibling's. **Keep them identical.** A finding only this tree produces is
+  fixed here, not ignored here — ignoring it makes the two appliances enforce
+  different Python standards, which is the divergence the mirror exists to
+  prevent. `300-validate`'s `ruff` job runs
   `pre-commit run ruff --all-files`, not its own `pip install ruff==…`, so the
   hook's `rev:` stays the one pin. There is deliberately **no formatter**: no
   configuration makes `ruff format` a no-op on code that was never formatted,

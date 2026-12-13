@@ -93,7 +93,10 @@ from test_container_apps_private_origin import (  # noqa: E402
     TERRAFORM,
     block_body,
 )
-from tf_source import code_lines, read, terraform_files  # noqa: E402
+# `read` is not called here; it is bound for the reason given in
+# test_container_apps_private_origin.py -- the reader's surface is named whole
+# so a rename in tf_source.py fails at import. Hence F401 on this line too.
+from tf_source import code_lines, read, terraform_files  # noqa: E402,F401
 
 BOOTSTRAP = ROOT / "scripts" / "Initialize-CnaGitHubSecrets.ps1"
 DISCOVERY = ROOT / "scripts" / "New-CnaAssessmentServicePrincipal.ps1"

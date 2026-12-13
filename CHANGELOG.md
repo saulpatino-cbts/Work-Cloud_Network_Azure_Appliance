@@ -240,6 +240,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This is a static read of the Terraform plus offline guards, not live proof.
 
 ### Notified
+- **[AWS #161](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/161) is the notification
+  that this divergence existed, and [#121](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/121) closes it.**
+  AWS #161 told the sibling that this repository ignored three rules it does
+  not, and asked nothing of it. Nothing in the AWS appliance changes: its
+  `ruff.toml` already had the wider set, and the two files' `select`/`ignore`
+  now match. AWS #161 can be closed once this lands; its two open questions —
+  whether deliberate re-exports of the same shape exist there, and whether
+  anything should compare the two `ruff.toml` files
+  ([AWS #159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159)) — are not answered here and stay with that repository.
 - **[AWS #150](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/150)
   is the sibling half of [#111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)
   and landed first** (AWS appliance
@@ -262,6 +271,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145) already tracks the sibling half.
 
 ### Fixed
+- **The two appliances enforced different Python rule sets
+  ([#121](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/121), follow-up to
+  [#111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)).** `ruff.toml` here ignored
+  `F401`, `F541` and `W605` on top of `E501`; the AWS sibling ignores only
+  `E501`. #111 named the seven findings in six files rather than fixing them,
+  because #111 was a tooling change and these are edits to guard source. They
+  are fixed now and the three `ignore` entries are gone, so `select` and
+  `ignore` are byte-identical in both repositories.
+
+  **The five `F401` unused imports are load-bearing and were not deleted.**
+  `scripts/ci/test_terraform_source_integrity.py`'s
+  `test_the_shared_reader_is_what_every_terraform_guard_imports` treats
+  importing *through* `test_container_apps_private_origin` as using the one
+  shared reader, and the guards name the reader's whole surface so that a
+  rename in `scripts/ci/tf_source.py` fails loudly at import instead of
+  silently narrowing a guard. Neither fact is visible to ruff. Each of the
+  five now carries a `# noqa: F401` that says which it is, at the import:
+  `test_container_apps_private_origin.py` (`read`),
+  `test_least_privilege_rbac.py` (`read`), `test_prereq_role_checks.py`
+  (`ROOT`) and `test_workload_root_parity.py` (`module_body`, `read`). Five
+  annotated imports is not the sprayed `# noqa` `ruff.toml` warns against: the
+  rule is armed repo-wide and each exemption states its reason.
+
+  **`F541`** — `test_frontdoor_viewer_header_strip.py:677` lost the `f` prefix
+  on `f"# read 2026-12-12\n"`, which had no placeholder. The second fragment on
+  that line keeps its prefix; the assertion is untouched.
+
+  **`W605`** — `test_workflow_regressions.py`'s `terraform_calls_of_step`
+  docstring discusses `\S+` and `\r` in prose, so the docstring is now raw.
+  That is the latent bug the rule exists for: unraw, the `\r` in it was a real
+  carriage return in a docstring explaining why carriage returns matter.
+
+  No assertion was weakened, no test removed and nothing reformatted; the
+  change is comments, two prefixes and five directives. Every
+  `scripts/ci/test_*.py` guard was run on `main` and again on this branch, with
+  identical results (22 pass; the three `test_*.sh` guards exit 1 locally
+  before and after because this machine has no `jq`).
 - **`pre-commit run --all-files` rewrote 120+ untouched files, so nobody ran
   it ([#111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)).**
   Two independent causes, both measured here before anything was changed

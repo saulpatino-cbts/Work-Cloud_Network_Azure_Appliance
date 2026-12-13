@@ -674,7 +674,7 @@ class CitationTests(unittest.TestCase):
         self.assertEqual("2027-04-01", citation_dates(text)[self.URL])
 
     def test_a_citation_with_no_date_near_it_is_a_finding(self):
-        text = f"# read 2026-12-12\n" + "\n" * 20 + f"# see {self.URL}\n"
+        text = "# read 2026-12-12\n" + "\n" * 20 + f"# see {self.URL}\n"
         self.assertIsNone(citation_dates(text)[self.URL])
 
     def test_a_missing_citation_is_a_finding(self):

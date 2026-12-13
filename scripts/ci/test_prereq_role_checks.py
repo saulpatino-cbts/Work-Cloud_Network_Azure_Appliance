@@ -55,7 +55,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_container_apps_private_origin import (  # noqa: E402
-    ROOT,
+    # `ROOT` is not used here. It is bound with `WORKFLOWS` so both paths come
+    # from the one guard that defines them, and a change to either fails here at
+    # import rather than leaving this guard pointed at a path of its own.
+    ROOT,  # noqa: F401
     WORKFLOWS,
     shell_logical_lines,
 )
