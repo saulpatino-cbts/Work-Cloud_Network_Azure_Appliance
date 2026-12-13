@@ -328,8 +328,9 @@ jobs:
             # EFFECTIVE_* is already set when the resolver step above ran —
             # exactly the precedence the plan job uses, so the gates judge the
             # references the plan will resolve (issue #31). The resolver runs
-            # only when BOTH references were left empty, so this precedence
-            # can never overwrite one the operator pasted.
+            # only when EVERY previous_* reference was left empty — the
+            # migrator included since AZURE #96 — so this precedence can never
+            # overwrite one the operator pasted.
             API_IMAGE="${EFFECTIVE_API_IMAGE:-$PREVIOUS_API_IMAGE}"
             WEB_IMAGE="${EFFECTIVE_WEB_IMAGE:-$PREVIOUS_WEB_IMAGE}"
             MIGRATOR_IMAGE="${EFFECTIVE_MIGRATOR_IMAGE:-$PREVIOUS_MIGRATOR_IMAGE}"
