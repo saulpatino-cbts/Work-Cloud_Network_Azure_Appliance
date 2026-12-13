@@ -90,6 +90,16 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      # AZURE #124, mirroring AWS #159. Eleven files here are copies of the
+      # AWS appliance's, and before this step one of them said so and only
+      # that one was checked -- for the sentence, not for the bytes. The
+      # guard is offline on purpose: it reads only this checkout, so there is
+      # no "could not reach the sibling" branch to get wrong. It proves the
+      # copies here are unchanged, never that the sibling still matches --
+      # scripts/ci/sibling_shared_files.py states that limit and carries the
+      # --sibling command that does the real comparison from both checkouts.
+      - name: Files shared byte-identically with the AWS appliance (#124)
+        run: python3 scripts/ci/test_sibling_shared_files.py
       - name: Container Apps private-origin guard
         run: python3 scripts/ci/test_container_apps_private_origin.py
       - name: Container Apps private-origin guard mutation self-test (issue #83)
