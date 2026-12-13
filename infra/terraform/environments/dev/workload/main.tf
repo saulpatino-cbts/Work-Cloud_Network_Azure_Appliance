@@ -85,6 +85,12 @@ module "compute" {
   # scripts/ci/test_container_apps_private_origin.py fails the build if either drifts.
   container_apps_internal_only         = true
   container_apps_public_network_access = "Disabled"
+  # Peer-to-peer TLS encryption inside the environment (AZURE ARCH-03, issue #46).
+  # Off by default in Azure, and with it off the cna-web -> cna-api hop is plaintext HTTP
+  # on the environment's subnet while carrying CNA_API_TOKEN as a bearer token. Stated here
+  # as well as defaulted in the compute module; scripts/ci/test_container_apps_peer_encryption.py
+  # fails the build if either drifts.
+  container_apps_peer_to_peer_encryption_enabled = true
   container_app_environment_workload_profiles = [{
     name                  = "Consumption"
     workload_profile_type = "Consumption"
@@ -127,6 +133,13 @@ module "compute" {
     local.ai_mode_env_vars,
   )
 
+  # CNA_API_INTERNAL_URL below is spelled `http://` on purpose. That is the scheme cna-web
+  # speaks to the environment's proxy, NOT what travels on the wire: the app-name form is
+  # sent directly to cna-api and is TLS encrypted by the platform, because
+  # container_apps_peer_to_peer_encryption_enabled is true above (issue #46). Switching it to
+  # `https://` would route the call through the edge ingress proxy, leave the proxy-to-app leg
+  # unencrypted without that setting, and require the caller to verify a certificate whose
+  # name may not match the host.
   web_env_vars = merge(
     {
       NEXTAUTH_URL                        = var.nextauth_url

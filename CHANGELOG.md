@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Encrypted the cna-web -> cna-api hop inside the Container Apps environment
+  (AZURE ARCH-03, [#46](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/46)).**
+  The finding left one question open: what actually travels on that wire. Microsoft's current
+  documentation answers it, and the answer was the bad one — "[b]y default, peer-to-peer
+  encryption is disabled" and "traffic between container apps in the same environment uses
+  HTTP". The hop was plaintext on the environment's subnet, and `CNA_API_TOKEN` rode it as a
+  bearer token on every request. Checked 2026-12-12:
+  [peer-to-peer encryption](https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment),
+  [inter-application traffic](https://learn.microsoft.com/azure/spring-apps/migration/migrate-to-azure-container-apps-custom-domain#inter-application-traffic),
+  [communicate between container apps](https://learn.microsoft.com/azure/container-apps/connect-apps).
+  - `azurerm_container_app_environment` now sets `mutual_tls_enabled`, fed by the new
+    `container_apps_peer_to_peer_encryption_enabled` variable — defaulted `true` in the compute
+    module and stated `true` in both workload roots, the same belt-and-braces shape the
+    private-origin pair uses. In azurerm 4.81.0 that one argument sets both ARM properties the
+    feature uses, `peerAuthentication.mtls.enabled` and
+    `peerTrafficConfiguration.encryption.enabled`; the provider exposes no separate
+    `peer_traffic_configuration`.
+  - **`CNA_API_INTERNAL_URL` deliberately stays `http://<app-name>`**, now with a comment
+    saying why. The owner asked for HTTPS; the documentation says the scheme is not the
+    control. A call by *app name* is "sent directly to app B and [is] TLS encrypted" once the
+    environment setting is on, while a call to an app's *FQDN* is routed through the edge
+    ingress proxy, which terminates TLS — so `https://` alone would leave the proxy-to-app leg
+    plaintext and merely move the exposure. Microsoft additionally warns that internal HTTPS
+    makes certificate verification the caller's problem, "because the domain name might not
+    match the certificate's Common Name (CN) or Subject Alternative Name (SAN)"; nothing here
+    does that verification and nothing here can test it without a deploy.
+  - New guard `scripts/ci/test_container_apps_peer_encryption.py`, wired into `300-validate`
+    and named in `REQUIRED_GUARDS`. It reads the two facts together, because they are one
+    fact: the setting must be on for every `azurerm_container_app_environment` in the tree
+    (discovered, not listed), in every workload root and in the module default, and a
+    plaintext `CNA_API_INTERNAL_URL` declared where no such setting governs it is a finding.
+    Proven by four in-place probes, each reverted: deleting the resource argument, flipping a
+    root to `false`, flipping the module default to `false`, and dropping a probe `.tf`
+    carrying a plaintext URL into an ungoverned module — each reddened the named assertion,
+    and the restored tree is green. Five of its twelve cases are synthetic-input detection
+    tests, so the detection stays proven whatever the tree later says.
+  - **Not verified:** no plan, no apply, no Azure call. That the setting is declared is static
+    evidence; that the wire is encrypted has not been observed against a deployed environment.
+    Peer-to-peer encryption also gives authentication, not authorization — Microsoft states the
+    runtime "doesn't support authorization for access control between applications", so
+    `CNA_API_TOKEN` remains what authorizes the call. The documented cost is performance, not
+    money: it "may increase response latency and reduce maximum throughput in high-load
+    scenarios". One discrepancy left open: the azurerm provider documentation still labels
+    `mutual_tls_enabled` "public preview", while the Azure Container Apps page carries no
+    preview banner.
 - **Closed three classes of Terraform mutation every path-anchored guard was blind to
   ([#105](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/105),
   mirroring

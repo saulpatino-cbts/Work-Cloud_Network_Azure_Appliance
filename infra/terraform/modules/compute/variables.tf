@@ -91,6 +91,45 @@ variable "web_target_port" {
   default     = 3000
 }
 
+variable "container_apps_peer_to_peer_encryption_enabled" {
+  description = <<-EOT
+    Whether the Container Apps environment encrypts traffic between apps inside it
+    (peer-to-peer TLS encryption). Keep this true.
+
+    Microsoft documents that this is OFF by default and that, without it, "traffic between
+    container apps in the same environment uses HTTP" — plaintext on the environment's
+    subnet. cna-web calls cna-api over that hop and presents CNA_API_TOKEN as a bearer
+    token on every request, so the hop carries a credential.
+    https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment
+
+    With it on, Azure Container Apps encrypts every leg with a private certificate it
+    manages itself: "Calls made from app A to app B using app B's app name are sent
+    directly to app B and are TLS encrypted." That is exactly the call cna-web makes, so
+    CNA_API_INTERNAL_URL stays spelled `http://<app-name>` — the scheme the application
+    speaks to its local proxy, not what travels on the wire. Microsoft's own guidance is
+    that the application "usually doesn't need to care whether the traffic is encrypted".
+    https://learn.microsoft.com/azure/spring-apps/migration/migrate-to-azure-container-apps-custom-domain#inter-application-traffic
+
+    Changing the URL to `https://` instead of enabling this would NOT be equivalent and is
+    deliberately not done. A call to an app's FQDN is routed through the edge ingress proxy,
+    which terminates TLS; the proxy-to-app leg is still plaintext unless this setting is on.
+    Microsoft also warns that internal HTTPS needs the caller to handle certificate
+    verification itself, "because the domain name might not match the certificate's Common
+    Name (CN) or Subject Alternative Name (SAN)".
+
+    Cost: none documented. The documented cost is performance — enabling it "may increase
+    response latency and reduce maximum throughput in high-load scenarios".
+
+    In azurerm this single argument sets both ARM properties the feature uses,
+    `peerAuthentication.mtls.enabled` and `peerTrafficConfiguration.encryption.enabled`.
+    The guard scripts/ci/test_container_apps_peer_encryption.py fails the build if this
+    drifts while the internal URL is still plaintext-spelled.
+  EOT
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "api_env_vars" {
   description = "Plain environment variables for the API container app"
   type        = map(string)
