@@ -4866,6 +4866,52 @@ class PlanFingerprintTests(unittest.TestCase):
         )
         self.assertEqual(self.fingerprint(absent, names), self.fingerprint(present, names))
 
+    def test_a_plan_carrying_the_sentinel_itself_is_refused(self):
+        # The token is an unescaped string. A planned attribute whose value is
+        # literally the token would fingerprint the same as one carrying the
+        # real runner IP -- two different plans, one digest, a way past the
+        # gate. Live here rather than hypothetical: `deploy_runner_ip` reaches
+        # the CnaRunnerIp tag, so the substring path runs on every plan.
+        names = BINDING_NEUTRALISED.split(",")
+        module = _plan_fingerprint_module()
+        plan = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
+        plan["resource_changes"][0]["change"]["after"]["tags"]["CnaRunnerIp"] = (
+            "<neutralised:deploy_runner_ip>"
+        )
+        with self.assertRaises(module.SentinelCollision):
+            self.fingerprint(plan, names)
+
+    def test_the_sentinel_is_caught_in_a_nested_attribute(self):
+        # The walk must reach below the top level, in a list inside a mapping,
+        # or a crafted plan hides the literal one level down.
+        names = BINDING_NEUTRALISED.split(",")
+        module = _plan_fingerprint_module()
+        plan = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
+        plan["resource_changes"][0]["change"]["after"]["network_rules"][0][
+            "ip_rules"
+        ] = ["<neutralised:deploy_runner_ip>"]
+        with self.assertRaises(module.SentinelCollision):
+            self.fingerprint(plan, names)
+
+    def test_the_sentinel_is_caught_as_a_mapping_key(self):
+        names = BINDING_NEUTRALISED.split(",")
+        module = _plan_fingerprint_module()
+        plan = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
+        plan["resource_changes"][0]["change"]["after"]["tags"][
+            "<neutralised:github_token>"
+        ] = "x"
+        with self.assertRaises(module.SentinelCollision):
+            self.fingerprint(plan, names)
+
+    def test_the_sentinel_refusal_does_not_fire_on_an_ordinary_plan(self):
+        # A guard that refuses everything is as broken as one that accepts
+        # everything: the two-runner equality must survive it.
+        names = BINDING_NEUTRALISED.split(",")
+        a = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
+        b = self._runner_plan("198.51.100.77", "synthetic-token-value-bbbbbbbbbbbb")
+        self.assertNotEqual(self.fingerprint(a), self.fingerprint(b))
+        self.assertEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
     def test_the_order_the_folded_names_are_listed_in_does_not_matter(self):
         plan = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
         self.assertEqual(
@@ -4891,6 +4937,27 @@ class PlanFingerprintTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), self.fingerprint(plan))
         self.assertEqual(len(result.stdout.strip().splitlines()), 1)
+
+    def test_the_sentinel_refusal_reaches_the_command_line(self):
+        # The publishing step must refuse rather than print a digest, and the
+        # binding step must refuse rather than compare one.
+        plan = self._runner_plan("203.0.113.10", "synthetic-token-value-aaaaaaaaaaaa")
+        plan["resource_changes"][0]["change"]["after"]["tags"]["CnaRunnerIp"] = (
+            "<neutralised:deploy_runner_ip>"
+        )
+        result = self.run_script(
+            json.dumps(plan),
+            env={"PLAN_NEUTRALISED_VARIABLES": BINDING_NEUTRALISED},
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout.strip(), "")
+        self.assertIn("fingerprint alike", result.stderr)
+        # A deliberate refusal, not an uncaught SentinelCollision that happens
+        # to exit 1 with the same words in its traceback: without these two the
+        # test passes even when `main()` stops catching the exception, and the
+        # Actions log loses the `::error::` annotation a reviewer reads.
+        self.assertTrue(result.stderr.startswith("::error::"), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_a_document_that_is_not_a_plan_is_refused(self):
         # Each of these would otherwise produce a stable fingerprint of

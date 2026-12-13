@@ -65,15 +65,35 @@ than of the release:
 Hashing either would make every production deploy fail the gate, which is a
 guard that fires on nothing real and would be turned off within a week. So
 `PLAN_NEUTRALISED_VARIABLES` names them, and this script replaces each named
-variable's value -- in its own `variables` entry and as a substring anywhere
-else in the hashed material -- with a stable `<neutralised:NAME>` token before
-hashing. The names are printed in the published summary, because a reviewer is
-entitled to know exactly which inputs the digest does not cover.
+variable's value -- in its own `variables` entry and in every *string value*
+elsewhere in the hashed material that contains it -- with a stable
+`<neutralised:NAME>` token before hashing. Mapping keys are not rewritten: a
+token appearing as a key would break the gate rather than loosen it, which is
+the safe direction. The names are printed in the published summary, because a
+reviewer is entitled to know exactly which inputs the digest does not cover.
 
-This is why the file is NOT byte-identical to the AWS appliance's copy. The
-sibling needs the same treatment for `github_token` (board AZURE #126 notifies
-it); until it adopts this, the two copies differ and neither repository should
-pretend otherwise.
+Folding a name out costs more than the value: the entry is rewritten whatever
+its type and whatever else it carried, so two different *non-string* values
+for a folded name collapse to one digest and any sibling key in that
+`variables` entry is discarded. The digest becomes blind to the variable's
+presence, type and value together. And the cross-document substitution is only
+length-gated, not structure-aware: `MIN_NEUTRALISED_LENGTH = 7` is tuned to
+admit an IPv4 address, so folding out `deploy_runner_ip` erases that IP from
+*every* string attribute that embeds it -- a resource id, a rule, any tag --
+not only the `CnaRunnerIp` tag it was folded out for. Both costs are accepted
+for these two runner-derived inputs. Neither is acceptable for an input that
+identifies what the apply will build, so read this paragraph before adding a
+name.
+
+The AWS sibling has since adopted the same mechanism for `github_token` alone
+(AWS #169, its PR #170) and found the sentinel collision `SentinelCollision`
+below refuses; that refusal is ported back here by AZURE #130. The two files
+are still NOT byte-identical -- each docstring argues from its own appliance's
+inputs -- so neither repository should pretend they are, and neither lists this
+file in `scripts/ci/sibling_shared_files.py`, which works on whole files and
+deliberately holds eleven. A security-critical algorithm therefore lives in two
+repositories with no drift detection: changing it in one is a cross-repo
+notification, not a local edit.
 
 Usage:
   terraform show -json tfplan | python3 plan_fingerprint.py
@@ -164,14 +184,56 @@ def _substitute(node, replacements):
     return node
 
 
+class SentinelCollision(ValueError):
+    """A plan already contains a `<neutralised:NAME>` token of its own.
+
+    The token is an ordinary string with no escaping, so a planned attribute
+    whose value is literally `<neutralised:deploy_runner_ip>` would fingerprint
+    the same as one carrying the real runner IP: two materially different plans
+    with one digest, which is a way past the approval gate. This matters more
+    here than in the AWS sibling, which raises the same refusal (its PR #170):
+    AWS folds out `github_token` alone and that reaches no resource attribute,
+    whereas `deploy_runner_ip` lands in the `CnaRunnerIp` tag of the Key Vault
+    and the storage account -- a tag no `lifecycle` block ignores -- so the
+    substring path runs on every Azure plan and the collision is live rather
+    than hypothetical. Nothing plans the literal today, so refusing is free.
+    """
+
+
+def _contains_token(node, tokens):
+    if isinstance(node, str):
+        return any(token in node for token in tokens)
+    if isinstance(node, list):
+        return any(_contains_token(item, tokens) for item in node)
+    if isinstance(node, dict):
+        return any(
+            _contains_token(key, tokens) or _contains_token(item, tokens)
+            for key, item in node.items()
+        )
+    return False
+
+
 def neutralise(change_set, names):
     """Fold the named variables out of a change set before it is hashed.
 
     Returns the change set with each named variable's own entry replaced by its
-    token, and with every occurrence of its value elsewhere replaced too.
+    token, and with every occurrence of its value in a string value elsewhere
+    replaced too. Mapping keys are left alone. A name that the plan does not
+    carry is still written as a token, so a plan that gained the variable and
+    one that never had it do not agree by accident.
+
+    Raises `SentinelCollision` if the change set already carries a token of its
+    own, rather than producing a digest two different plans could share.
     """
     if not names:
         return change_set
+
+    tokens = [_token(name) for name in names]
+    if _contains_token(change_set, tokens):
+        raise SentinelCollision(
+            "the plan already contains one of %s, so folding a variable out "
+            "would make two different plans fingerprint alike" % ", ".join(tokens)
+        )
 
     variables = dict(change_set.get("variables") or {})
     replacements = []
@@ -320,7 +382,15 @@ def main() -> int:
         )
         return 1
 
-    digest = fingerprint(plan, names)
+    try:
+        digest = fingerprint(plan, names)
+    except SentinelCollision as error:
+        print(
+            f"::error::{label}: {error}. Refusing rather than publishing a "
+            "digest that two different plans could share.",
+            file=sys.stderr,
+        )
+        return 1
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
