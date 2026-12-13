@@ -44,6 +44,33 @@ Hence four assertions:
 
   4. The discovery setup script does not default to tenant-wide.
 
+  * Azure #103, same shape again, read from the other end. The scanner is granted the built-in
+    **Reader** role, which is exactly `"actions": ["*/read"]` with no NotActions
+    (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/general,
+    checked 2026-12-12). Azure's role-definition grammar makes `read` (GET) and `action`
+    (POST) distinct verb substrings
+    (https://learn.microsoft.com/azure/role-based-access-control/role-definitions#actions-format,
+    checked 2026-12-12), so `*/read` can never authorize an `.../action` operation. Three
+    gateway BGP lookups the core's Azure discovery performs are `action` operations
+    (https://learn.microsoft.com/azure/role-based-access-control/permissions/networking,
+    checked 2026-12-12), so under Reader they could never succeed, there was no way to opt in,
+    and nothing said what the assessment lost. They are now an opt-in custom role, off by
+    default. That makes this a widening the guard has to watch in BOTH directions: the actions
+    must stay exactly three, and they must stay unreachable without the switch.
+
+Hence three more assertions, 5 to 7:
+
+  5. The discovery script declares `[switch]$IncludeGatewayBgpDepth` and never defaults it on.
+
+  6. `$script:CnaGatewayBgpDepthActions` holds exactly the three operations and nothing else,
+     and no other `/action` operation literal appears anywhere else in the script's code — a
+     fourth action added at a call site, or swapped into the table, fails here.
+
+  7. Every grant of that role — the role-definition helper call and the `az role assignment
+     create` for it — sits inside a positive `if ($IncludeGatewayBgpDepth)`. The branch is
+     checked, not merely the mention: moving a grant into the `else` arm, or negating the
+     test, is the regression this assertion exists for.
+
 Parsing notes. HCL is read block-anchored with heredoc bodies and whole-line comments
 discarded, sharing the readers in test_container_apps_private_origin.py. PowerShell is read
 with `<# ... #>` blocks, here-string bodies and whole-line `#` comments discarded, so the
@@ -91,6 +118,77 @@ KNOWN_ROLE_IDS = {
     "Storage Blob Data Contributor": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
     "Cognitive Services User": "a97b65f3-24c7-4388-baec-2e87135dc908",
 }
+
+# Azure #103. The only operations the core's Azure discovery performs that Reader's `*/read`
+# cannot authorize, because they are POST `action` operations rather than reads.
+# https://learn.microsoft.com/azure/role-based-access-control/permissions/networking
+# (checked 2026-12-12)
+GATEWAY_BGP_DEPTH_ACTIONS = {
+    "Microsoft.Network/virtualNetworkGateways/getBgpPeerStatus/action",
+    "Microsoft.Network/virtualNetworkGateways/getLearnedRoutes/action",
+    "Microsoft.Network/virtualNetworkGateways/getAdvertisedRoutes/action",
+}
+
+# The switch that is the opt-in, and the grants that must sit behind it.
+BGP_SWITCH = "$IncludeGatewayBgpDepth"
+_BGP_SWITCH_DECLARATION = re.compile(r"\[switch\]\s*\$IncludeGatewayBgpDepth")
+_BGP_POSITIVE_GATE = re.compile(r"^\s*if\s*\(\s*\$IncludeGatewayBgpDepth\s*\)\s*\{")
+_BGP_GRANT_LINES = (
+    re.compile(r"\bConfirm-CnaGatewayBgpDepthRole\s+-Name\b"),
+    re.compile(r"\baz\s+role\s+assignment\s+create\b.*\$bgpRoleName"),
+)
+# Any Azure control-plane `.../action` operation literal, however it is spelled.
+_ACTION_OPERATION = re.compile(
+    r"\bMicrosoft\.[A-Za-z]+(?:/[A-Za-z0-9]+)+/action\b", re.IGNORECASE
+)
+
+README = ROOT / "README.md"
+
+_BGP_TABLE_HEADER = re.compile(r"^\s*\$script:CnaGatewayBgpDepthActions\s*=\s*@\(")
+
+
+def paren_block_indices(lines, header):
+    """Indices of the body lines of the first `@( ... )` list whose opening matches `header`.
+
+    `block_body` in the shared reader counts braces, and a PowerShell array literal is
+    parentheses. Returns None when the header is absent; raises when it never closes, because
+    an unterminated list would otherwise silently return an empty — and vacuous — body.
+    """
+    for index, line in enumerate(lines):
+        if header.search(line) is None:
+            continue
+        depth = line.count("(") - line.count(")")
+        body = []
+        for offset, inner in enumerate(lines[index + 1:], start=index + 1):
+            depth += inner.count("(") - inner.count(")")
+            if depth <= 0:
+                return body
+            body.append(offset)
+        raise AssertionError("unterminated list matching %r" % header.pattern)
+    return None
+
+
+def then_branch_indices(lines, header):
+    """Indices of the lines in the THEN branch of the first block matching `header`.
+
+    Brace depth alone would swallow the `else` arm: `} else {` closes and reopens on one
+    line, so the count never returns to zero there. The branch therefore ends at the first
+    line that starts with `}` while the depth is still exactly 1 — the same line whether it
+    is a bare `}` or a `} else {`. That distinction is the point: a grant moved into the
+    `else` arm must fall outside this set.
+    """
+    for index, line in enumerate(lines):
+        if header.match(line) is None:
+            continue
+        depth = line.count("{") - line.count("}")
+        body = []
+        for offset, inner in enumerate(lines[index + 1:], start=index + 1):
+            if depth == 1 and inner.lstrip().startswith("}"):
+                return body
+            depth += inner.count("{") - inner.count("}")
+            body.append(offset)
+        raise AssertionError("unterminated block matching %r" % header.pattern)
+    return None
 
 _EXCEPTION = "# rbac-condition-exception(%s):"
 
@@ -414,6 +512,140 @@ class DiscoveryScopeTests(unittest.TestCase):
                         "offline that the enumeration is opt-in. Keep the enumeration inside an "
                         "`if ($AllSubscriptions)` block." % (DISCOVERY, index + 1)
                     )
+
+
+class GatewayBgpDepthOptInTests(unittest.TestCase):
+    """Azure #103: the three POST operations Reader cannot authorize stay opt-in and exact."""
+
+    def setUp(self):
+        self.assertTrue(DISCOVERY.is_file(), DISCOVERY)
+        # `powershell_code_lines` drops `<# #>` blocks, here-string bodies and whole-line
+        # comments, so the comment-based help — which has to *describe* the switch and name
+        # the three operations — can never satisfy an assertion here. Everything below is
+        # read from executable code.
+        self.lines = powershell_code_lines(DISCOVERY)
+        self.text = "\n".join(self.lines)
+
+    def test_the_opt_in_switch_exists_and_is_off_by_default(self):
+        self.assertTrue(
+            _BGP_SWITCH_DECLARATION.search(self.text) is not None,
+            "%s must declare a [switch]$IncludeGatewayBgpDepth parameter. Azure's Reader role "
+            "is exactly '*/read' and cannot authorize an '.../action' operation, so the three "
+            "gateway BGP lookups need their own grant — as an opt-in, never as a default "
+            "(Azure #103)." % DISCOVERY,
+        )
+        # A [switch] is $false unless someone assigns it. Catch the one way that changes.
+        defaulted_on = [
+            line
+            for line in self.lines
+            if _BGP_SWITCH_DECLARATION.search(line)
+            and re.search(r"=\s*\$true", line) is not None
+        ]
+        self.assertEqual(
+            defaulted_on,
+            [],
+            "%s defaults $IncludeGatewayBgpDepth on. The assessment identity's permissions are "
+            "never widened for the operator (Azure #103): %s" % (DISCOVERY, defaulted_on),
+        )
+
+    def test_the_granted_actions_are_exactly_the_three(self):
+        table = paren_block_indices(self.lines, _BGP_TABLE_HEADER)
+        self.assertIsNotNone(
+            table,
+            "%s must declare $script:CnaGatewayBgpDepthActions as an @( ) list; this guard "
+            "reads that table rather than a literal at the call site, and CLAUDE.md forbids "
+            "the literal anyway." % DISCOVERY,
+        )
+        declared = set()
+        for index in table:
+            declared.update(_ACTION_OPERATION.findall(self.lines[index]))
+        self.assertEqual(
+            {action.lower() for action in declared},
+            {action.lower() for action in GATEWAY_BGP_DEPTH_ACTIONS},
+            "%s: the opt-in role must grant exactly the three operations Reader cannot "
+            "authorize and nothing else. Expected %s, found %s. A fourth action here is a "
+            "silent widening of the client's assessment identity (Azure #103)."
+            % (DISCOVERY, sorted(GATEWAY_BGP_DEPTH_ACTIONS), sorted(declared)),
+        )
+
+    def test_no_action_operation_is_named_outside_that_table(self):
+        # The table is only a chokepoint if nothing routes around it.
+        inside = set(paren_block_indices(self.lines, _BGP_TABLE_HEADER) or [])
+        strays = [
+            "line %d: %s" % (index + 1, line.strip())
+            for index, line in enumerate(self.lines)
+            if index not in inside and _ACTION_OPERATION.search(line)
+        ]
+        self.assertEqual(
+            strays,
+            [],
+            "%s names an Azure '.../action' operation outside "
+            "$script:CnaGatewayBgpDepthActions. Every action this script can grant belongs in "
+            "that one table, so the guard above can see all of them (Azure #103): %s"
+            % (DISCOVERY, strays),
+        )
+
+    def test_every_grant_sits_behind_a_positive_switch_test(self):
+        grants = [
+            (index, line)
+            for index, line in enumerate(self.lines)
+            for pattern in _BGP_GRANT_LINES
+            if pattern.search(line)
+        ]
+        self.assertEqual(
+            len(grants),
+            len(_BGP_GRANT_LINES),
+            "%s: expected one line per gateway-BGP grant form (the role-definition helper call "
+            "and the `az role assignment create` for it), found %d. If a grant moved, move "
+            "this assertion with it rather than deleting it: %s"
+            % (DISCOVERY, len(grants), [line.strip() for _, line in grants]),
+        )
+        gated = then_branch_indices(self.lines, _BGP_POSITIVE_GATE)
+        self.assertIsNotNone(
+            gated,
+            "%s has no `if ($IncludeGatewayBgpDepth) {` block, so this guard cannot establish "
+            "offline that the gateway BGP grants are opt-in. A negated test with the grants in "
+            "the `else` arm is not the same thing and is deliberately not accepted (Azure "
+            "#103)." % DISCOVERY,
+        )
+        gated = set(gated)
+        escaped = [
+            "line %d: %s" % (index + 1, line.strip())
+            for index, line in grants
+            if index not in gated
+        ]
+        self.assertEqual(
+            escaped,
+            [],
+            "%s: these lines grant the three gateway BGP actions from outside the THEN branch "
+            "of `if ($IncludeGatewayBgpDepth)` — an `else` arm, or no gate at all. The "
+            "client's assessment identity is never widened without the switch (Azure #103): %s"
+            % (DISCOVERY, escaped),
+        )
+
+    def test_the_readme_states_what_is_lost_without_them(self):
+        # The client is the one granting the role, and the one reading the deliverable. A
+        # capability that is absent by design has to be written down somewhere they look.
+        self.assertTrue(README.is_file(), README)
+        readme = README.read_text(encoding="utf-8")
+        missing = sorted(
+            action for action in GATEWAY_BGP_DEPTH_ACTIONS if action not in readme
+        )
+        self.assertEqual(
+            missing,
+            [],
+            "%s must name each operation the scanner cannot perform under Reader, so the "
+            "absence is a documented product boundary and not a silent gap (Azure #103): %s"
+            % (README, missing),
+        )
+        for phrase in ("-IncludeGatewayBgpDepth", "BGP"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(
+                    phrase,
+                    readme,
+                    "%s must keep %r: the reader needs both what is missing and how to opt in "
+                    "(Azure #103)." % (README, phrase),
+                )
 
 
 if __name__ == "__main__":
