@@ -46,9 +46,9 @@ WHAT THIS GUARD ASSERTS, exactly:
    same defect as an alert that is never created, only harder to see.
 6. DEPLOY-TIME WIRING. `CNA_ALARM_NOTIFICATION_EMAIL` is read into the step
    environment, resolved through `optional_var`, and passed as
-   `-var="alarm_notification_email=..."` on EVERY workload plan path: both
-   paths in `210-deploy.yml` and the one in each of `350-drift-dev.yml` and
-   `360-drift-prod.yml`. Wiring deploy alone makes every drift run report the
+   `-var="alarm_notification_email=..."` on EVERY workload plan path: all
+   three paths in `210-deploy.yml` and the one in each of `350-drift-dev.yml`
+   and `360-drift-prod.yml`. Wiring deploy alone makes every drift run report the
    address as a change, which is the failure mode the issue called out.
    The check is anchored to the step: a workload plan step is one that runs
    `terraform plan` with a working directory ending in `/workload`, its own or
@@ -187,9 +187,12 @@ PINNED_METRICS = {
 }
 
 # Every workflow file that plans the workload, and how many such plan paths it
-# holds. 210 plans twice (the plan job and the apply job each build their own).
+# holds. 210 plans three times: the `plan` job's speculative preview, and the
+# `apply_platform` and `apply` jobs, which each build their own -- the first
+# for a human to approve, the second to be checked against that approval
+# (AZURE #126).
 WORKLOAD_PLAN_PATHS = {
-    "210-deploy.yml": 2,
+    "210-deploy.yml": 3,
     "350-drift-dev.yml": 1,
     "360-drift-prod.yml": 1,
 }
@@ -1472,11 +1475,11 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
     # ─── deploy-time wiring ──────────────────────────────────────────────────
 
     def test_a_workflow_count_mismatch_is_a_finding(self):
-        # 210 holds two workload plan steps; requiring one more than exists
+        # 210 holds three workload plan steps; requiring one more than exists
         # must fail, which is what catches a path that was never wired.
-        findings = workflow_findings("210-deploy.yml", 3)
+        findings = workflow_findings("210-deploy.yml", 4)
         self.assertEqual(len(findings), 1, findings)
-        self.assertIn("expected at least 3", findings[0])
+        self.assertIn("expected at least 4", findings[0])
 
     def test_a_missing_workflow_is_a_finding(self):
         findings = workflow_findings("no-such-workflow.yml", 1)

@@ -114,9 +114,38 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   archives.
 - **`220-fast-redeploy` bypasses Terraform and the catalog.** It is for
   emergencies; it must be followed by a real `210` release.
-- **Prod is human-gated.** The `apply` job runs under the `hub` environment and
-  waits for its required reviewers. `230` only opens an issue for prod; it never
-  deploys it.
+- **Prod is human-gated, and the gate is bound to the plan it approved.** A
+  GitHub environment gate runs before a job *starts*, so a single `apply` job
+  collects its approval and only then plans — which is how a reviewer came to
+  approve an action count from the speculative `plan` job (itself
+  `continue-on-error: true`, and on a greenfield subscription producing no
+  workload plan at all) while `terraform apply -auto-approve tfplan` later
+  applied whatever the post-platform plan produced (AZURE #126 / AWS #68). The
+  apply is therefore **two** `hub` jobs, and `210` now has five
+  environment-gated jobs rather than four. `apply_platform` applies the
+  platform, produces the **final** workload plan, and publishes
+  `scripts/ci/plan_fingerprint.py`'s SHA-256 digest of it as a job output
+  together with the workload state's lineage and serial and a value-free table
+  of addresses and actions. `apply` waits for its own approval, re-plans the
+  workload with a byte-identical step, and refuses to apply anything whose
+  fingerprint, lineage or serial differs from what was published. The plan file
+  still never leaves the runner: it holds every `TF_VAR_*` secret in plaintext
+  (DEVOPS-002), which is why the binding is a digest and not an artifact.
+
+  Two inputs are deliberately **outside** the digest, named by
+  `PLAN_NEUTRALISED_VARIABLES` identically in both steps: `deploy_runner_ip`
+  (the runner's public IP, which also lands in the `CnaRunnerIp` tag that
+  `scripts/ci/runner_firewall_window.sh` reconciles leases from) and
+  `github_token` (a per-job App installation token). They differ between the
+  two runners by design; hashing them would fail every production deploy. A
+  third, `secret_expiration_date`, is **not** excluded — the publishing job
+  pins it and the applying job adopts it, so the two plans genuinely agree.
+  Never add a clock reading or another runner-dependent value to the workload
+  plan body. Splitting the two jobs, dropping the check, letting the two
+  workload plan steps or their fold-out lists drift apart, or putting a clock
+  back in the plan body each fail `ApprovedPlanBindingStructureTests` in
+  `scripts/ci/test_workflow_regressions.py`. `230` only opens an issue for
+  prod; it never deploys it.
 - **Secrets travel as GitHub secrets → OIDC / Azure Key Vault → `TF_VAR_*` env or
   container secrets.** Never as `-var` on a command line, never in a dispatch
   input, never committed.

@@ -1105,12 +1105,33 @@ jobs:
         if: always() && steps.azure_login.outcome == 'success'
         run: bash scripts/ci/runner_firewall_window.sh cleanup
 
-  apply:
+
+  # AZURE #126, mirroring AWS #68. A GitHub environment gate runs BEFORE a job
+  # starts, so the reviewer who approved the old single `apply` job approved it
+  # before it had planned anything: that job then applied the platform, planned
+  # the workload and applied that too, all on the far side of the gate. The
+  # only plan a human had seen was the speculative one from the `plan` job,
+  # which is `continue-on-error: true` and fails outright on a greenfield
+  # subscription -- so for the workload the approver could see nothing at all
+  # and still approve its apply.
+  #
+  # The apply is therefore two jobs. This one applies the platform and produces
+  # the FINAL workload plan, then fingerprints it with
+  # scripts/ci/plan_fingerprint.py and publishes the digest with a value-free
+  # table of addresses and actions. The plan file itself still never leaves the
+  # runner: it holds every TF_VAR_* secret in plaintext (DEVOPS-002).
+  #
+  # `apply` below is a second `hub` job, so production waits for its own
+  # approval -- given with that table in front of the reviewer -- and then
+  # re-plans the workload with a byte-identical step and refuses to apply
+  # anything that does not fingerprint to the value recorded here.
+  apply_platform:
+    name: Apply platform, plan the workload for approval
     if: inputs.environment != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     needs: plan
-    # Prod apply runs under the 'hub' environment, which has a required-reviewer
+    # Prod runs under the 'hub' environment, which has a required-reviewer
     # protection rule (manual approval gate) and a federated credential trusting
     # subject environment:hub on the Prod deploy SP. Dev applies under 'dev'.
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
@@ -1118,7 +1139,7 @@ jobs:
       run:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
     # $GITHUB_ENV does not cross jobs, so re-hydrate the resolved image references
-    # from the plan job's outputs. Without this the post-platform re-plan below
+    # from the plan job's outputs. Without this the post-platform plan below
     # passes empty image vars and container-app creation fails validation
     # ("template.0.container.0.image to not be an empty string").
     env:
@@ -1126,8 +1147,10 @@ jobs:
       EFFECTIVE_WEB_IMAGE: ${{ needs.plan.outputs.web_image }}
       EFFECTIVE_MIGRATOR_IMAGE: ${{ needs.plan.outputs.migrator_image }}
     outputs:
-      frontdoor_endpoint_host_name: ${{ steps.export.outputs.frontdoor_endpoint_host_name }}
-      nextauth_url: ${{ steps.export.outputs.nextauth_url }}
+      workload_plan_fingerprint: ${{ steps.workload_plan.outputs.fingerprint }}
+      workload_state_lineage: ${{ steps.workload_plan.outputs.state_lineage }}
+      workload_state_serial: ${{ steps.workload_plan.outputs.state_serial }}
+      secret_expiration_date: ${{ steps.secret_expiry.outputs.secret_expiration_date }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -1172,6 +1195,413 @@ jobs:
               exit 1
               ;;
           esac
+
+      - name: Resolve Terraform backend targets
+        env:
+          VAR_TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+          VAR_TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+          VAR_TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+        run: |
+          echo "TFSTATE_RESOURCE_GROUP=${VAR_TFSTATE_RESOURCE_GROUP}" >> "$GITHUB_ENV"
+          echo "TFSTATE_STORAGE_ACCOUNT=${VAR_TFSTATE_STORAGE_ACCOUNT}" >> "$GITHUB_ENV"
+          echo "TFSTATE_CONTAINER=${VAR_TFSTATE_CONTAINER}" >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$TFSTATE_CONTAINER" \
+            -backend-config="key=${ENVIRONMENT}.terraform.tfstate" \
+            -backend-config="use_oidc=true"
+
+          cd ../workload
+          terraform init \
+            -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$TFSTATE_CONTAINER" \
+            -backend-config="key=${ENVIRONMENT}.workload.terraform.tfstate" \
+            -backend-config="use_oidc=true"
+
+      - name: Ensure Key Vault is reachable during Terraform
+        env:
+          VAR_KEY_VAULT_NAME: ${{ vars.KEY_VAULT_NAME }}
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+        run: |
+          if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
+            WORKLOAD_RG="${TFSTATE_RESOURCE_GROUP%-tfstate}"
+          elif [[ -n "$REGION_SHORT" ]]; then
+            WORKLOAD_RG="rg-cna-${ENVIRONMENT}-${REGION_SHORT}"
+          else
+            echo "::error::AZURE_REGION_SHORT is required when TFSTATE_RESOURCE_GROUP is not set."
+            exit 1
+          fi
+          WORKLOAD_NAME_PREFIX="${WORKLOAD_RG#rg-}"
+          # The vault name carries a suffix (key_vault_name_suffix, bumped after
+          # soft-delete collisions), so never derive it bare — trust the
+          # KEY_VAULT_NAME variable that Terraform itself maintains, but only if
+          # it matches THIS environment's prefix: the variable is repo-level and
+          # both env workloads write it (last apply wins), so a prod run could
+          # otherwise be handed the dev vault name. Bare "-kv" is the bootstrap
+          # fallback before the first apply, when the vault doesn't exist anyway.
+          KEY_VAULT_NAME="$VAR_KEY_VAULT_NAME"
+          if [[ "$KEY_VAULT_NAME" != "${WORKLOAD_NAME_PREFIX}-kv"* ]]; then
+            # Variable missing or belongs to the other environment — resolve the
+            # real vault (name carries a suffix, e.g. -kv2) from Azure instead of
+            # guessing. Empty result = vault not created yet; step below no-ops.
+            KEY_VAULT_NAME=$(az keyvault list -g "$WORKLOAD_RG" --query "[?starts_with(name, '${WORKLOAD_NAME_PREFIX}-kv')].name | [0]" -o tsv 2>/dev/null || echo "")
+            KEY_VAULT_NAME="${KEY_VAULT_NAME:-${WORKLOAD_NAME_PREFIX}-kv}"
+          fi
+
+          if az keyvault show --name "$KEY_VAULT_NAME" --resource-group "$WORKLOAD_RG" --only-show-errors > /dev/null 2>&1; then
+            RUNNER_IP="${RUNNER_FIREWALL_IP:?Tracked runner IP required}"
+            az keyvault update \
+              --name "$KEY_VAULT_NAME" \
+              --resource-group "$WORKLOAD_RG" \
+              --public-network-access Enabled \
+              --default-action Deny \
+              --bypass AzureServices \
+              --only-show-errors > /dev/null
+            if [ -n "$RUNNER_IP" ]; then
+              az keyvault network-rule add \
+                --name "$KEY_VAULT_NAME" \
+                --resource-group "$WORKLOAD_RG" \
+                --ip-address "$RUNNER_IP" \
+                --only-show-errors > /dev/null
+              # Firewall rule propagation is not immediate — without this wait
+              # Terraform's first data-plane secret read still 403s
+              # (ForbiddenByFirewall) from the IP the rule was just added for.
+              for i in $(seq 1 18); do
+                if az keyvault secret list --vault-name "$KEY_VAULT_NAME" --maxresults 1 --only-show-errors -o none 2>/dev/null; then
+                  echo "Key Vault data plane reachable from runner."
+                  break
+                fi
+                if [ "$i" = "18" ]; then
+                  echo "::warning::Key Vault $KEY_VAULT_NAME data plane still unreachable after ~3 minutes; Terraform may fail with ForbiddenByFirewall."
+                else
+                  sleep 10
+                fi
+              done
+            fi
+          else
+            echo "Key Vault $KEY_VAULT_NAME does not exist yet; Terraform will create it."
+          fi
+
+      # The application storage account is deny-by-default too (storage module):
+      # azurerm_storage_account_static_website is provisioned and refreshed over
+      # the data plane, so this runner's public IP must be allow-listed while
+      # Terraform runs, exactly as for Key Vault above. An account not yet in
+      # state is created by Terraform with the IP in its ip_rules
+      # (TF_VAR_deploy_runner_ip → workload variable deploy_runner_ip), so the
+      # first apply can provision the static website too; ignore_changes keeps
+      # the transient rule from fighting Terraform afterwards.
+      - name: Ensure storage account is reachable during Terraform
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: |
+          RUNNER_IP="${RUNNER_FIREWALL_IP:?Tracked runner IP required}"
+          if [ -z "$RUNNER_IP" ]; then
+            echo "::warning::Could not determine the runner's public IP; storage data-plane calls may be refused by the firewall."
+            exit 0
+          fi
+          echo "TF_VAR_deploy_runner_ip=$RUNNER_IP" >> "$GITHUB_ENV"
+          STORAGE_ACCOUNT_NAME=$(terraform output -raw storage_account_name 2>/dev/null || echo "")
+          if [ -z "$STORAGE_ACCOUNT_NAME" ]; then
+            echo "Storage account not in state yet; Terraform creates it with this runner's IP allow-listed."
+            exit 0
+          fi
+          STORAGE_ACCOUNT_RG=$(az storage account show --name "$STORAGE_ACCOUNT_NAME" --query resourceGroup -o tsv --only-show-errors 2>/dev/null || echo "")
+          if [ -z "$STORAGE_ACCOUNT_RG" ]; then
+            echo "Storage account $STORAGE_ACCOUNT_NAME is in state but not in Azure; Terraform will recreate it."
+            exit 0
+          fi
+          echo "STORAGE_ACCOUNT_NAME=$STORAGE_ACCOUNT_NAME" >> "$GITHUB_ENV"
+          echo "STORAGE_ACCOUNT_RG=$STORAGE_ACCOUNT_RG" >> "$GITHUB_ENV"
+          az storage account network-rule add --account-name "$STORAGE_ACCOUNT_NAME" --resource-group "$STORAGE_ACCOUNT_RG" --ip-address "$RUNNER_IP" --only-show-errors > /dev/null
+          # Firewall rule propagation is not immediate — wait until the data
+          # plane accepts this runner before Terraform touches it.
+          for i in $(seq 1 18); do
+            if az storage container list --account-name "$STORAGE_ACCOUNT_NAME" --auth-mode key --num-results 1 --only-show-errors -o none 2>/dev/null; then
+              echo "Storage data plane reachable from runner."
+              break
+            fi
+            if [ "$i" = "18" ]; then
+              echo "::warning::Storage account $STORAGE_ACCOUNT_NAME data plane still unreachable after ~3 minutes."
+            else
+              sleep 10
+            fi
+          done
+
+      # The plan job no longer uploads a tfplan artifact — a saved plan file
+      # stores every variable value in plaintext (DEVOPS-002). Re-plan the
+      # platform here so the apply below has a fresh, in-job plan; the destructive
+      # -plan guard runs on it exactly as before. ai_mode is the only platform
+      # variable; everything else is defaulted or workload-scoped.
+      - name: Terraform plan (platform) — re-plan for apply
+        run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
+
+      # This job only PLANS the workload, so its token reads where `apply`'s
+      # writes. The workload's two `github_actions_environment_variable`
+      # resources (CNA_NEXTAUTH_URL, KEY_VAULT_NAME) are refreshed by the plan
+      # and created or updated only by the apply, and environment-scoped
+      # Actions variables are governed by the "Environments" permission;
+      # metadata read is what the provider needs to resolve the repository.
+      # Without a `permission-*` input the action would instead mint a token
+      # carrying every permission the App installation holds, inside the job
+      # that applies the platform.
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
+          permission-environments: read
+
+      # Applying a saved plan file (-out=tfplan) re-uses the variable values captured
+      # at plan time, so no -var / TF_VAR_* are passed here — Terraform rejects vars
+      # when applying a saved plan. Platform first (networking), then workload.
+      # A release must never delete or replace the Log Analytics workspace, the
+      # PostgreSQL server, the storage account or the Foundry account and its
+      # model deployment: a stale state layout (TODO.md T-103) or a missing
+      # `moved` block on the count-gated AI module (TODO.md T-101) would do
+      # exactly that, and it deletes history and configuration no re-apply
+      # brings back. Both saved plans are checked right before they are applied;
+      # a human fixes state (state rm / import / moved) or knowingly lifts the
+      # guard for one run.
+      - name: Refuse a platform plan that destroys protected data
+        env:
+          PROTECTED_RESOURCE_TYPES: azurerm_log_analytics_workspace,azurerm_postgresql_flexible_server,azurerm_storage_account,azurerm_cognitive_account,azurerm_cognitive_deployment
+          PROTECTED_RESOURCE_ADDRESSES: module.ai[0].azapi_resource.foundry_project,module.ai.azapi_resource.foundry_project
+          PLAN_LABEL: ${{ inputs.environment }}/platform
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+
+      - name: Terraform apply (platform)
+        run: terraform apply -auto-approve tfplan
+
+
+      # secret_expiration_date is `now + 90 days` to the second. Computed inside
+      # the plan body it would differ between this job and `apply`, which runs
+      # minutes later on another runner, and the two plans could never
+      # fingerprint alike. It is pinned once here, hashed into the approved
+      # fingerprint, and handed to `apply` as a job output (AZURE #126).
+      - name: Pin the workload secret expiration date
+        id: secret_expiry
+        working-directory: .
+        run: |
+          set -euo pipefail
+          SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
+          echo "SECRET_EXPIRY=$SECRET_EXPIRY" >> "$GITHUB_ENV"
+          echo "secret_expiration_date=$SECRET_EXPIRY" >> "$GITHUB_OUTPUT"
+          echo "Workload secrets will expire $SECRET_EXPIRY."
+
+
+      # Workload is planned here (never from the plan job) because on a
+      # greenfield deploy the workload plan cannot succeed until platform
+      # exists, and because a workload plan file holds every secret variable in
+      # plaintext and must not travel as an artifact. This is the plan the
+      # reviewer approves: it is fingerprinted below and `apply` re-plans with a
+      # byte-identical step. Change one copy and you must change the other.
+      - name: Terraform plan (workload) — post-platform
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          # region_short is used by the workload root (locals.tf name_prefix) and
+          # has no default, so it must be supplied. TF_VAR_* is read automatically
+          # by terraform plan. The tfstate_* backend values are passed to
+          # `terraform init` as -backend-config, not as variables.
+          TF_VAR_region_short: ${{ vars.AZURE_REGION_SHORT }}
+          VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
+          VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
+          VAR_AWS_MCP_TRANSPORT: ${{ vars.CNA_AWS_MCP_TRANSPORT }}
+          VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
+          VAR_AZURE_MCP_TRANSPORT: ${{ vars.CNA_AZURE_MCP_TRANSPORT }}
+          VAR_DRAWIO_MCP_URL: ${{ vars.CNA_DRAWIO_MCP_URL }}
+          VAR_ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
+          VAR_FOUNDRY_PROJECT_ENDPOINT: ${{ vars.FOUNDRY_PROJECT_ENDPOINT }}
+          VAR_FOUNDRY_RECOMMENDATION_AGENT_NAME: ${{ vars.FOUNDRY_RECOMMENDATION_AGENT_NAME }}
+          # Deprecated spelling, read only when the one above is unset, so an
+          # appliance that has not renamed its repository variable yet still
+          # deploys (issue #106). Its VALUE must already be an agent name.
+          VAR_FOUNDRY_RECOMMENDATION_AGENT_ID: ${{ vars.FOUNDRY_RECOMMENDATION_AGENT_ID }}
+          VAR_NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
+          TF_VAR_postgres_admin_password: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
+          TF_VAR_entra_client_secret: ${{ secrets.CNA_ENTRA_CLIENT_SECRET }}
+          TF_VAR_nextauth_secret: ${{ secrets.CNA_NEXTAUTH_SECRET }}
+          TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
+          TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
+          TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
+          TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
+        run: |
+          [ -n "$TF_VAR_local_admin_password" ] || unset TF_VAR_local_admin_password
+          optional_var() {
+            local VALUE="$1"
+            if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
+              echo ""
+            else
+              echo "$VALUE"
+            fi
+          }
+          # ai_engine_default must satisfy the Terraform cross-variable validation for
+          # the selected ai_mode: saas => azure-openai, byo-api => anthropic|openai.
+          # A repo variable that names an engine from the other mode is ignored.
+          AI_MODE="${AI_MODE}"
+          AI_ENGINE_DEFAULT=$(optional_var "$VAR_AI_ENGINE_DEFAULT")
+          if [ "$AI_MODE" = "byo-api" ]; then
+            case "$AI_ENGINE_DEFAULT" in anthropic|openai) ;; *) echo "::error::Set CNA_AI_ENGINE_DEFAULT to an approved BYO provider."; exit 1 ;; esac
+          else
+            AI_ENGINE_DEFAULT="azure-openai"
+          fi
+          AZURE_MCP_ENDPOINT=$(optional_var "$VAR_AZURE_MCP_ENDPOINT")
+          AZURE_MCP_TRANSPORT=$(optional_var "$VAR_AZURE_MCP_TRANSPORT")
+          AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
+          AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
+          DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$VAR_ALARM_NOTIFICATION_EMAIL")
+          FOUNDRY_PROJECT_ENDPOINT=$(optional_var "$VAR_FOUNDRY_PROJECT_ENDPOINT")
+          FOUNDRY_RECOMMENDATION_AGENT_NAME=$(optional_var "$VAR_FOUNDRY_RECOMMENDATION_AGENT_NAME")
+          if [ -z "$FOUNDRY_RECOMMENDATION_AGENT_NAME" ]; then
+            FOUNDRY_RECOMMENDATION_AGENT_NAME=$(optional_var "$VAR_FOUNDRY_RECOMMENDATION_AGENT_ID")
+            if [ -n "$FOUNDRY_RECOMMENDATION_AGENT_NAME" ]; then
+              echo "::warning::FOUNDRY_RECOMMENDATION_AGENT_ID is deprecated; rename the repository variable to FOUNDRY_RECOMMENDATION_AGENT_NAME. Its value must be the agent name, not an asst_... id (issue #106)."
+            fi
+          fi
+          # Pinned by the preceding step, never computed here: the publishing
+          # job and the applying job run minutes apart, and a clock in the plan
+          # body would put a different secret_expiration_date in each of the two
+          # plans, so the fingerprint could never match (AZURE #126).
+          : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
+
+          terraform plan -out=tfplan \
+            -var="github_owner=${{ github.repository_owner }}" \
+            -var="github_repository=${GITHUB_REPOSITORY#*/}" \
+            -var="api_image=${EFFECTIVE_API_IMAGE}" \
+            -var="web_image=${EFFECTIVE_WEB_IMAGE}" \
+            -var="entra_client_id=${VAR_ENTRA_CLIENT_ID}" \
+            -var="nextauth_url=${VAR_NEXTAUTH_URL}" \
+            -var="container_registry_username=${DOCKERHUB_NAMESPACE}" \
+            -var="ai_mode=${AI_MODE}" \
+            -var="ai_engine_default=${AI_ENGINE_DEFAULT}" \
+            -var="azure_mcp_endpoint=${AZURE_MCP_ENDPOINT}" \
+            -var="azure_mcp_transport=${AZURE_MCP_TRANSPORT:-streamable-http}" \
+            -var="aws_mcp_endpoint=${AWS_MCP_ENDPOINT}" \
+            -var="aws_mcp_transport=${AWS_MCP_TRANSPORT:-streamable-http}" \
+            -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
+            -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
+            -var="foundry_recommendation_agent_name=${FOUNDRY_RECOMMENDATION_AGENT_NAME}" \
+            -var="secret_expiration_date=${SECRET_EXPIRY}"
+
+      - name: Refuse a workload plan that destroys protected data
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PROTECTED_RESOURCE_TYPES: azurerm_log_analytics_workspace,azurerm_postgresql_flexible_server,azurerm_storage_account,azurerm_cognitive_account,azurerm_cognitive_deployment
+          PROTECTED_RESOURCE_ADDRESSES: module.ai[0].azapi_resource.foundry_project,module.ai.azapi_resource.foundry_project
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+
+
+      # The binding itself (AZURE #126). The digest covers the planned values
+      # and the plan's own variables as well as the addresses and actions, so a
+      # change that no published table could show still breaks it; SHA-256 is
+      # one-way, so hashing the secret variables is safe and none of them is
+      # published. The workload state's lineage and serial are recorded beside
+      # it: a plan may only be applied to the state it was made against, so a
+      # state that was replaced, rolled back or applied to in the meantime is
+      # refused even if the change set happened to come out the same. A
+      # greenfield workload has no state yet; both jobs then record `none` and
+      # still agree.
+      #
+      # PLAN_NEUTRALISED_VARIABLES is the one place this appliance diverges
+      # from the AWS sibling, and it must be spelled identically in the
+      # applying job. `deploy_runner_ip` is the public IP of the runner holding
+      # the firewall lease and reaches the CnaRunnerIp tag of the Key Vault and
+      # the storage account; `github_token` is a per-job App installation
+      # token. Both differ between these two jobs by design, so hashing them
+      # would fail every production deploy. plan_fingerprint.py folds them out
+      # and names them in the published summary.
+      - name: Fingerprint the workload plan for approval
+        id: workload_plan
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+          PLAN_NEUTRALISED_VARIABLES: deploy_runner_ip,github_token
+        run: |
+          set -euo pipefail
+          FINGERPRINT=$(terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/plan_fingerprint.py")
+          STATE=$(terraform state pull || echo "")
+          LINEAGE=$(printf '%s' "$STATE" | jq -r '.lineage // "none"' 2>/dev/null || echo "none")
+          SERIAL=$(printf '%s' "$STATE" | jq -r '.serial // "none"' 2>/dev/null || echo "none")
+          [ -n "$LINEAGE" ] || LINEAGE=none
+          [ -n "$SERIAL" ] || SERIAL=none
+          if [ -z "$FINGERPRINT" ]; then
+            echo "::error::The workload plan could not be fingerprinted, so nothing would bind the apply to this approval. Refusing to offer an unbound plan."
+            exit 1
+          fi
+          {
+            echo "fingerprint=$FINGERPRINT"
+            echo "state_lineage=$LINEAGE"
+            echo "state_serial=$SERIAL"
+          } >> "$GITHUB_OUTPUT"
+          echo "Workload plan fingerprint: $FINGERPRINT (state $LINEAGE, serial $SERIAL)"
+
+      - name: Reconcile runner firewall leases
+        if: always() && steps.azure_login.outcome == 'success'
+        run: bash scripts/ci/runner_firewall_window.sh cleanup
+
+
+  apply:
+    if: inputs.environment != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [plan, apply_platform]
+    # Prod apply runs under the 'hub' environment, which has a required-reviewer
+    # protection rule (manual approval gate) and a federated credential trusting
+    # subject environment:hub on the Prod deploy SP. Dev applies under 'dev'.
+    # This is the SECOND hub job of the deploy: its approval is the one bound to
+    # the workload plan apply_platform published (AZURE #126).
+    environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
+    # The platform is applied and the workload is first planned by
+    # `apply_platform`; this job re-plans the workload, proves the plan is the
+    # one that was approved and applies it. $GITHUB_ENV does not cross jobs, so
+    # the resolved image references are re-hydrated from the plan job's outputs.
+    # Without this the post-platform plan below passes empty image vars and
+    # container-app creation fails validation
+    # ("template.0.container.0.image to not be an empty string").
+    env:
+      EFFECTIVE_API_IMAGE: ${{ needs.plan.outputs.api_image }}
+      EFFECTIVE_WEB_IMAGE: ${{ needs.plan.outputs.web_image }}
+      EFFECTIVE_MIGRATOR_IMAGE: ${{ needs.plan.outputs.migrator_image }}
+    outputs:
+      frontdoor_endpoint_host_name: ${{ steps.export.outputs.frontdoor_endpoint_host_name }}
+      nextauth_url: ${{ steps.export.outputs.nextauth_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Terraform
+        # The Terraform CLI version is pinned once, in the composite action.
+        uses: ./.github/actions/setup-terraform
+
+      - *client-configuration
+
+      - name: Azure login with OIDC
+        id: azure_login
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43  # v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Reconcile abandoned runner firewall leases
+        run: bash scripts/ci/runner_firewall_window.sh prepare
 
       # The DB-migration and revision-restart steps below use `az containerapp job`,
       # which lives in the containerapp CLI extension (NOT in core az). GitHub-hosted
@@ -1317,14 +1747,6 @@ jobs:
             fi
           done
 
-      # The plan job no longer uploads a tfplan artifact — a saved plan file
-      # stores every variable value in plaintext (DEVOPS-002). Re-plan the
-      # platform here so the apply below has a fresh, in-job plan; the destructive
-      # -plan guard runs on it exactly as before. ai_mode is the only platform
-      # variable; everything else is defaulted or workload-scoped.
-      - name: Terraform plan (platform) — re-plan for apply
-        run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
-
       # The one call site in this repository that genuinely needs a write, and
       # the narrowest write that does the job. The apply creates or updates the
       # workload's two `github_actions_environment_variable` resources
@@ -1344,32 +1766,30 @@ jobs:
           permission-metadata: read
           permission-environments: write
 
-      # Applying a saved plan file (-out=tfplan) re-uses the variable values captured
-      # at plan time, so no -var / TF_VAR_* are passed here — Terraform rejects vars
-      # when applying a saved plan. Platform first (networking), then workload.
-      # A release must never delete or replace the Log Analytics workspace, the
-      # PostgreSQL server, the storage account or the Foundry account and its
-      # model deployment: a stale state layout (TODO.md T-103) or a missing
-      # `moved` block on the count-gated AI module (TODO.md T-101) would do
-      # exactly that, and it deletes history and configuration no re-apply
-      # brings back. Both saved plans are checked right before they are applied;
-      # a human fixes state (state rm / import / moved) or knowingly lifts the
-      # guard for one run.
-      - name: Refuse a platform plan that destroys protected data
+
+      # The approved plan's secret_expiration_date, not a fresh clock reading:
+      # re-computing it here would put a different value in this plan than in
+      # the one the reviewer approved, and the fingerprint would never match
+      # (AZURE #126). Empty is a refusal, which is what a dropped `needs:` or a
+      # renamed job output would leave behind.
+      - name: Adopt the approved secret expiration date
+        working-directory: .
         env:
-          PROTECTED_RESOURCE_TYPES: azurerm_log_analytics_workspace,azurerm_postgresql_flexible_server,azurerm_storage_account,azurerm_cognitive_account,azurerm_cognitive_deployment
-          PROTECTED_RESOURCE_ADDRESSES: module.ai[0].azapi_resource.foundry_project,module.ai.azapi_resource.foundry_project
-          PLAN_LABEL: ${{ inputs.environment }}/platform
-        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+          APPROVED_SECRET_EXPIRY: ${{ needs.apply_platform.outputs.secret_expiration_date }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPROVED_SECRET_EXPIRY" ]; then
+            echo "::error::No approved secret expiration date reached this job, so this plan could not be the approved one. Refusing."
+            exit 1
+          fi
+          echo "SECRET_EXPIRY=$APPROVED_SECRET_EXPIRY" >> "$GITHUB_ENV"
 
-      - name: Terraform apply (platform)
-        run: terraform apply -auto-approve tfplan
 
-      # Workload is re-planned here (not from a pre-computed artifact) because on a
-      # greenfield deploy the workload plan cannot succeed until platform exists.
-      # The plan job's workload tfplan is only valid on incremental (day-2) runs where
-      # platform infrastructure already exists. Re-planning after platform apply is
-      # correct in both cases: greenfield and incremental.
+      # Byte-identical to `apply_platform`'s step of the same name, and asserted
+      # so by ApprovedPlanBindingStructureTests. A variable passed in one job and
+      # not the other would make every production deploy fail the fingerprint
+      # check; a variable changed here alone would mean the reviewer approved a
+      # plan of something else.
       - name: Terraform plan (workload) — post-platform
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
@@ -1435,7 +1855,11 @@ jobs:
               echo "::warning::FOUNDRY_RECOMMENDATION_AGENT_ID is deprecated; rename the repository variable to FOUNDRY_RECOMMENDATION_AGENT_NAME. Its value must be the agent name, not an asst_... id (issue #106)."
             fi
           fi
-          SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
+          # Pinned by the preceding step, never computed here: the publishing
+          # job and the applying job run minutes apart, and a clock in the plan
+          # body would put a different secret_expiration_date in each of the two
+          # plans, so the fingerprint could never match (AZURE #126).
+          : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
 
           terraform plan -out=tfplan \
             -var="github_owner=${{ github.repository_owner }}" \
@@ -1456,6 +1880,45 @@ jobs:
             -var="foundry_project_endpoint=${FOUNDRY_PROJECT_ENDPOINT}" \
             -var="foundry_recommendation_agent_name=${FOUNDRY_RECOMMENDATION_AGENT_NAME}" \
             -var="secret_expiration_date=${SECRET_EXPIRY}"
+
+
+      # AZURE #126: the binding. The plan just produced must be the plan the
+      # reviewer approved on `apply_platform`, or nothing is applied. A
+      # mismatch is never something to retry past -- between the approval and
+      # this step the cloud, the state or the inputs changed, and a human has
+      # to look at the new plan. Fail closed: an empty approved fingerprint is
+      # a refusal too, because it is what a dropped `needs:` or a renamed
+      # output would leave behind. PLAN_NEUTRALISED_VARIABLES must be spelled
+      # exactly as it is in the publishing job, or the two digests are taken
+      # over different material and the comparison means nothing.
+      - name: Refuse a workload plan the approval did not cover
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          APPROVED_FINGERPRINT: ${{ needs.apply_platform.outputs.workload_plan_fingerprint }}
+          APPROVED_STATE_LINEAGE: ${{ needs.apply_platform.outputs.workload_state_lineage }}
+          APPROVED_STATE_SERIAL: ${{ needs.apply_platform.outputs.workload_state_serial }}
+          PLAN_NEUTRALISED_VARIABLES: deploy_runner_ip,github_token
+        run: |
+          set -euo pipefail
+          if [ -z "$APPROVED_FINGERPRINT" ]; then
+            echo "::error::No approved workload plan fingerprint reached this job, so nothing binds this apply to what a human approved. Refusing."
+            exit 1
+          fi
+          ACTUAL=$(terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/plan_fingerprint.py")
+          STATE=$(terraform state pull || echo "")
+          LINEAGE=$(printf '%s' "$STATE" | jq -r '.lineage // "none"' 2>/dev/null || echo "none")
+          SERIAL=$(printf '%s' "$STATE" | jq -r '.serial // "none"' 2>/dev/null || echo "none")
+          [ -n "$LINEAGE" ] || LINEAGE=none
+          [ -n "$SERIAL" ] || SERIAL=none
+          if [ "$ACTUAL" != "$APPROVED_FINGERPRINT" ]; then
+            echo "::error::The workload plan changed after it was approved (approved $APPROVED_FINGERPRINT, now $ACTUAL). Nothing is applied; re-run 210 so a human approves the plan that exists now."
+            exit 1
+          fi
+          if [ "$LINEAGE" != "$APPROVED_STATE_LINEAGE" ] || [ "$SERIAL" != "$APPROVED_STATE_SERIAL" ]; then
+            echo "::error::The workload state moved after the plan was approved (approved $APPROVED_STATE_LINEAGE serial $APPROVED_STATE_SERIAL, now $LINEAGE serial $SERIAL). Nothing is applied."
+            exit 1
+          fi
+          echo "Workload plan matches the approved plan: $ACTUAL (state $LINEAGE, serial $SERIAL)."
 
       - name: Refuse a workload plan that destroys protected data
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
