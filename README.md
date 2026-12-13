@@ -209,14 +209,42 @@ credential on it.
   compute module's default — and if a plaintext `CNA_API_INTERNAL_URL` is declared anywhere no
   such setting governs. The two facts are read together, because a plaintext URL is only safe
   while the encryption is on.
-- **What this does not give you.** Peer-to-peer encryption authenticates the apps in the
+- **Terraform writes this property but never reads it back.** `mutual_tls_enabled = true`
+  sets *two* ARM properties — `peerAuthentication.mtls.enabled` and
+  `peerTrafficConfiguration.encryption.enabled` — and azurerm v4.81.0's Read function
+  refreshes only the first. **A clean `terraform plan` does not prove the hop is
+  encrypted.** If peer-to-peer encryption is switched off out of band — the portal,
+  `az containerapp env update`, a policy remediation, a support action — state still says
+  `mutual_tls_enabled = true`, `plan` reports no drift, and the static guard above stays
+  green. This is issue #114; do not read a green plan as evidence about this hop.
+- **The one live check is in `210-deploy`.** After apply, the step *Verify peer-to-peer
+  encryption on the live environment* reads
+  `properties.peerTrafficConfiguration.encryption.enabled` off the deployed environment and
+  records the verdict in the deployment manifest, where the verify job's evaluator refuses
+  to call the release healthy unless it is `passed`. It never fails the apply itself — the
+  evidence is the verdict — and it has **three** outcomes, not two: `passed`, `failed` (read
+  it, it was off) and `unreadable` (the call failed or returned nothing, which an Azure CLI
+  whose API version does not surface `peerTrafficConfiguration` will do). `unreadable` is
+  not a pass. It catches drift at the next deploy only — nothing watches the property
+  between deploys.
+- **Encryption is not authorization.** Peer-to-peer encryption authenticates the apps in the
   environment, but Microsoft states the runtime "doesn't support authorization for access
-  control between applications". `CNA_API_TOKEN` is still what authorizes the call, and
-  anything else running in the environment can still reach cna-api. The tradeoff is
-  performance: enabling it "may increase response latency and reduce maximum throughput in
-  high-load scenarios". There is no separate charge.
-- **Static evidence only.** That the setting is declared is checked here. That the wire is
-  encrypted has not been observed against a deployed environment.
+  control between applications". `CNA_API_TOKEN` is still the only thing authorizing the
+  call, and anything else running in the environment can still reach cna-api.
+- **It is labelled public preview in the provider, and not in the docs.** azurerm's schema
+  marks `mutual_tls_enabled` "This feature is in public preview", while Microsoft's
+  Container Apps documentation page carries no preview banner. The discrepancy is
+  unresolved — worth an eye on the first deploy.
+- **When azurerm fixes this, remove the workaround.** On an azurerm bump (the constraint
+  lives in each root's and module's `providers.tf`; the resolved version in each root's
+  `.terraform.lock.hcl`), check whether the new provider reads
+  `peerTrafficConfiguration.encryption.enabled` back into state, or exposes
+  `peer_traffic_configuration` as its own argument. Either one closes #114 and the
+  post-deploy step and its guard cases can go. The same note sits in
+  `infra/terraform/modules/compute/providers.tf`, beside the constraint a bump edits, and
+  in that module's `variables.tf`, beside the variable that carries the setting.
+- **The tradeoff and the cost.** Enabling it "may increase response latency and reduce
+  maximum throughput in high-load scenarios". There is no separate charge.
 
 [ca-p2p]: https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment
 

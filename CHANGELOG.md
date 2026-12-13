@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Observed peer-to-peer encryption on the deployed environment, because Terraform cannot
+  (AZURE [#114](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/114),
+  follow-up to [#46](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/46)).**
+  `mutual_tls_enabled = true` writes two ARM properties — `peerAuthentication.mtls.enabled`
+  and `peerTrafficConfiguration.encryption.enabled` — but azurerm v4.81.0's Read function
+  reads only the first back into state. Turn peer-to-peer encryption off out of band and
+  `terraform plan` reports no drift while the static guard stays green: the one control the
+  appliance relies on for confidentiality on the cna-web -> cna-api hop is the one control
+  Terraform cannot see change.
+  - `210-deploy.yml` now reads
+    `properties.peerTrafficConfiguration.encryption.enabled` off the deployed environment
+    after apply, reusing the resource group and environment id already exported for the
+    Front Door approval rather than reconstructing names. Reading it needs no permission the
+    deploy identity does not already hold (`Container Apps ManagedEnvironments Contributor`
+    on the workload resource group; the job already calls `az containerapp env list` and
+    `az containerapp show` there).
+  - Like the AI Foundry path check in the same job it **never fails the apply — the evidence
+    is the verdict.** `scripts/ci/record_peer_encryption_evidence.py` writes the result into
+    the deployment manifest's `validation_checks`, and the verify job's evaluator already
+    refuses to call a release healthy while any check is neither `passed` nor
+    `not_applicable`. Failing the apply would abort a deploy after Terraform has written,
+    over a condition the apply cannot fix.
+  - **It does not fail open.** Three verdicts, not two: `passed`, `failed` (read it, it was
+    off) and `unreadable` — the az call failed, returned nothing, or returned something
+    unexpected, which is what an Azure CLI whose API version does not surface
+    `peerTrafficConfiguration` produces. `unreadable` is not a pass, it is reported with its
+    own message, and the evaluator refuses it. A check that reports success when it read
+    nothing is the shape of the deleted `gitleaks` job.
+  - `scripts/ci/test_container_apps_peer_encryption.py` gains the post-deploy half: the step
+    exists, carries the query, runs the recorder, sits between the manifest writer and the
+    upload, is not disabled by `continue-on-error`, an `if:` or a swallowed exit status, and
+    the evaluator still refuses a non-passed check. `VerdictTests` pins the three-way
+    verdict directly. No existing case was removed.
+  - Recorded in `README.md` that this property is write-only from Terraform's perspective —
+    **a clean `terraform plan` does not prove the hop is encrypted** — along with two facts
+    #114 asked to carry across: encryption is not authorization (the runtime "doesn't
+    support authorization for access control between applications", so `CNA_API_TOKEN`
+    remains the only thing authorizing the call), and `mutual_tls_enabled` carries a "public
+    preview" label in the provider schema while Microsoft's documentation page carries no
+    preview banner, which is unresolved. `infra/terraform/modules/compute/providers.tf`
+    carries the note an azurerm bump will meet: if a later provider reads the property back
+    or exposes `peer_traffic_configuration`, this workaround can be removed.
+  - **Not verified live.** No Azure session was available; the new check has never been run
+    against a deployed environment.
+
 - **Encrypted the cna-web -> cna-api hop inside the Container Apps environment
   (AZURE ARCH-03, [#46](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/46)).**
   The finding left one question open: what actually travels on that wire. Microsoft's current
