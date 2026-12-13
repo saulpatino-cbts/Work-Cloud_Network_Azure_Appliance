@@ -171,7 +171,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and no request was ever refused by a live Front Door, WAF or Container Apps environment.
   This is a static read of the Terraform plus offline guards, not live proof.
 
+### Notified
+- **Sibling and core notification for [#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109).** The AWS appliance carries the
+  identical `for root in dev/platform dev/workload prod/platform prod/workload` loop in its own
+  `300-validate.yml` and the identical `scripts/ci/tf_source.py`, so the defect and the fix are
+  byte-shareable. Issues opened in both; nothing compares the three repositories, so the mirror
+  is a human job. [#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106) needed no new notification: the core raised it and
+  [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145) already tracks the sibling half.
+
 ### Fixed
+- **`300-validate` enumerated its Terraform roots while the #97 guard discovered them, so the
+  next root would have been locked and never validated
+  ([#109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109)).**
+  The workflow carried `for root in dev/platform dev/workload prod/platform prod/workload`;
+  `TerraformToolchainPinTests` discovered roots from the tree instead — a directory under
+  `infra/terraform/` holding Terraform source that no other directory names as a local module
+  `source`. Two authoritative lists of the same thing, with nothing reconciling them. A new
+  `environments/<env>/<stack>` would have been **required** to carry a tracked
+  `.terraform.lock.hcl` (the guard discovers it) and **never** `fmt`-checked, `validate`d or
+  tested (the loop had not heard of it): the weaker treatment, applied silently, with the build
+  green. No current defect — the four roots that exist were all covered — which is why this is
+  recorded as the removal of a second source of truth rather than as an outage.
+  It is the shape [#97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97) was about, and the shape `COSIGN_VERSION` demonstrated
+  when one of its eight pins sat a release behind inside a job's `env:` while every guard passed.
+  - Discovery now lives once, in `scripts/ci/tf_source.py` — beside the file discovery, comment
+    classifier and line-ending normalisation issue [#105](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/105) consolidated there —
+    as `terraform_source_directories()`, `local_module_directories()` and `terraform_roots()`.
+    `.tf.json` counts: Terraform loads it exactly like `.tf` and it matches no `*.tf` glob.
+  - `scripts/ci/terraform_roots.py` is how a shell reaches that one rule. It prints each root as
+    a repository-relative posix path, and `--with-tests` narrows the list to the roots carrying a
+    `*.tftest.hcl` suite. It exits 1 with nothing on stdout when discovery finds no root, because
+    a caller looping over an empty list would validate nothing and report success.
+  - `300-validate`'s validate step and its `terraform test` step both loop over that output. The
+    test step had hardcoded two paths for the same reason the validate step had hardcoded four,
+    and would have skipped a new root's tests just as quietly. The `fmt` step needs no list — it
+    is `-recursive` over the whole tree — and a new assertion holds it that way.
+  - `TerraformToolchainPinTests` no longer carries its own copy of the discovery or of
+    `strip_hcl_comments`; both now come from `tf_source`. No assertion was weakened: the local
+    stripper it replaces was strictly worse, treating an apostrophe in a comment (`# don't`) as
+    the start of a string and swallowing what followed.
+  - The new assertions **measure** coverage rather than reading intent out of the YAML. They
+    execute each step's own shell body against a `terraform` that records its arguments instead
+    of running, and require the set of `-chdir=` directories the step actually reaches to EQUAL
+    the discovered set. A second hardcoded list that happened to agree today would satisfy a
+    textual check; it does not satisfy this one, and a separate assertion refuses a root path
+    written in the workflow at all.
+  - Six cases added to `test_terraform_toolchain_pin_mutations.py`, which runs every case twice
+    over a staged sandbox. `NEW_ROOT_IS_LOCKED_BUT_NEVER_VALIDATED` reproduces the defect end to
+    end — a complete new root with its lock file, plus the pre-#109 workflow — and the guard goes
+    red through `test_300_validate_reaches_every_discovered_root`.
+    `A_NEW_ROOT_NEEDS_NO_EDIT_TO_300` is the same tree with the workflow left alone and must stay
+    green: that pair is the acceptance criterion of #109, measured rather than asserted.
+- **`FOUNDRY_RECOMMENDATION_AGENT_ID` stopped being an id
+  ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106),
+  [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228),
+  sibling [AWS #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145)).**
+  Core PR [#243](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/243) migrated `cna/ai_engine/foundry_agent_client.py` to the
+  `azure-ai-projects` 2.x Responses surface. **2.x addresses a Foundry agent by name; there is no
+  lookup that accepts an `asst_...` id.** This is a change to runtime-contract item 4 — a variable
+  the images read and this appliance's Terraform injects — so the whole chain is renamed to
+  `FOUNDRY_RECOMMENDATION_AGENT_NAME`: the repository variable, the `VAR_*` plumbing in `210`
+  (both jobs), `350` and `360`, the Terraform variable
+  `foundry_recommendation_agent_name` in both workload roots, and the container env key in both
+  `locals.tf`.
+  - **The value is now an agent *name*, not an id.** A value that is still an `asst_...` id is
+    rejected by the 2.x client, and recommendation enrichment degrades to MCP and then the
+    offline library — silently, by design. Change the repository variable's value before the
+    images carrying core #228 are deployed; renaming the variable can follow.
+  - The deprecated `FOUNDRY_RECOMMENDATION_AGENT_ID` repository variable is still read, only when
+    the new name is unset, so an appliance that has not been renamed yet still deploys and its
+    drift plan still matches what `210` applied. `210` emits a `::warning::` when it falls back.
+    Core keeps accepting the old env key as an alias, so only the new key is injected.
+  - Not renamed: `architecture-blueprint/`. It is a point-in-time snapshot (a generator, its
+    `.drawio` output and its data files), no CI gate reads it, and regenerating a diagram is a
+    separate, change-controlled operation. Its `FOUNDRY_RECOMMENDATION_AGENT_ID` mentions are
+    therefore stale until it is next regenerated.
+  - **Not verified:** neither repository has a live Microsoft Foundry project, so nothing here
+    proves a 2.x call succeeds. What is proven is that the appliance injects the current key and
+    that the old repository variable still reaches Terraform.
+
 - **The assessment scanner was granted Reader only, so three gateway BGP lookups could never
   succeed, with no way to opt in and nothing saying what the client lost
   ([#103](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/103),

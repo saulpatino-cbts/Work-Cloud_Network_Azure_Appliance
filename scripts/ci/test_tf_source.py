@@ -14,6 +14,9 @@ wrong deletes the rest of the file and turns every assertion after it green.
 Standard library only: CI runs this with a bare `python3`.
 """
 
+import contextlib
+import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -159,6 +162,159 @@ class DiscoveryTests(unittest.TestCase):
                 [path.name for path in tf_source.terraform_files(root)],
                 ["main.tf", "deep.tf"],
             )
+
+
+class RootDiscoveryTests(unittest.TestCase):
+    """`terraform_roots()` -- the one answer to "which directories are roots?"
+
+    `300-validate.yml` and `TerraformToolchainPinTests` both ask this question,
+    and before issue #109 they answered it separately: the guard discovered,
+    the workflow listed four paths. The cases below are the properties both
+    sides now depend on, so a change that quietly narrows discovery is caught
+    here rather than by a root silently losing its validation.
+    """
+
+    def tree(self, directory, files):
+        root = Path(directory)
+        for relative, body in files.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+        return root
+
+    def names(self, root, found):
+        return sorted(path.relative_to(root).as_posix() for path in found)
+
+    def test_the_repository_roots_are_the_four_environment_stacks(self):
+        roots = sorted(
+            path.relative_to(tf_source.TERRAFORM).as_posix()
+            for path in tf_source.terraform_roots()
+        )
+        self.assertEqual(
+            roots,
+            [
+                "environments/dev/platform",
+                "environments/dev/workload",
+                "environments/prod/platform",
+                "environments/prod/workload",
+            ],
+        )
+
+    def test_a_called_module_is_not_a_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.tree(
+                directory,
+                {
+                    "stack/main.tf": 'module "m" {\n  source = "../mod"\n}\n',
+                    "mod/main.tf": "x = 1\n",
+                },
+            )
+            self.assertEqual(self.names(root, tf_source.terraform_roots(root)), ["stack"])
+
+    def test_a_module_that_lost_its_caller_becomes_a_root(self):
+        """Loud and correct: an unreferenced directory is no longer a module."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.tree(
+                directory, {"stack/main.tf": "x = 1\n", "mod/main.tf": "y = 1\n"}
+            )
+            self.assertEqual(
+                self.names(root, tf_source.terraform_roots(root)), ["mod", "stack"]
+            )
+
+    def test_a_commented_out_module_call_does_not_hide_a_root(self):
+        """The escape that would excuse a root from a lock file and validation."""
+        for comment in ("# ", "// ", "/* ", ""):
+            closing = " */" if comment == "/* " else ""
+            with self.subTest(comment=comment or "uncommented"):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = self.tree(
+                        directory,
+                        {
+                            "stack/main.tf": "x = 1\n",
+                            "mod/main.tf": '%ssource = "../stack"%s\n'
+                            % (comment, closing),
+                        },
+                    )
+                    found = self.names(root, tf_source.terraform_roots(root))
+                    if comment:
+                        self.assertIn("stack", found)
+                    else:
+                        self.assertNotIn("stack", found)
+
+    def test_a_json_root_is_discovered(self):
+        """`.tf.json` is loaded exactly like `.tf` and matches no `*.tf` glob."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.tree(directory, {"stack/main.tf.json": '{"x": 1}\n'})
+            self.assertEqual(self.names(root, tf_source.terraform_roots(root)), ["stack"])
+
+    def test_the_provider_cache_is_not_a_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.tree(
+                directory,
+                {"stack/main.tf": "x = 1\n", "stack/.terraform/modules/v.tf": "y = 1\n"},
+            )
+            self.assertEqual(self.names(root, tf_source.terraform_roots(root)), ["stack"])
+
+
+class RootDiscoveryCommandTests(unittest.TestCase):
+    """`scripts/ci/terraform_roots.py`, which is how a shell asks the same thing."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import terraform_roots  # noqa: PLC0415
+
+        self.module = terraform_roots
+
+    def test_the_command_prints_what_the_reader_discovers(self):
+        self.assertEqual(
+            self.module.discovered_roots(),
+            [
+                path.resolve().relative_to(tf_source.ROOT).as_posix()
+                for path in tf_source.terraform_roots()
+            ],
+        )
+
+    def test_with_tests_is_a_subset_that_is_not_empty(self):
+        every = set(self.module.discovered_roots())
+        tested = set(self.module.discovered_roots(with_tests=True))
+        self.assertTrue(tested <= every)
+        self.assertNotEqual(
+            tested, set(), "no root carries a *.tftest.hcl suite; 300 would test nothing"
+        )
+        for root in tested:
+            self.assertTrue(
+                self.module.has_tests(tf_source.ROOT / root),
+                "%s was reported as having tests and has none" % root,
+            )
+
+    def test_an_unknown_argument_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.module.main(["terraform_roots.py", "--everything"]), 2)
+
+    def test_the_command_prints_every_root_and_exits_zero(self):
+        """The contract 300-validate's `while IFS= read -r` depends on."""
+        stream = io.StringIO()
+        status = self.module.main(["terraform_roots.py"], stream=stream)
+        self.assertEqual(status, 0)
+        self.assertEqual(stream.getvalue().split(), self.module.discovered_roots())
+
+    def test_the_output_is_lf_separated_on_every_platform(self):
+        """Observed, not feared: a bare `print` writes CRLF on Windows, `read
+        -r` keeps the carriage return, and `terraform -chdir=<dir>\r` fails
+        with "The filename, directory name, or volume label syntax is
+        incorrect". CI is Linux and would never have shown it."""
+        completed = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "terraform_roots.py")],
+            capture_output=True,
+            timeout=60,
+            cwd=str(tf_source.ROOT),
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8"))
+        self.assertNotIn(b"\r", completed.stdout)
+        self.assertEqual(
+            completed.stdout.decode("utf-8").split("\n")[:-1],
+            self.module.discovered_roots(),
+        )
 
 
 if __name__ == "__main__":

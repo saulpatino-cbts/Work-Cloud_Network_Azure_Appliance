@@ -246,3 +246,89 @@ def _looks_like_path(source):
         # HCL text short enough to look like a path can still hold characters
         # the platform refuses in one. That is text, not a path.
         return False
+
+
+# ---------------------------------------------------------------------------
+# ROOT DISCOVERY (issue #109)
+#
+# A Terraform ROOT is a directory holding Terraform source that no other
+# directory calls as a local module. It is the set `terraform init` is run in,
+# the set that must carry a `.terraform.lock.hcl`, and the set `300-validate`
+# must `fmt`-check and `validate`.
+#
+# It lives here, beside file discovery, because it was written twice: the #97
+# guard in `test_workflow_regressions.py` discovered it from the tree while
+# `300-validate.yml` enumerated four paths in a shell `for` loop. Nothing
+# reconciled the two, so a new `environments/<env>/<stack>` would have been
+# required to carry a lock file and never validated -- the weaker treatment,
+# silently, with the build green. One rule, in one place, cannot disagree with
+# itself; `scripts/ci/terraform_roots.py` is how the workflow reaches it.
+#
+# `.tf.json` counts. Terraform loads it exactly like `.tf` and it matches no
+# `*.tf` glob, so a root written in JSON would be invisible to discovery that
+# only looked for HCL. `test_terraform_source_integrity.py` refuses the form
+# repo-wide, but discovery must still see one in order for that refusal to be
+# reached rather than stepped around.
+# ---------------------------------------------------------------------------
+
+#: A local module reference, in HCL (`source = "../x"`) and in `.tf.json`
+#: (`"source": "../x"`) alike. Only relative paths: a registry or git source
+#: does not make a directory of this repository a module.
+LOCAL_MODULE_SOURCE = re.compile(r'"?source"?\s*[:=]\s*"(\.[^"]*)"')
+
+
+def terraform_source_directories(directory=None):
+    """Every directory under `directory` holding Terraform source of any form.
+
+    Unlike `terraform_files()` this counts `.tf.json` too: see the section
+    comment above.
+    """
+    base = TERRAFORM if directory is None else Path(directory)
+    directories = set()
+    for path in base.rglob("*"):
+        if not path.is_file() or set(path.parts) & set(EXCLUDED_DIRECTORIES):
+            continue
+        if path.name.endswith(TERRAFORM_SUFFIXES):
+            directories.add(path.parent)
+    return directories
+
+
+def terraform_source_files_in(directory):
+    """Terraform source directly in `directory`, `.tf` and `.tf.json` alike."""
+    directory = Path(directory)
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file() and path.name.endswith(TERRAFORM_SUFFIXES)
+    )
+
+
+def local_module_directories(directory=None):
+    """Directories some other directory calls as a local module.
+
+    Comments are removed through `strip_comments` first. The dangerous
+    direction is a commented-out `source = "./x"`: left in, it would mark a
+    real root as a module and excuse it from both a lock file and validation.
+    """
+    referenced = set()
+    for source_directory in terraform_source_directories(directory):
+        for path in terraform_source_files_in(source_directory):
+            body = strip_comments(read(path))
+            for relative in LOCAL_MODULE_SOURCE.findall(body):
+                try:
+                    referenced.add((source_directory / relative).resolve())
+                except OSError:
+                    continue
+    return referenced
+
+
+def terraform_roots(directory=None):
+    """Every ROOT: a Terraform directory that nothing calls as a module.
+
+    A directory that becomes unreferenced -- a module whose only caller was
+    deleted, say -- turns into a root here and starts demanding a lock file and
+    validation. That is a loud, correct failure: it is also no longer a module.
+    """
+    return sorted(
+        terraform_source_directories(directory) - local_module_directories(directory)
+    )
