@@ -9,6 +9,7 @@ resource "azurerm_container_app_environment" "this" {
   resource_group_name                = var.resource_group_name
   log_analytics_workspace_id         = var.log_analytics_workspace_id
   internal_load_balancer_enabled     = var.container_apps_internal_only
+  mutual_tls_enabled                 = var.container_apps_peer_to_peer_encryption_enabled
   public_network_access              = var.container_apps_public_network_access
   infrastructure_subnet_id           = var.infrastructure_subnet_id
   infrastructure_resource_group_name = local.container_apps_infra_resource_group_name

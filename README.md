@@ -179,6 +179,47 @@ post-deploy health check cannot quietly come to depend on the route this design 
 
 [ca-networking]: https://learn.microsoft.com/azure/container-apps/networking#public-network-access
 
+### Traffic *inside* the environment
+
+Front Door protects the way in. It says nothing about the hop that happens next: cna-web
+calls cna-api at `http://<prefix>-ca-api`, and presents `CNA_API_TOKEN` as a bearer token on
+every request. Microsoft is explicit about what that hop carries by default —
+"traffic between container apps in the same environment uses HTTP", and
+"[b]y default, peer-to-peer encryption is disabled" ([peer-to-peer encryption][ca-p2p]).
+So until AZURE ARCH-03 (issue #46) the hop was plaintext on the environment's subnet, with a
+credential on it.
+
+- The environment now has **peer-to-peer TLS encryption** on
+  (`container_apps_peer_to_peer_encryption_enabled = true`, stated in every workload root and
+  defaulted on in the compute module). Azure encrypts every leg inside the environment with a
+  private certificate it manages and rotates itself.
+- **The `http://` in `CNA_API_INTERNAL_URL` is correct and deliberate, not an oversight.** It
+  is the scheme the application speaks to its local proxy, not what travels on the wire. A
+  call by *app name* is "sent directly to app B and [is] TLS encrypted" once the setting is
+  on, and Microsoft's guidance is that the application "usually doesn't need to care whether
+  the traffic is encrypted".
+- **Writing `https://` instead would be worse, not better.** A call to an app's *FQDN* is
+  first routed to the edge ingress proxy, which terminates TLS — so without the environment
+  setting the proxy-to-app leg stays plaintext and the scheme change only moves the
+  plaintext. Microsoft also warns that internal HTTPS makes certificate verification the
+  caller's problem, "because the domain name might not match the certificate's Common Name
+  (CN) or Subject Alternative Name (SAN)". Nothing here does that verification.
+- `scripts/ci/test_container_apps_peer_encryption.py` fails the build if the setting drifts —
+  on **any** `azurerm_container_app_environment` in the tree, in any workload root, or in the
+  compute module's default — and if a plaintext `CNA_API_INTERNAL_URL` is declared anywhere no
+  such setting governs. The two facts are read together, because a plaintext URL is only safe
+  while the encryption is on.
+- **What this does not give you.** Peer-to-peer encryption authenticates the apps in the
+  environment, but Microsoft states the runtime "doesn't support authorization for access
+  control between applications". `CNA_API_TOKEN` is still what authorizes the call, and
+  anything else running in the environment can still reach cna-api. The tradeoff is
+  performance: enabling it "may increase response latency and reduce maximum throughput in
+  high-load scenarios". There is no separate charge.
+- **Static evidence only.** That the setting is declared is checked here. That the wire is
+  encrypted has not been observed against a deployed environment.
+
+[ca-p2p]: https://learn.microsoft.com/azure/container-apps/ingress-environment-configuration#peer-to-peer-encryption-in-the-azure-container-apps-environment
+
 ---
 
 ## Operating the appliance
