@@ -106,6 +106,7 @@ REQUIRED_GUARDS = (
     "test_least_privilege_rbac.py",
     "test_workload_root_parity.py",
     "test_workflow_regressions.py",
+    "test_sibling_shared_files.py",
     "test_terraform_toolchain_pin_mutations.py",
     "test_verify_image_signature.sh",
     "test_validate_client_config.sh",
