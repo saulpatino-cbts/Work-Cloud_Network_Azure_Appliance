@@ -5,6 +5,14 @@ name: "000 · Bootstrap Backend"
 # separate tfstate RG that follows the same naming convention, and imports the
 # workload RG into the selected environment state. The setup script writes the
 # TFSTATE_* GitHub Variables ahead of time; this workflow confirms them.
+#
+# State backend hardening (Azure only): enables blob versioning on the state
+# account (no lifecycle policy, no expiry — retention is an operator decision),
+# creates the container through the control plane (no account key is read),
+# and grants the running identity Storage Blob Data Contributor on the state
+# CONTAINER. With `disable_shared_key` it then proves Entra ID access and only
+# afterwards disables Shared Key, failing closed (see the cutover steps below
+# and README "Terraform state backend").
 
 on:
   workflow_dispatch:
@@ -42,6 +50,11 @@ on:
         required: true
         default: tfstate
         type: string
+      disable_shared_key:
+        description: "Disable Shared Key on the state account AFTER proving Entra ID access to the container. Requires the TFSTATE_USE_AZUREAD_AUTH variable to be true; fails closed, leaving Shared Key enabled, if the proof fails."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   id-token: write
@@ -77,6 +90,10 @@ jobs:
       TFSTATE_RESOURCE_GROUP: ${{ inputs.tfstate_resource_group || format('rg-cna-{0}-{1}-tfstate', inputs.environment, inputs.region_short) }}
       AZURE_REGION_SHORT: ${{ inputs.region_short }}
       AZURE_LOCATION: ${{ inputs.location }}
+      DISABLE_SHARED_KEY: ${{ inputs.disable_shared_key }}
+      # State backend data-plane auth: unset/false = Shared Key (legacy),
+      # true = Entra ID. Validated by scripts/ci/tfstate_backend_auth.sh.
+      TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -139,6 +156,26 @@ jobs:
           echo "TFSTATE_RG=$TFSTATE_RG" >> "$GITHUB_ENV"
           echo "TFSTATE_KEY=${ENVIRONMENT}.terraform.tfstate" >> "$GITHUB_ENV"
 
+      - name: Resolve state backend auth mode
+        # Fails before any resource is created or changed: an unreadable
+        # TFSTATE_USE_AZUREAD_AUTH, or a request to disable Shared Key while
+        # Terraform would still authenticate with the account key, stops here.
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
+          case "$DISABLE_SHARED_KEY" in
+            true | false) ;;
+            *)
+              echo "::error::disable_shared_key must be true or false."
+              exit 1
+              ;;
+          esac
+          if [[ "$DISABLE_SHARED_KEY" == "true" && "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
+            echo "::error::disable_shared_key=true requires the TFSTATE_USE_AZUREAD_AUTH variable to be 'true' for this environment. Every 'terraform init' still authenticates to state with the account key otherwise, and would fail the moment Shared Key is disabled. Nothing has been changed."
+            exit 1
+          fi
+          echo "State backend data-plane auth: $TFSTATE_BACKEND_AUTH_MODE"
+          echo "TFSTATE_BACKEND_AUTH_MODE=$TFSTATE_BACKEND_AUTH_MODE" >> "$GITHUB_ENV"
+
       - name: Verify target subscription
         env:
           VAR_TARGET_SUBSCRIPTION_NAME: ${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}
@@ -157,6 +194,45 @@ jobs:
             echo "::error::Authenticated to subscription '$SUB_NAME', but AZURE_TARGET_SUBSCRIPTION_NAME expects '$EXPECTED_SUB_NAME'"
             exit 1
           fi
+
+      - name: Gate the Shared Key cutover on the configured, existing backend
+        # Runs after login and before any resource is created. With
+        # disable_shared_key=true the dispatch must target exactly the backend
+        # every other workflow uses (the TFSTATE_* variables), and that storage
+        # account must already exist — the cutover is for a live backend, never
+        # one this run is about to create or a typo'd look-alike.
+        if: ${{ inputs.disable_shared_key }}
+        env:
+          VAR_TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+          VAR_TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+          VAR_TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+        run: |
+          MISMATCH=0
+          if [[ -z "$VAR_TFSTATE_RESOURCE_GROUP" || "$TFSTATE_RG" != "$VAR_TFSTATE_RESOURCE_GROUP" ]]; then
+            echo "::error::Resolved tfstate resource group '$TFSTATE_RG' does not equal the TFSTATE_RESOURCE_GROUP variable '$VAR_TFSTATE_RESOURCE_GROUP'."
+            MISMATCH=1
+          fi
+          if [[ -z "$VAR_TFSTATE_STORAGE_ACCOUNT" || "$TFSTATE_STORAGE_ACCOUNT" != "$VAR_TFSTATE_STORAGE_ACCOUNT" ]]; then
+            echo "::error::Input tfstate_storage_account '$TFSTATE_STORAGE_ACCOUNT' does not equal the TFSTATE_STORAGE_ACCOUNT variable '$VAR_TFSTATE_STORAGE_ACCOUNT'."
+            MISMATCH=1
+          fi
+          if [[ -z "$VAR_TFSTATE_CONTAINER" || "$TFSTATE_CONTAINER" != "$VAR_TFSTATE_CONTAINER" ]]; then
+            echo "::error::Input tfstate_container '$TFSTATE_CONTAINER' does not equal the TFSTATE_CONTAINER variable '$VAR_TFSTATE_CONTAINER'."
+            MISMATCH=1
+          fi
+          if [[ "$MISMATCH" != "0" ]]; then
+            echo "::error::disable_shared_key=true only acts on the configured state backend. Nothing has been changed."
+            exit 1
+          fi
+          if ! az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --query id --output tsv >/dev/null; then
+            echo "::error::disable_shared_key=true requires the state account '${TFSTATE_STORAGE_ACCOUNT}' to already exist in '$TFSTATE_RG' (or it could not be read). Run 000 without disable_shared_key first. Nothing has been changed."
+            exit 1
+          fi
+          echo "Shared Key cutover targets the configured, existing backend ${TFSTATE_RG}/${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}."
 
       - name: Create workload resource group
         run: |
@@ -236,76 +312,124 @@ jobs:
             sleep 15
           done
 
-      - name: Create blob container
+      - name: Enable blob versioning on the state account
+        # Every write of a state file keeps the previous one as a version, so a
+        # bad apply or a corrupted write can be recovered from. Deliberately NOT
+        # configured here: a lifecycle management policy, version expiry, or
+        # blob/container soft-delete retention. Each needs a retention period,
+        # which is an operator decision (README "Terraform state backend"), and
+        # a number chosen here would be a hardcoded value. Versions are kept
+        # until an operator decides otherwise.
         run: |
-          az account set \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --only-show-errors
-
-          # The storage account key reaches `az` through AZURE_STORAGE_KEY, not
-          # through `--account-key`. Same rule as AZURE ARCH-19 (issue #62): a
-          # credential on a command line sits in `/proc/<pid>/cmdline`, which
-          # is world-readable, and in whatever `ps`, a process-auditing agent
-          # or a diagnostic collector captures. It does not stop a process
-          # running as the same uid — that one can read the environment too —
-          # but it removes the cross-uid and the snapshot exposure, which the
-          # environment variable does not have. `az storage container show`
-          # and `create` both document the variable — "--account-key: Storage
-          # account key. Must be used in conjunction with storage account name
-          # or service endpoint. Environment variable: AZURE_STORAGE_KEY"
-          # (https://learn.microsoft.com/cli/azure/storage/container,
-          # read 2026-12-12) — so this is the same authentication, not a
-          # weaker one. `scripts/ci/test_no_secrets_on_command_lines.py` fails
-          # the build if `--account-key` comes back.
-          AZURE_STORAGE_KEY=$(az storage account keys list \
+          az storage account blob-service-properties update \
+            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --enable-versioning true \
+            --only-show-errors \
+            --output none
+          VERSIONING=$(az storage account blob-service-properties show \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --query "[0].value" \
-            --output tsv)
-          export AZURE_STORAGE_KEY
-          if az storage container show \
-            --name "${TFSTATE_CONTAINER}" \
-            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" >/dev/null 2>&1; then
-            echo "Blob container '${TFSTATE_CONTAINER}' already exists; skipping creation."
-          else
-            az storage container create \
-              --name "${TFSTATE_CONTAINER}" \
-              --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}"
-          fi
-          unset AZURE_STORAGE_KEY
-
-      - name: Assign Storage Blob Data Contributor to CI identity
-        run: |
-          az account set \
+            --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --only-show-errors
+            --query isVersioningEnabled \
+            --output tsv)
+          if [[ "$VERSIONING" != "true" ]]; then
+            echo "::error::Blob versioning on '${TFSTATE_STORAGE_ACCOUNT}' reads '$VERSIONING' after enabling it."
+            exit 1
+          fi
+          echo "Blob versioning is enabled on '${TFSTATE_STORAGE_ACCOUNT}'."
 
+      - name: Create blob container
+        # Control plane only (`az storage container-rm`, Microsoft.Storage
+        # resource provider): no account key is read and no data-plane call is
+        # made, so this step works whether Shared Key is enabled or not and
+        # needs no Storage Blob Data role. `exists` fails on any error other
+        # than "not found", so an authorization failure stops the run instead
+        # of being read as "missing, create it".
+        run: |
+          EXISTS=$(az storage container-rm exists \
+            --name "${TFSTATE_CONTAINER}" \
+            --storage-account "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --query exists \
+            --output tsv)
+          if [[ "$EXISTS" == "true" ]]; then
+            echo "Blob container '${TFSTATE_CONTAINER}' already exists; skipping creation."
+          elif [[ "$EXISTS" == "false" ]]; then
+            az storage container-rm create \
+              --name "${TFSTATE_CONTAINER}" \
+              --storage-account "${TFSTATE_STORAGE_ACCOUNT}" \
+              --resource-group "$TFSTATE_RG" \
+              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+              --public-access off \
+              --only-show-errors \
+              --output none
+          else
+            echo "::error::Could not determine whether container '${TFSTATE_CONTAINER}' exists (got '$EXISTS')."
+            exit 1
+          fi
+
+      - name: Ensure Storage Blob Data Contributor covers the state container
+        # This job runs under `environment:`, so it authenticates as that
+        # environment's AZURE_CLIENT_ID (the Dev deploy SP, or the Prod SP under
+        # `hub`), which usually CANNOT write role assignments in the tfstate RG.
+        # So the check is for an EFFECTIVE grant: any Storage Blob Data
+        # Contributor assignment at the container, account, RG or subscription
+        # scope already covers the container, and then
+        # nothing is created and nothing is touched. Only when no grant covers
+        # it is one created — at CONTAINER scope, never the account. A failed
+        # create stops the run: scripts/Initialize-CnaGitHubSecrets.ps1, run by
+        # an operator who can assign roles, is what grants it. Existing broader
+        # grants are deliberately left in place by this change (README
+        # "Terraform state backend").
+        run: |
           STORAGE_ID=$(az storage account show \
             --name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --query id --output tsv)
+          if [[ -z "$STORAGE_ID" ]]; then
+            echo "::error::Could not resolve the resource id of '${TFSTATE_STORAGE_ACCOUNT}'."
+            exit 1
+          fi
+          CONTAINER_SCOPE="${STORAGE_ID}/blobServices/default/containers/${TFSTATE_CONTAINER}"
           # Get the service principal object ID for the federated OIDC identity
           CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv)
-          ASSIGNMENT_COUNT=$(az role assignment list \
-            --assignee-object-id "$CLIENT_OID" \
-            --scope "$STORAGE_ID" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --query "[?roleDefinitionName=='Storage Blob Data Contributor'] | length(@)" \
-            --output tsv)
-          if [[ "$ASSIGNMENT_COUNT" == "0" ]]; then
-            az role assignment create \
-              --role "Storage Blob Data Contributor" \
-              --assignee-object-id "$CLIENT_OID" \
-              --assignee-principal-type ServicePrincipal \
-              --scope "$STORAGE_ID" \
-              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}"
-          else
-            echo "Storage Blob Data Contributor assignment already exists; skipping."
+          if [[ -z "$CLIENT_OID" ]]; then
+            echo "::error::Could not resolve the service principal object id of the identity this job runs as."
+            exit 1
           fi
+          # --include-inherited: assignments at the container AND every parent
+          # scope (account, RG, subscription) — the grants
+          # that are actually effective on the container. A listing failure
+          # stops the step (bash -e); it is never read as "no grant".
+          COVERING_SCOPES=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$CONTAINER_SCOPE" \
+            --include-inherited \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --query "[?roleDefinitionName=='Storage Blob Data Contributor'].scope" \
+            --output tsv)
+          if [[ -n "$COVERING_SCOPES" ]]; then
+            echo "Storage Blob Data Contributor already covers the state container through:"
+            while IFS= read -r scope; do echo "  $scope"; done <<< "$COVERING_SCOPES"
+            echo "Skipping creation; existing grants are left untouched."
+            exit 0
+          fi
+          echo "No Storage Blob Data Contributor grant covers the state container; creating one at container scope."
+          if ! az role assignment create \
+            --role "Storage Blob Data Contributor" \
+            --assignee-object-id "$CLIENT_OID" \
+            --assignee-principal-type ServicePrincipal \
+            --scope "$CONTAINER_SCOPE" \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --output none; then
+            echo "::error::This identity holds no Storage Blob Data Contributor grant covering '${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}' and cannot create one. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 (it grants the role on the container to the CI and environment deploy identities), or have an operator grant Storage Blob Data Contributor on the container scope '$CONTAINER_SCOPE' to object id $CLIENT_OID, then re-run 000."
+            exit 1
+          fi
+          echo "Assigned Storage Blob Data Contributor on the state container."
 
       - name: Terraform init for bootstrap state
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
@@ -314,13 +438,16 @@ jobs:
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --only-show-errors
 
+          # Honours TFSTATE_USE_AZUREAD_AUTH. With it true, a successful init
+          # here is part of the proof the Shared Key cutover below relies on.
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           for attempt in $(seq 1 10); do
             if terraform init \
               -backend-config="resource_group_name=$TFSTATE_RG" \
               -backend-config="storage_account_name=${TFSTATE_STORAGE_ACCOUNT}" \
               -backend-config="container_name=${TFSTATE_CONTAINER}" \
               -backend-config="key=$TFSTATE_KEY" \
-              -backend-config="use_oidc=true"; then
+              "${TFSTATE_BACKEND_AUTH_ARGS[@]}"; then
               exit 0
             fi
             if [[ "$attempt" == "10" ]]; then
@@ -342,10 +469,119 @@ jobs:
             terraform import -input=false azurerm_resource_group.this "$RG_ID"
           fi
 
+      # ── Shared Key cutover (only with disable_shared_key=true) ──────────────
+      # Order is the safety property, and each step relies on the default
+      # `success()` condition: a step runs only if every earlier step passed.
+      #   1. "Resolve state backend auth mode" refused to start unless
+      #      TFSTATE_USE_AZUREAD_AUTH=true, and "Gate the Shared Key cutover"
+      #      refused unless the inputs equal the TFSTATE_* variables and the
+      #      state account already existed — both before anything was created.
+      #   2. "Terraform init for bootstrap state" (and the import) already
+      #      reached the state with use_azuread_auth=true.
+      #   3. The Entra probe below proves a blob round trip without the key,
+      #      and that the platform state blob is visible through Entra ID.
+      #   4. Only then is Shared Key disabled — and that step also requires the
+      #      probe's own `proved` output, so it cannot run on a skipped probe.
+      #   5. The account is re-read and the probe re-run after the change.
+      - name: Prove Entra ID data-plane access to the state container
+        id: entra_probe
+        if: ${{ inputs.disable_shared_key }}
+        env:
+          PROBE_ATTEMPTS: "20"
+          PROBE_INTERVAL_SECONDS: "15"
+        run: |
+          if [[ "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
+            echo "::error::Refusing the Entra ID proof: state backend auth mode is '$TFSTATE_BACKEND_AUTH_MODE', not entra-id. Shared Key remains enabled."
+            exit 1
+          fi
+          if ! bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
+            echo "::error::Entra ID access to the state container is not proven. Shared Key has NOT been disabled and remains enabled."
+            exit 1
+          fi
+          # The platform state this run initialised and imported into must be
+          # visible through Entra ID too (no account key involved).
+          STATE_EXISTS=$(az storage blob exists \
+            --auth-mode login \
+            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --container-name "${TFSTATE_CONTAINER}" \
+            --name "$TFSTATE_KEY" \
+            --query exists \
+            --output tsv)
+          if [[ "$STATE_EXISTS" != "true" ]]; then
+            echo "::error::State blob '$TFSTATE_KEY' is not visible in ${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER} through Entra ID (got '$STATE_EXISTS'). Shared Key has NOT been disabled and remains enabled."
+            exit 1
+          fi
+          echo "proved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Disable Shared Key on the state account
+        id: disable_shared_key
+        if: ${{ inputs.disable_shared_key && steps.entra_probe.outputs.proved == 'true' }}
+        env:
+          ENTRA_PROVED: ${{ steps.entra_probe.outputs.proved }}
+        run: |
+          # Belt and braces with the `if:` above: never disable on anything but
+          # an explicit, successful proof from this run.
+          if [[ "$ENTRA_PROVED" != "true" || "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
+            echo "::error::Entra ID access was not proven in this run; Shared Key remains enabled."
+            exit 1
+          fi
+          if ! az storage account update \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --allow-shared-key-access false \
+            --only-show-errors \
+            --output none; then
+            echo "::error::Disabling Shared Key on '${TFSTATE_STORAGE_ACCOUNT}' failed. Check the account's allowSharedKeyAccess; nothing else was changed."
+            exit 1
+          fi
+          echo "Shared Key disabled on '${TFSTATE_STORAGE_ACCOUNT}'."
+
+      - name: Verify Shared Key is disabled and Entra ID access still works
+        if: ${{ inputs.disable_shared_key }}
+        env:
+          PROBE_ATTEMPTS: "20"
+          PROBE_INTERVAL_SECONDS: "15"
+        run: |
+          ROLLBACK="To roll back: az storage account update --name ${TFSTATE_STORAGE_ACCOUNT} --resource-group $TFSTATE_RG --allow-shared-key-access true, then set TFSTATE_USE_AZUREAD_AUTH=false."
+          ALLOWED=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --query allowSharedKeyAccess \
+            --output tsv)
+          if [[ "$ALLOWED" != "false" ]]; then
+            echo "::error::allowSharedKeyAccess on '${TFSTATE_STORAGE_ACCOUNT}' reads '$ALLOWED', not false. $ROLLBACK"
+            exit 1
+          fi
+          if ! bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
+            echo "::error::Shared Key is disabled but the Entra ID round trip on the state container now fails. Terraform cannot reach state until this is fixed. $ROLLBACK"
+            exit 1
+          fi
+          echo "Shared Key is disabled and Entra ID access to the state container is verified."
+
       - name: Summary
         run: |
           SUB_ID=$(az account show --query id -o tsv)
           SUB_NAME=$(az account show --query name -o tsv)
+          VERSIONING=$(az storage account blob-service-properties show \
+            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --query isVersioningEnabled --output tsv 2>/dev/null || echo unknown)
+          # allowSharedKeyAccess is null on an account that never set it, which
+          # means Shared Key is allowed (the Azure default).
+          SHARED_KEY=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --query allowSharedKeyAccess --output tsv 2>/dev/null || echo unknown)
+          case "$SHARED_KEY" in
+            false) SHARED_KEY_STATE="disabled" ;;
+            true | "" | None | null) SHARED_KEY_STATE="enabled" ;;
+            *) SHARED_KEY_STATE="unknown" ;;
+          esac
+          if [[ "$DISABLE_SHARED_KEY" != "true" ]]; then
+            echo "::notice::disable_shared_key was not requested; Shared Key on '${TFSTATE_STORAGE_ACCOUNT}' was not changed (currently: $SHARED_KEY_STATE)."
+          fi
           echo "## Bootstrap Complete" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Target subscription: \`$SUB_NAME\` (\`$SUB_ID\`)" >> "$GITHUB_STEP_SUMMARY"
@@ -354,6 +590,10 @@ jobs:
           echo "Workload resource group: \`$WORKLOAD_RG\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Tfstate resource group: \`$TFSTATE_RG\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Imported state key: \`$TFSTATE_KEY\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "State backend data-plane auth: \`$TFSTATE_BACKEND_AUTH_MODE\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Blob versioning enabled: \`$VERSIONING\` (this workflow configures no lifecycle policy, version expiry or soft-delete; prior state versions are retained and readable by any Storage Blob Data Contributor — retention is a pending operator decision)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Shared Key access: \`$SHARED_KEY_STATE\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Set these GitHub Actions **Variables** before running any other workflow:" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"

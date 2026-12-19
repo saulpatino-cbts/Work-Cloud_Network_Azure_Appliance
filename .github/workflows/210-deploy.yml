@@ -490,13 +490,17 @@ jobs:
           echo "TFSTATE_CONTAINER=${VAR_TFSTATE_CONTAINER}" >> "$GITHUB_ENV"
 
       - name: Terraform init
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
           cd ../workload
           terraform init \
@@ -504,7 +508,7 @@ jobs:
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.workload.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
       - name: Terraform validate
         run: |
@@ -677,13 +681,17 @@ jobs:
           echo "TFSTATE_CONTAINER=${VAR_TFSTATE_CONTAINER}" >> "$GITHUB_ENV"
 
       - name: Terraform init
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
           cd ../workload
           terraform init \
@@ -691,7 +699,7 @@ jobs:
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.workload.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
       - name: Ensure Key Vault is reachable during Terraform
         env:
@@ -1207,13 +1215,17 @@ jobs:
           echo "TFSTATE_CONTAINER=${VAR_TFSTATE_CONTAINER}" >> "$GITHUB_ENV"
 
       - name: Terraform init
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
           cd ../workload
           terraform init \
@@ -1221,7 +1233,7 @@ jobs:
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.workload.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
       - name: Ensure Key Vault is reachable during Terraform
         env:
@@ -1623,13 +1635,17 @@ jobs:
           echo "TFSTATE_CONTAINER=${VAR_TFSTATE_CONTAINER}" >> "$GITHUB_ENV"
 
       - name: Terraform init
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
           cd ../workload
           terraform init \
@@ -1637,7 +1653,7 @@ jobs:
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=${ENVIRONMENT}.workload.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
       - name: Ensure Key Vault is reachable during Terraform
         env:

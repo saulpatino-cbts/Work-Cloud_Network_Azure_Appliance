@@ -51,11 +51,11 @@ What this guard asserts, over every `run:` body in .github/workflows:
    passed to `--yaml` has a matching `rm -f`.
 
 Scope: `.github/workflows/*.yml` only. `scripts/Initialize-CnaGitHubSecrets.ps1`
-still passes `--account-key` to `az storage container show`/`create` (around
-lines 1662 and 1666). That script runs on an operator's own machine rather
-than on a shared runner, so the argv exposure is local to the person already
-holding the key, and it is deliberately OUT of this guard's scope rather than
-silently excused — it is recorded here so it is not forgotten.
+used to pass `--account-key` to `az storage container show`/`create`; it now
+reads and creates the state container through the control plane
+(`az storage container-rm`) and lists no account key at all, as does
+`000-bootstrap-backend`. The script runs on an operator's own machine rather
+than on a shared runner and stays out of this guard's scope.
 
 Comment lines are stripped before matching, so the explanatory comments at the
 call sites (which necessarily quote the forbidden forms) are not findings, and
