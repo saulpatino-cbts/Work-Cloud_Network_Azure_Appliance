@@ -81,6 +81,9 @@ jobs:
       - name: Terraform init (platform)
         id: init-platform
         working-directory: infra/terraform/environments/dev/platform
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
           # A drift check has three outcomes, not two: clean, drifted, and "the
           # environment does not exist". A missing state backend or an empty
@@ -88,12 +91,13 @@ jobs:
           # (failure_kind=missing-environment, read by report-failure) — never as
           # drift and never as an ordinary plan error (TODO.md T-105).
           INIT_LOG="$RUNNER_TEMP/init-platform.log"
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           if ! terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=dev.terraform.tfstate" \
-            -backend-config="use_oidc=true" > "$INIT_LOG" 2>&1; then
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}" > "$INIT_LOG" 2>&1; then
             cat "$INIT_LOG"
             if grep -qE 'ResourceGroupNotFound|StorageAccountNotFound|ContainerNotFound|ResourceNotFound|was not found|could not be found' "$INIT_LOG"; then
               echo "failure_kind=missing-environment" >> "$GITHUB_OUTPUT"
@@ -129,13 +133,17 @@ jobs:
       # ── Workload state drift ────────────────────────────────────────────────
       - name: Terraform init (workload)
         working-directory: infra/terraform/environments/dev/workload
+        env:
+          # unset/false = Shared Key (legacy); true = Entra ID data plane.
+          TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
         run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
           terraform init \
             -backend-config="resource_group_name=$TFSTATE_RESOURCE_GROUP" \
             -backend-config="storage_account_name=$TFSTATE_STORAGE_ACCOUNT" \
             -backend-config="container_name=$TFSTATE_CONTAINER" \
             -backend-config="key=dev.workload.terraform.tfstate" \
-            -backend-config="use_oidc=true"
+            "${TFSTATE_BACKEND_AUTH_ARGS[@]}"
 
       # Drift detection only plans, so the `github` Terraform provider only
       # refreshes the workload's two `github_actions_environment_variable`

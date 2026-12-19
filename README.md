@@ -30,7 +30,7 @@ below. If you change something here that is not on that list, change it in the s
 | Cloud-specific in this appliance | Here (Azure) | Sibling (AWS) |
 |---|---|---|
 | Terraform module implementations (`infra/terraform/modules/*`) | Container Apps, PostgreSQL Flexible Server, Key Vault, Front Door + WAF, Azure Firewall, AI Foundry | ECS Fargate + ALB, RDS PostgreSQL, Secrets Manager, CloudFront + WAF, Bedrock |
-| Terraform state backend and `000-bootstrap-backend` inputs | `azurerm`: storage account + container (`location`, `region_short`, `tfstate_resource_group`, `tfstate_storage_account`, `tfstate_container`) | `s3` + DynamoDB lock table (`region`, `region_short`, `tfstate_bucket`, `tfstate_lock_table`) |
+| Terraform state backend and `000-bootstrap-backend` inputs | `azurerm`: storage account + container (`location`, `region_short`, `tfstate_resource_group`, `tfstate_storage_account`, `tfstate_container`, `disable_shared_key`; backend auth variable `TFSTATE_USE_AZUREAD_AUTH`) | `s3` + DynamoDB lock table (`region`, `region_short`, `tfstate_bucket`, `tfstate_lock_table`) |
 | CI identity (OIDC) and its secret names | `azure/login` — `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | `aws-actions/configure-aws-credentials` — `AWS_DEPLOY_ROLE_ARN` |
 | Runtime secret store | Azure Key Vault | AWS Secrets Manager |
 | Fast redeploy command (`220-fast-redeploy`) | `az containerapp update` | `aws ecs update-service` |
@@ -398,6 +398,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | `AZURE_LOCATION`, `AZURE_REGION_SHORT` (Variables) | `<client-region>`, `<short-region-code>`; code is 2-8 lowercase letters/digits |
 | `TFSTATE_RESOURCE_GROUP` (Variable) | `rg-cna-<dev-or-prod>-<short-region-code>-tfstate`; roots currently require the `cna` naming convention |
 | `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` (Variables) | `<globally-unique-client-state-account>`, `<client-state-container>`; no shared example account |
+| `TFSTATE_USE_AZUREAD_AUTH` (optional Variable) | `true` or `false`; unset means `false` (Shared Key, unchanged). Any other value fails every state `terraform init`. Set `true` only by the cutover order in "Terraform state backend" below |
 | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` (Variables) | Client sign-in app UUID and `https://<client-owned-hostname>`; no trailing slash/path |
 | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. Encryption key must decode from base64 to exactly 32 random bytes |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY`, `DOCKERHUB_TOKEN` (Secrets) | Approved App and pull-only registry credentials; never dispatch inputs |
@@ -556,6 +557,70 @@ Keep that option off unless the approved full-reset plan includes backend deleti
 purge protection/retention can reserve names after teardown; recover/import through an approved
 operator process rather than purging, changing state, or broadening identities to bypass it.
 
+### Terraform state backend
+
+`000` enables **blob versioning** on the state account and creates the state container through the
+control plane (no account key is read). It then checks that the identity it runs as already holds
+an **effective** Storage Blob Data Contributor grant covering the container (at container, account,
+resource group or subscription scope) and, if so, changes nothing; only when none covers it does it
+try to create one **on the container**
+(`…/storageAccounts/<account>/blobServices/default/containers/<container>`), and it fails the run if
+that is not permitted. `000` runs under `environment:` (dev, or `hub` for prod), so it signs in as
+that environment's `AZURE_CLIENT_ID`, which usually cannot assign roles.
+`scripts/Initialize-CnaGitHubSecrets.ps1` grants the container-scoped role to the CI identity and
+the environment deploy identity. Account-scope Storage Blob Data Contributor grants made by earlier
+versions, and the deploy identity's Storage Account Contributor, are **left in place**; removing
+them is a later operator step, once nothing depends on them.
+
+`TFSTATE_USE_AZUREAD_AUTH` may be set per environment (the dev environment, and `hub` for prod) or
+at repository level; an environment value overrides the repository value for jobs that run under
+that environment.
+
+**Shared state account.** The `TFSTATE_*` variables are normally repository-level, so dev and prod
+keep their state (`dev.*` and `prod.*` keys) in the **same** storage account, and disabling Shared
+Key affects both. A `000` run proves Entra ID access only for its own environment's identity and
+reads only its own environment's `TFSTATE_USE_AZUREAD_AUTH`. Before step 4, set the variable to
+`true` at repository level (or in **every** environment that shares the account, `hub` included),
+and confirm every sharing environment's identity holds the grant — `Initialize-CnaGitHubSecrets.ps1`
+grants only the environment named by its `-Environment`, so step 0 is one run per environment.
+Otherwise a dev cutover passes and every prod `terraform init` then fails until rolled back. The
+grant check counts only direct (not group-held) Storage Blob Data Contributor assignments; a
+group-held or Storage Blob Data Owner grant makes `000` try to create one and stop safely.
+
+Moving `terraform init` off the account key and then disabling Shared Key goes in this order:
+
+0. Re-run `scripts/Initialize-CnaGitHubSecrets.ps1` (or grant the role manually) so that every
+   identity that runs `terraform init` against this state — the repository-level and each
+   environment's `AZURE_CLIENT_ID`, including `hub` for prod — holds Storage Blob Data Contributor
+   on the container. Without it, `000` stops at its grant step.
+1. Run `000` for the environment (grant check, versioning).
+2. Confirm every identity that runs `terraform init` against this state holds Storage Blob Data
+   Contributor covering the container.
+3. Set `TFSTATE_USE_AZUREAD_AUTH=true` (repository level, or every environment sharing the
+   account) and run a dev `210` or `350` **and** a prod `360` to prove Entra ID access for each
+   identity.
+4. Re-run `000` with `disable_shared_key: true`. Before creating anything it refuses unless
+   `TFSTATE_USE_AZUREAD_AUTH` is `true`, the resolved resource group, `tfstate_storage_account` and
+   `tfstate_container` equal the `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT` and
+   `TFSTATE_CONTAINER` variables, and the storage account already exists. It then initialises state
+   with Entra ID, proves an Entra ID upload/download/delete round trip on the container and that
+   the `<environment>.terraform.tfstate` blob is visible through Entra ID, and only then sets
+   `allowSharedKeyAccess=false`, re-reads it and re-runs the round trip. Any failure before the
+   change leaves Shared Key enabled; a failure after it names the rollback.
+
+Rollback: `az storage account update --name <account> --resource-group <rg> --allow-shared-key-access true`,
+then set `TFSTATE_USE_AZUREAD_AUTH=false`.
+
+**Retention.** Terraform state can contain **plaintext secrets**. Versioning keeps every superseded
+version of each state file **indefinitely**, including versions that hold pre-rotation secrets, and
+every one of them stays readable by any identity holding Storage Blob Data Contributor on the
+container — including through the account-scope grants that are retained. After this change,
+`330`'s "Clear Terraform state blobs" removes only the current blob; its prior versions survive.
+Each `000` Entra probe run also leaves non-current `cna-entra-probe-*` versions (random bytes, no
+state). This workflow configures no lifecycle management policy, version expiry or soft-delete.
+Choosing version expiry, soft-delete or a version cleanup is a **pending operator decision**; no
+automatic cleanup is added.
+
 ### First deploy of an environment
 
 1. **`000 · Bootstrap Backend`** — creates the Terraform state backend for the environment.
@@ -658,6 +723,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT`, `AZURE_TARGET_SUBSCRIPTION_NAME` | Client state backend, region and optional subscription-name check |
+| Variable | `TFSTATE_USE_AZUREAD_AUTH` | Optional: `true` makes every state `terraform init` authenticate with Entra ID (`use_azuread_auth`); unset/`false` keeps Shared Key. See "Terraform state backend" |
 | Variable | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL`, `KEY_VAULT_NAME`, `APPLICATION_INSIGHTS_NAME`, `FRONTDOOR_CERTIFICATE_NAME`, `AZURE_SHARED_PRINCIPAL_OBJECT_ID` | Environment wiring (several are written back by Terraform). `ALZ_DIAGNOSTICS_MANAGE` is **advisory only**: it changes what 210's ALZ detection step reports and nothing else — Terraform's diagnostics are governed by `manage_diagnostic_settings`, which defaults false and is only turned on by exporting `TF_VAR_manage_diagnostic_settings=true` on a root's plan and apply steps. |
 | Variable | `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_RECOMMENDATION_AGENT_NAME`, `CNA_AZURE_MCP_ENDPOINT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_DRAWIO_MCP_URL` | Optional AI / MCP integrations. `FOUNDRY_RECOMMENDATION_AGENT_NAME` is the agent's **name** in the Microsoft Foundry portal, not an `asst_...` id: the core's `azure-ai-projects` 2.x client has no lookup that accepts an id ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106), [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228)). The old `FOUNDRY_RECOMMENDATION_AGENT_ID` is still read when the new name is unset, so a deploy that has not been renamed yet still works — provided its value is already a name. |
 | Variable | `CNA_AI_ENGINE_DEFAULT` | Tie-break engine when both BYO keys exist (`anthropic` \| `openai`); ignored in `saas` |

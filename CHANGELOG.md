@@ -141,6 +141,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Terraform state backend: container-scoped data access, versioning, and a
+  fail-closed Shared Key cutover.** Cloud-specific (state backend and OIDC
+  identity, per `CLAUDE.md`): no sibling mirror and no shared-surface change.
+  - Every state `terraform init` (`000`, the four in `210`, two each in `350`
+    and `360`) now reads the optional `TFSTATE_USE_AZUREAD_AUTH` variable
+    (repository- or environment-level; an environment value overrides)
+    through `scripts/ci/tfstate_backend_auth.sh`: `true` adds
+    `use_azuread_auth=true` (Entra ID on the blob data plane, no `listKeys`);
+    unset or `false` is the previous Shared Key behaviour, unchanged; any other
+    value fails the step.
+  - `000` enables blob versioning on the state account and creates the
+    container with `az storage container-rm` (the `az storage account keys
+    list` / `AZURE_STORAGE_KEY` path is gone). It skips the Storage Blob Data
+    Contributor grant when an effective one already covers the container (at
+    container, account, resource group or subscription scope, logged), and
+    otherwise creates one on the **container**, failing with instructions if
+    the environment identity it runs as may not assign roles.
+    `scripts/Initialize-CnaGitHubSecrets.ps1` grants the role on the container
+    to the CI identity and the environment deploy identity; it no longer passes
+    `--account-key`. Existing account-scope grants and Storage Account
+    Contributor are left in place. Before relying on this, re-run that script
+    (or grant the role manually) for every identity that runs `terraform init`.
+  - New `000` input `disable_shared_key` (default `false`). Before creating
+    anything it refuses unless `TFSTATE_USE_AZUREAD_AUTH=true`, the dispatch
+    targets exactly the `TFSTATE_RESOURCE_GROUP` / `TFSTATE_STORAGE_ACCOUNT` /
+    `TFSTATE_CONTAINER` variables, and the state account already exists. It
+    then initialises state with Entra ID, proves an Entra ID blob round trip
+    (`scripts/ci/tfstate_entra_probe.sh`) and that the platform state blob is
+    visible through Entra ID, and only then disables Shared Key, re-reads
+    `allowSharedKeyAccess` and re-runs the probe. A failed proof leaves Shared
+    Key enabled.
+  - Retention: Terraform state can contain plaintext secrets. Versioning keeps
+    every superseded version indefinitely — including pre-rotation secrets —
+    readable by any identity holding Storage Blob Data Contributor, including
+    the retained account-scope grants. `330`'s "Clear Terraform state blobs"
+    now removes only the current blob; prior versions survive. Each probe run
+    leaves non-current `cna-entra-probe-*` versions. This workflow configures
+    no lifecycle management policy, version expiry or soft-delete; choosing
+    version expiry, soft-delete or version cleanup is a pending operator
+    decision, and no automatic cleanup is added. Not run against Azure: no
+    cloud call was made to verify any of this.
+
 - **The production approval is now bound to the plan that is applied
   ([#126](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/126),
   mirroring [AWS #68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68)).**

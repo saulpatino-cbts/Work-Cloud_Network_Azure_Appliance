@@ -1675,21 +1675,32 @@ function Confirm-TfstateBackendResources {
         Write-Ok "Tfstate storage account exists: $StorageAccountName"
     }
 
-    $accountKey = & az storage account keys list `
+    # The container is read and created through the control plane
+    # (`az storage container-rm`, Microsoft.Storage resource provider), so no
+    # account key is listed or placed on a command line, and this works whether
+    # or not Shared Key is enabled on the account. `exists` returns an error for
+    # anything other than "not found", so an authorization failure stops here
+    # rather than being read as "missing, create it".
+    $containerExists = & az storage container-rm exists `
+        --name $ContainerName `
+        --storage-account $StorageAccountName `
         --resource-group $ResourceGroupName `
         --subscription $SubscriptionId `
-        --account-name $StorageAccountName `
-        --query "[0].value" `
+        --query exists `
         --output tsv
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accountKey)) {
-        throw "Failed to read storage account key for '$StorageAccountName'."
+    if ($LASTEXITCODE -ne 0 -or ($containerExists -ne "true" -and $containerExists -ne "false")) {
+        throw "Failed to determine whether tfstate blob container '$ContainerName' exists."
     }
-
-    & az storage container show --name $ContainerName --account-name $StorageAccountName --account-key $accountKey --output none 2>$null
     $containerStatus = "existing"
-    if ($LASTEXITCODE -ne 0) {
+    if ($containerExists -eq "false") {
         if ($PSCmdlet.ShouldProcess($ContainerName, "create tfstate blob container")) {
-            & az storage container create --name $ContainerName --account-name $StorageAccountName --account-key $accountKey --output none
+            & az storage container-rm create `
+                --name $ContainerName `
+                --storage-account $StorageAccountName `
+                --resource-group $ResourceGroupName `
+                --subscription $SubscriptionId `
+                --public-access off `
+                --output none
             if ($LASTEXITCODE -ne 0) { throw "Failed to create tfstate blob container '$ContainerName'." }
         }
         Write-Ok "Created tfstate blob container: $ContainerName"
@@ -1698,31 +1709,48 @@ function Confirm-TfstateBackendResources {
         Write-Ok "Tfstate blob container exists: $ContainerName"
     }
 
+    # Storage Blob Data Contributor is granted on the state CONTAINER, not the
+    # account: an identity that runs `terraform init` needs data access to its
+    # state and nothing else in the account, and it is what Entra ID
+    # (use_azuread_auth / TFSTATE_USE_AZUREAD_AUTH=true) authorizes against.
+    # Account-scope grants made by earlier versions of this script are left in
+    # place on purpose; removing them is a later, reviewed operator step (README
+    # "Terraform state backend"). `az role assignment list --scope` without
+    # --include-inherited returns only assignments at exactly this scope. That
+    # is deliberate here (unlike workflow 000, which only needs an EFFECTIVE
+    # grant and usually cannot assign roles): this script runs as an operator
+    # who can, and it ensures the container-scoped grant exists so that the
+    # older account-scope grants can later be removed without breaking state
+    # access. An exact container-scope grant is never duplicated.
+    $containerScope = "$storageId/blobServices/default/containers/$ContainerName"
+
     $storageRoleStatus = "unknown"
     $clientObjectId = & az ad sp show --id $ClientId --query id --output tsv 2>$null
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($clientObjectId)) {
         $assignmentCount = & az role assignment list `
             --assignee-object-id $clientObjectId `
-            --scope $storageId `
+            --scope $containerScope `
             --subscription $SubscriptionId `
             --query "[?roleDefinitionName=='Storage Blob Data Contributor'] | length(@)" `
             --output tsv 2>$null
         if ($LASTEXITCODE -eq 0 -and $assignmentCount -eq "0") {
-            if ($PSCmdlet.ShouldProcess($StorageAccountName, "assign Storage Blob Data Contributor to CI identity")) {
+            if ($PSCmdlet.ShouldProcess("$StorageAccountName/$ContainerName", "assign Storage Blob Data Contributor on the tfstate container to CI identity")) {
                 & az role assignment create `
                     --role "Storage Blob Data Contributor" `
                     --assignee-object-id $clientObjectId `
                     --assignee-principal-type ServicePrincipal `
-                    --scope $storageId `
+                    --scope $containerScope `
                     --subscription $SubscriptionId `
                     --output none
-                if ($LASTEXITCODE -ne 0) { throw "Failed to assign Storage Blob Data Contributor on '$StorageAccountName'." }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to assign Storage Blob Data Contributor on tfstate container '$ContainerName'." }
             }
-            Write-Ok "Assigned Storage Blob Data Contributor to CI identity"
+            Write-Ok "Assigned Storage Blob Data Contributor on tfstate container to CI identity"
             $storageRoleStatus = "created"
-        } else {
-            Write-Ok "CI identity already has Storage Blob Data Contributor on tfstate storage"
+        } elseif ($LASTEXITCODE -eq 0) {
+            Write-Ok "CI identity already has Storage Blob Data Contributor on tfstate container"
             $storageRoleStatus = "existing"
+        } else {
+            Write-Warn "Could not list role assignments on tfstate container '$ContainerName' for the CI identity. Workflow 000 assigns it on its next run."
         }
     } else {
         Write-Warn "Could not resolve service principal object ID for $ClientId. Workflow 000 may need to assign storage RBAC itself."
@@ -1737,6 +1765,12 @@ function Confirm-TfstateBackendResources {
     # shrink exposed it (terraform init failed with storageAccounts/read
     # AuthorizationFailed). Storage Account Contributor scoped to just this
     # account provides control-plane read + listKeys and nothing broader.
+    #
+    # It additionally gets Storage Blob Data Contributor on the state CONTAINER
+    # so that `terraform init` keeps working once TFSTATE_USE_AZUREAD_AUTH=true
+    # (Entra ID, no listKeys) and after Shared Key is disabled. Storage Account
+    # Contributor is left untouched by this change: it is what the legacy
+    # Shared Key mode still needs.
     if (-not [string]::IsNullOrWhiteSpace($EnvClientId)) {
         $envObjectId = & az ad sp show --id $EnvClientId --query id --output tsv 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($envObjectId)) {
@@ -1761,8 +1795,32 @@ function Confirm-TfstateBackendResources {
             } else {
                 Write-Ok "Environment deploy SP already has Storage Account Contributor on tfstate storage"
             }
+
+            $envBlobAssignmentCount = & az role assignment list `
+                --assignee-object-id $envObjectId `
+                --scope $containerScope `
+                --subscription $SubscriptionId `
+                --query "[?roleDefinitionName=='Storage Blob Data Contributor'] | length(@)" `
+                --output tsv 2>$null
+            if ($LASTEXITCODE -eq 0 -and $envBlobAssignmentCount -eq "0") {
+                if ($PSCmdlet.ShouldProcess("$StorageAccountName/$ContainerName", "assign Storage Blob Data Contributor on the tfstate container to environment deploy SP")) {
+                    & az role assignment create `
+                        --role "Storage Blob Data Contributor" `
+                        --assignee-object-id $envObjectId `
+                        --assignee-principal-type ServicePrincipal `
+                        --scope $containerScope `
+                        --subscription $SubscriptionId `
+                        --output none
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to assign Storage Blob Data Contributor on tfstate container '$ContainerName' to the environment deploy SP." }
+                }
+                Write-Ok "Assigned Storage Blob Data Contributor on tfstate container to environment deploy SP"
+            } elseif ($LASTEXITCODE -eq 0) {
+                Write-Ok "Environment deploy SP already has Storage Blob Data Contributor on tfstate container"
+            } else {
+                Write-Warn "Could not list role assignments on tfstate container '$ContainerName' for the environment deploy SP. Grant Storage Blob Data Contributor on it before setting TFSTATE_USE_AZUREAD_AUTH=true."
+            }
         } else {
-            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 210 will fail until Storage Account Contributor is granted on '$StorageAccountName' manually."
+            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 210 will fail until Storage Account Contributor (Shared Key mode) or Storage Blob Data Contributor on container '$ContainerName' (Entra ID mode) is granted manually."
         }
     }
 
@@ -2361,9 +2419,15 @@ if (-not $SkipAzureSetup) {
     # Assign tfstate-blob RBAC to the MAIN deploy SP, not $appId. $appId is the
     # NextAuth OAuth app (end-user sign-in) — an app registration with no service
     # principal and no subscription roles, so `az ad sp show --id $appId` can't
-    # resolve an object id and the role assignment is skipped. Workflow 000 runs
-    # repo-level (no environment:), so it authenticates as the repo AZURE_CLIENT_ID
-    # secret = $mainAppId. That is the identity that reads/writes the tfstate blob.
+    # resolve an object id and the role assignment is skipped. $mainAppId is the
+    # repo-level AZURE_CLIENT_ID, used by jobs that declare no `environment:`.
+    # Workflow 000 DOES run under `environment:` (dev, or `hub` for prod), so it
+    # authenticates as that environment's AZURE_CLIENT_ID when one is defined
+    # (written above: $devAppId / $prodAppId) and falls back to the repo-level
+    # secret only when the environment defines none. That environment deploy SP
+    # is $envAppId here (for the -Environment this run targets), which is why it also gets Storage Blob Data Contributor
+    # on the tfstate container below: 000 itself usually cannot create role
+    # assignments in the tfstate RG and fails if no grant covers the container.
     $bootstrapTfstateResourceStatus = Confirm-TfstateBackendResources `
         -SubscriptionId $resolvedSubscriptionId `
         -Location $BootstrapLocation `

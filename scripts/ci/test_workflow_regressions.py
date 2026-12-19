@@ -5039,5 +5039,354 @@ class PlanFingerprintTests(unittest.TestCase):
 
 # END: binding the production approval to the plan that is applied (AZURE #126)
 
+
+# ── Terraform state backend: Entra ID cutover (workflow wf-20261217 R3) ──────
+#
+# Shared Key on the state account may only be disabled after this run has
+# proved that Entra ID reaches the container; new Storage Blob Data Contributor
+# grants are container-scoped; no automatic version cleanup is configured; and
+# every state `terraform init` consults TFSTATE_USE_AZUREAD_AUTH through the one
+# resolver script. Offline only: none of this proves Azure behaviour.
+
+BOOTSTRAP_WORKFLOW = "000-bootstrap-backend.yml"
+BACKEND_AUTH_SCRIPT = "scripts/ci/tfstate_backend_auth.sh"
+ENTRA_PROBE_SCRIPT = "scripts/ci/tfstate_entra_probe.sh"
+#: Workflows whose jobs `terraform init` the azurerm state backend.
+STATE_INIT_WORKFLOWS = (
+    BOOTSTRAP_WORKFLOW,
+    "210-deploy.yml",
+    "350-drift-dev.yml",
+    "360-drift-prod.yml",
+)
+STATE_INIT = re.compile(r"\bterraform\s+init\b[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*")
+CONTAINER_SCOPE = "/blobServices/default/containers/"
+
+
+def _bootstrap_steps():
+    workflow = yaml.safe_load((WORKFLOWS / BOOTSTRAP_WORKFLOW).read_text(encoding="utf-8"))
+    return workflow["jobs"]["bootstrap"]["steps"]
+
+
+def _step_index(steps, predicate, what):
+    for index, step in enumerate(steps):
+        if predicate(step):
+            return index
+    raise AssertionError("%s: no step %s" % (BOOTSTRAP_WORKFLOW, what))
+
+
+class StateBackendCutoverTests(unittest.TestCase):
+    """Fail-closed Shared Key cutover and container-scoped state access."""
+
+    def setUp(self):
+        self.steps = _bootstrap_steps()
+        self.text = (WORKFLOWS / BOOTSTRAP_WORKFLOW).read_text(encoding="utf-8")
+
+    def test_shared_key_is_disabled_only_after_init_and_the_entra_probe(self):
+        steps = self.steps
+        disable = _step_index(
+            steps,
+            lambda s: "--allow-shared-key-access false" in (s.get("run") or ""),
+            "that disables Shared Key",
+        )
+        probe = _step_index(steps, lambda s: s.get("id") == "entra_probe", "with id entra_probe")
+        init = _step_index(
+            steps,
+            lambda s: "terraform init" in (s.get("run") or ""),
+            "that runs terraform init",
+        )
+        self.assertLess(init, probe, "the Entra probe must follow the state init")
+        self.assertLess(
+            probe,
+            disable,
+            "Shared Key must never be disabled before Entra ID access is proven",
+        )
+        condition = str(steps[disable].get("if", ""))
+        self.assertIn("inputs.disable_shared_key", condition)
+        self.assertIn(
+            "steps.entra_probe.outputs.proved == 'true'",
+            condition,
+            "the disable step must require the probe's own success output, so a "
+            "skipped probe cannot let it run",
+        )
+        self.assertNotIn("always()", condition)
+        self.assertIn(ENTRA_PROBE_SCRIPT, steps[probe]["run"])
+        # Shared Key is re-verified, and Entra re-proved, after the change.
+        after = [
+            s for s in steps[disable + 1 :]
+            if "allowSharedKeyAccess" in (s.get("run") or "")
+            and ENTRA_PROBE_SCRIPT in (s.get("run") or "")
+        ]
+        self.assertTrue(after, "nothing re-verifies the account after disabling Shared Key")
+
+    def test_disable_shared_key_is_an_opt_in_boolean_input(self):
+        workflow = yaml.safe_load(self.text)
+        # PyYAML reads the bare `on:` key as boolean True.
+        inputs = (workflow.get("on") or workflow.get(True))["workflow_dispatch"]["inputs"]
+        spec = inputs["disable_shared_key"]
+        self.assertEqual(spec["type"], "boolean")
+        self.assertIs(spec["default"], False)
+
+    def test_disabling_requires_entra_auth_before_anything_changes(self):
+        steps = self.steps
+        gate = _step_index(
+            steps,
+            lambda s: "disable_shared_key=true requires" in (s.get("run") or ""),
+            "that refuses disable_shared_key without TFSTATE_USE_AZUREAD_AUTH=true",
+        )
+        first_change = _step_index(
+            steps,
+            lambda s: re.search(r"\baz (group|storage account) create\b", s.get("run") or ""),
+            "that creates a resource",
+        )
+        self.assertLess(gate, first_change)
+
+    def test_new_blob_data_grants_are_container_scoped(self):
+        run = next(
+            s["run"] for s in self.steps
+            if "Storage Blob Data Contributor" in (s.get("run") or "")
+            and "az role assignment create" in (s.get("run") or "")
+        )
+        self.assertIn(CONTAINER_SCOPE, run)
+        self.assertIn('--scope "$CONTAINER_SCOPE"', run)
+        self.assertNotIn('--scope "$STORAGE_ID"', run)
+
+        script = (ROOT / "scripts" / "Initialize-CnaGitHubSecrets.ps1").read_text(encoding="utf-8")
+        self.assertIn(CONTAINER_SCOPE, script)
+        for block in re.findall(
+            r'az role assignment create `\n(?:[^\n]*`\n)*[^\n]*', script
+        ):
+            if "Storage Blob Data Contributor" in block and "$storageId" in block:
+                self.fail(
+                    "Initialize-CnaGitHubSecrets.ps1 creates a new account-scope "
+                    "Storage Blob Data Contributor grant; new grants are container-scoped"
+                )
+
+    def test_bootstrap_reads_no_account_key(self):
+        self.assertNotIn("keys list", self.text)
+        self.assertNotIn("AZURE_STORAGE_KEY", self.text)
+        self.assertIn("az storage container-rm create", self.text)
+        script = (ROOT / "scripts" / "Initialize-CnaGitHubSecrets.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("az storage account keys list", script)
+
+    def test_no_automatic_state_version_cleanup(self):
+        # Retention is a pending operator decision: versioning on, nothing
+        # that expires or deletes versions.
+        self.assertIn("--enable-versioning true", self.text)
+        for forbidden in (
+            "management-policy",
+            "--delete-retention-days",
+            "--enable-delete-retention",
+            "--container-delete-retention-days",
+            "daysAfterCreationGreaterThan",
+        ):
+            self.assertNotIn(forbidden, self.text)
+
+    def test_every_state_init_consults_the_backend_auth_variable(self):
+        for name in STATE_INIT_WORKFLOWS:
+            workflow = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            found = 0
+            for job_name, job in workflow["jobs"].items():
+                job_env = job.get("env") or {}
+                for step in job.get("steps") or []:
+                    run = step.get("run") or ""
+                    inits = [m for m in STATE_INIT.findall(run) if "-backend-config" in m]
+                    if not inits:
+                        continue
+                    found += len(inits)
+                    with self.subTest(workflow=name, job=job_name, step=step.get("name")):
+                        env = dict(job_env, **(step.get("env") or {}))
+                        self.assertEqual(
+                            str(env.get("TFSTATE_USE_AZUREAD_AUTH", "")).replace(" ", ""),
+                            "${{vars.TFSTATE_USE_AZUREAD_AUTH}}",
+                            "bind the variable through env:, never inline in run:",
+                        )
+                        self.assertIn(BACKEND_AUTH_SCRIPT, run)
+                        for init in inits:
+                            self.assertIn('"${TFSTATE_BACKEND_AUTH_ARGS[@]}"', init)
+                            self.assertNotIn("use_oidc=true", init)
+            self.assertTrue(found, "%s: no state terraform init found" % name)
+
+
+class StateBackendAuthResolverTests(unittest.TestCase):
+    """scripts/ci/tfstate_backend_auth.sh fails closed on anything but true/false."""
+
+    def resolve(self, value):
+        require_bash(self)
+        env = {k: v for k, v in os.environ.items() if k != "TFSTATE_USE_AZUREAD_AUTH"}
+        if value is not None:
+            env["TFSTATE_USE_AZUREAD_AUTH"] = value
+        script = (ROOT / BACKEND_AUTH_SCRIPT).as_posix()
+        return subprocess.run(
+            [BASH, "-c", '. "$1"; printf "%s|" "$TFSTATE_BACKEND_AUTH_MODE" "${TFSTATE_BACKEND_AUTH_ARGS[@]}"', "_", script],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+
+    def test_unset_and_false_keep_the_legacy_shared_key_init(self):
+        for value in (None, "", "false"):
+            with self.subTest(value=value):
+                result = self.resolve(value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "shared-key|-backend-config=use_oidc=true|")
+
+    def test_true_adds_entra_id_auth(self):
+        result = self.resolve("true")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "entra-id|-backend-config=use_oidc=true|-backend-config=use_azuread_auth=true|",
+        )
+
+    def test_anything_else_fails_closed(self):
+        for value in ("True", "TRUE", "yes", "1", " true", "false "):
+            with self.subTest(value=value):
+                result = self.resolve(value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+                self.assertNotIn("use_oidc", result.stdout)
+
+
+
+class StateBackendCutoverGuardTests(unittest.TestCase):
+    """Review fold-in: effective-grant idempotency, the configured-backend gate,
+    and no step in 000 that can run past a failure."""
+
+    def setUp(self):
+        self.steps = _bootstrap_steps()
+
+    def test_grant_step_accepts_any_effective_grant_and_fails_loudly(self):
+        run = next(
+            s["run"] for s in self.steps
+            if "Storage Blob Data Contributor" in (s.get("run") or "")
+            and "az role assignment create" in (s.get("run") or "")
+        )
+        listing = run[run.index("az role assignment list"):run.index("az role assignment create")]
+        # An account/RG/subscription grant must count, or an identity that
+        # cannot assign roles breaks on every run (it did, at HEAD semantics).
+        self.assertIn("--include-inherited", listing)
+        self.assertIn('--scope "$CONTAINER_SCOPE"', listing)
+        create = run[run.index("az role assignment create"):]
+        self.assertIn("if ! az role assignment create", run)
+        self.assertIn("::error::", create)
+        self.assertIn("Initialize-CnaGitHubSecrets.ps1", create)
+        self.assertIn("exit 1", create)
+
+    def test_cutover_gate_compares_inputs_with_the_configured_backend(self):
+        steps = self.steps
+        gate = _step_index(
+            steps,
+            lambda s: "VAR_TFSTATE_STORAGE_ACCOUNT" in (s.get("env") or {}),
+            "that gates disable_shared_key on the TFSTATE_* variables",
+        )
+        step = steps[gate]
+        self.assertIn("inputs.disable_shared_key", str(step.get("if", "")))
+        env = {k: str(v).replace(" ", "") for k, v in step["env"].items()}
+        for name in ("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER"):
+            self.assertEqual(env.get("VAR_" + name), "${{vars.%s}}" % name)
+        run = step["run"]
+        for left, right in (
+            ("$TFSTATE_RG", "$VAR_TFSTATE_RESOURCE_GROUP"),
+            ("$TFSTATE_STORAGE_ACCOUNT", "$VAR_TFSTATE_STORAGE_ACCOUNT"),
+            ("$TFSTATE_CONTAINER", "$VAR_TFSTATE_CONTAINER"),
+        ):
+            self.assertIn('"%s" != "%s"' % (left, right), run)
+        self.assertIn("az storage account show", run)
+        login = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("azure/login@"), "that logs in")
+        first_change = _step_index(
+            steps,
+            lambda s: re.search(r"\baz (group|storage account) create\b", s.get("run") or ""),
+            "that creates a resource",
+        )
+        self.assertLess(login, gate)
+        self.assertLess(gate, first_change)
+
+    def test_no_step_runs_past_a_failure(self):
+        for step in self.steps:
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("continue-on-error", step)
+                condition = str(step.get("if", ""))
+                for forbidden in ("always()", "failure()", "cancelled()"):
+                    self.assertNotIn(forbidden, condition)
+
+
+STUB_AZ = """#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+sub="$3"
+file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --file) file="$2"; shift ;;
+  esac
+  shift
+done
+case "$sub" in
+  upload) cp "$file" "$STUB_STORE/blob" ;;
+  download)
+    if [ "$STUB_MODE" = mismatch ]; then printf 'not-the-probe' > "$file"; else cp "$STUB_STORE/blob" "$file"; fi ;;
+  delete) rm -f "$STUB_STORE/blob" ;;
+  *) exit 2 ;;
+esac
+"""
+
+
+class EntraProbeBehaviourTests(unittest.TestCase):
+    """Run scripts/ci/tfstate_entra_probe.sh against a stub `az` on PATH."""
+
+    def probe(self, mode):
+        require_bash(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub_dir = tmp_path / "bin"
+            store = tmp_path / "store"
+            stub_dir.mkdir()
+            store.mkdir()
+            stub = stub_dir / "az"
+            stub.write_text(STUB_AZ, encoding="utf-8", newline="\n")
+            stub.chmod(0o755)
+            log = tmp_path / "az.log"
+            env = dict(
+                os.environ,
+                TFSTATE_STORAGE_ACCOUNT="stubaccount",
+                TFSTATE_CONTAINER="tfstate",
+                PROBE_ATTEMPTS="2",
+                PROBE_INTERVAL_SECONDS="1",
+                RUNNER_TEMP=tmp_path.as_posix(),
+                STUB_LOG=log.as_posix(),
+                STUB_STORE=store.as_posix(),
+                STUB_MODE=mode,
+            )
+            result = subprocess.run(
+                [
+                    BASH,
+                    "-c",
+                    'd=$(cygpath -u "$1" 2>/dev/null || printf %s "$1"); PATH="$d:$PATH"; exec bash "$2"',
+                    "_",
+                    stub_dir.as_posix(),
+                    (ROOT / ENTRA_PROBE_SCRIPT).as_posix(),
+                ],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            leftover = (store / "blob").exists()
+        return result, calls, leftover
+
+    def test_round_trip_succeeds(self):
+        result, calls, leftover = self.probe("ok")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([c.split()[2] for c in calls], ["upload", "download", "delete"])
+        self.assertTrue(all("--auth-mode login" in c for c in calls))
+        self.assertFalse(leftover)
+
+    def test_mismatch_fails_and_cleans_up_each_attempt(self):
+        result, calls, leftover = self.probe("mismatch")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(
+            [c.split()[2] for c in calls],
+            ["upload", "download", "delete"] * 2,
+            "a failed attempt after a successful upload must try to delete the probe blob",
+        )
+        self.assertFalse(leftover)
+
+
 if __name__ == "__main__":
     unittest.main()
