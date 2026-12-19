@@ -10,9 +10,12 @@ name: "000 · Bootstrap Backend"
 # account (no lifecycle policy, no expiry — retention is an operator decision),
 # creates the container through the control plane (no account key is read),
 # and grants the running identity Storage Blob Data Contributor on the state
-# CONTAINER. With `disable_shared_key` it then proves Entra ID access and only
-# afterwards disables Shared Key, failing closed (see the cutover steps below
-# and README "Terraform state backend").
+# CONTAINER. With `disable_shared_key` it then proves Entra ID access for this
+# environment's identity AND the peer environment's identity (dev and prod
+# normally share the account, and Shared Key is account-wide), refuses while
+# any other state-consuming run is in flight, and only then disables Shared
+# Key, failing closed (see the cutover jobs below and README "Terraform state
+# backend").
 
 on:
   workflow_dispatch:
@@ -72,6 +75,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    outputs:
+      entra_proved: ${{ steps.entra_probe.outputs.proved }}
+      tfstate_rg: ${{ steps.targets.outputs.tfstate_rg }}
+      # The run attempt that produced the proof; `cutover` refuses a proof
+      # from an earlier attempt ("Re-run failed jobs" reuses old outputs).
+      proof_attempt: ${{ github.run_attempt }}
     env:
       TF_IN_AUTOMATION: true
       ARM_USE_OIDC: true
@@ -132,6 +141,7 @@ jobs:
           echo "Password: OK"
 
       - name: Resolve bootstrap targets
+        id: targets
         run: |
           # region_short must match the SAME contract the Terraform variable
           # enforces (^[a-z0-9]{2,8}$). Validating it here means an invalid value
@@ -155,6 +165,7 @@ jobs:
           echo "WORKLOAD_RG=$WORKLOAD_RG" >> "$GITHUB_ENV"
           echo "TFSTATE_RG=$TFSTATE_RG" >> "$GITHUB_ENV"
           echo "TFSTATE_KEY=${ENVIRONMENT}.terraform.tfstate" >> "$GITHUB_ENV"
+          echo "tfstate_rg=$TFSTATE_RG" >> "$GITHUB_OUTPUT"
 
       - name: Resolve state backend auth mode
         # Fails before any resource is created or changed: an unreadable
@@ -469,9 +480,9 @@ jobs:
             terraform import -input=false azurerm_resource_group.this "$RG_ID"
           fi
 
-      # ── Shared Key cutover (only with disable_shared_key=true) ──────────────
-      # Order is the safety property, and each step relies on the default
-      # `success()` condition: a step runs only if every earlier step passed.
+      # ── Shared Key cutover, part 1 (only with disable_shared_key=true) ──────
+      # Order is the safety property; each step relies on the default
+      # `success()` condition, and each later JOB on its `needs:` outputs.
       #   1. "Resolve state backend auth mode" refused to start unless
       #      TFSTATE_USE_AZUREAD_AUTH=true, and "Gate the Shared Key cutover"
       #      refused unless the inputs equal the TFSTATE_* variables and the
@@ -479,10 +490,13 @@ jobs:
       #   2. "Terraform init for bootstrap state" (and the import) already
       #      reached the state with use_azuread_auth=true.
       #   3. The Entra probe below proves a blob round trip without the key,
-      #      and that the platform state blob is visible through Entra ID.
-      #   4. Only then is Shared Key disabled — and that step also requires the
-      #      probe's own `proved` output, so it cannot run on a skipped probe.
-      #   5. The account is re-read and the probe re-run after the change.
+      #      and that the platform state blob is visible through Entra ID. Its
+      #      `proved` output is this job's `entra_proved` output.
+      #   4. Job `prove_peer_environment` proves the same for the OTHER
+      #      environment's identity and variable, when it shares the account.
+      #   5. Job `cutover` refuses while any other state-consuming run is in
+      #      flight, and only then disables Shared Key, re-reads it and
+      #      re-runs the probe.
       - name: Prove Entra ID data-plane access to the state container
         id: entra_probe
         if: ${{ inputs.disable_shared_key }}
@@ -513,53 +527,6 @@ jobs:
           fi
           echo "proved=true" >> "$GITHUB_OUTPUT"
 
-      - name: Disable Shared Key on the state account
-        id: disable_shared_key
-        if: ${{ inputs.disable_shared_key && steps.entra_probe.outputs.proved == 'true' }}
-        env:
-          ENTRA_PROVED: ${{ steps.entra_probe.outputs.proved }}
-        run: |
-          # Belt and braces with the `if:` above: never disable on anything but
-          # an explicit, successful proof from this run.
-          if [[ "$ENTRA_PROVED" != "true" || "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
-            echo "::error::Entra ID access was not proven in this run; Shared Key remains enabled."
-            exit 1
-          fi
-          if ! az storage account update \
-            --name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --resource-group "$TFSTATE_RG" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --allow-shared-key-access false \
-            --only-show-errors \
-            --output none; then
-            echo "::error::Disabling Shared Key on '${TFSTATE_STORAGE_ACCOUNT}' failed. Check the account's allowSharedKeyAccess; nothing else was changed."
-            exit 1
-          fi
-          echo "Shared Key disabled on '${TFSTATE_STORAGE_ACCOUNT}'."
-
-      - name: Verify Shared Key is disabled and Entra ID access still works
-        if: ${{ inputs.disable_shared_key }}
-        env:
-          PROBE_ATTEMPTS: "20"
-          PROBE_INTERVAL_SECONDS: "15"
-        run: |
-          ROLLBACK="To roll back: az storage account update --name ${TFSTATE_STORAGE_ACCOUNT} --resource-group $TFSTATE_RG --allow-shared-key-access true, then set TFSTATE_USE_AZUREAD_AUTH=false."
-          ALLOWED=$(az storage account show \
-            --name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --resource-group "$TFSTATE_RG" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --query allowSharedKeyAccess \
-            --output tsv)
-          if [[ "$ALLOWED" != "false" ]]; then
-            echo "::error::allowSharedKeyAccess on '${TFSTATE_STORAGE_ACCOUNT}' reads '$ALLOWED', not false. $ROLLBACK"
-            exit 1
-          fi
-          if ! bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
-            echo "::error::Shared Key is disabled but the Entra ID round trip on the state container now fails. Terraform cannot reach state until this is fixed. $ROLLBACK"
-            exit 1
-          fi
-          echo "Shared Key is disabled and Entra ID access to the state container is verified."
-
       - name: Summary
         run: |
           SUB_ID=$(az account show --query id -o tsv)
@@ -581,6 +548,8 @@ jobs:
           esac
           if [[ "$DISABLE_SHARED_KEY" != "true" ]]; then
             echo "::notice::disable_shared_key was not requested; Shared Key on '${TFSTATE_STORAGE_ACCOUNT}' was not changed (currently: $SHARED_KEY_STATE)."
+          else
+            echo "::notice::Shared Key is changed only by the later 'cutover' job, after the peer environment is proven; it reads '$SHARED_KEY_STATE' here."
           fi
           echo "## Bootstrap Complete" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -602,3 +571,207 @@ jobs:
           echo "| \`TFSTATE_RESOURCE_GROUP\` | \`$TFSTATE_RG\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| \`TFSTATE_STORAGE_ACCOUNT\` | \`${TFSTATE_STORAGE_ACCOUNT}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| \`TFSTATE_CONTAINER\` | \`${TFSTATE_CONTAINER}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Shared Key cutover, part 2: the peer environment ────────────────────
+  # allowSharedKeyAccess is an ACCOUNT-wide setting, and dev and prod normally
+  # keep their state in the same account. Proving Entra ID for this run's
+  # identity alone would let a dev cutover break every prod `terraform init`
+  # (and the reverse). Every state-consuming job in this repository runs under
+  # `dev` or `hub`, so this job runs under the OTHER one, reads that
+  # environment's own TFSTATE_* and TFSTATE_USE_AZUREAD_AUTH, and proves an
+  # Entra ID round trip as that environment's identity. An environment that
+  # resolves a different account (or none, so it cannot initialise state at
+  # all) does not use this account and is cleared without an Azure call. A
+  # dev-started cutover therefore waits for `hub` approval: it changes prod's
+  # access to state too. That requires `hub` to exist with required reviewers;
+  # GitHub creates a missing environment unprotected on first reference.
+  prove_peer_environment:
+    name: Prove the peer environment reaches state through Entra ID
+    needs: bootstrap
+    if: ${{ inputs.disable_shared_key && needs.bootstrap.outputs.entra_proved == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.environment == 'prod' && 'dev' || 'hub' }}
+    outputs:
+      cleared: ${{ steps.cleared.outputs.cleared }}
+      proof_attempt: ${{ github.run_attempt }}
+    env:
+      PEER_ENVIRONMENT: ${{ inputs.environment == 'prod' && 'dev' || 'hub' }}
+      TARGET_STORAGE_ACCOUNT: ${{ inputs.tfstate_storage_account }}
+      PEER_TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      PEER_TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
+      # The peer environment's own value, exactly as its workflows resolve it.
+      TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Decide whether the peer environment shares the state account
+        id: share
+        run: |
+          if [[ -z "$PEER_TFSTATE_STORAGE_ACCOUNT" ]]; then
+            echo "::notice::The $PEER_ENVIRONMENT environment resolves no TFSTATE_STORAGE_ACCOUNT, so its workflows cannot initialise Terraform state; it does not use '$TARGET_STORAGE_ACCOUNT'."
+            echo "shares=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$PEER_TFSTATE_STORAGE_ACCOUNT" != "$TARGET_STORAGE_ACCOUNT" ]]; then
+            echo "::notice::The $PEER_ENVIRONMENT environment keeps its state in '$PEER_TFSTATE_STORAGE_ACCOUNT', not '$TARGET_STORAGE_ACCOUNT'; disabling Shared Key on '$TARGET_STORAGE_ACCOUNT' does not affect it."
+            echo "shares=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$PEER_TFSTATE_CONTAINER" ]]; then
+            echo "::error::The $PEER_ENVIRONMENT environment uses '$TARGET_STORAGE_ACCOUNT' but resolves no TFSTATE_CONTAINER. Shared Key has NOT been changed."
+            exit 1
+          fi
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
+          if [[ "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
+            echo "::error::The $PEER_ENVIRONMENT environment shares the state account '$TARGET_STORAGE_ACCOUNT', but its TFSTATE_USE_AZUREAD_AUTH resolves to '$TFSTATE_BACKEND_AUTH_MODE': every $PEER_ENVIRONMENT 'terraform init' would fail once Shared Key is disabled. Set it to 'true' at repository level or in the $PEER_ENVIRONMENT environment and prove it (README, 'Terraform state backend'). Shared Key has NOT been changed."
+            exit 1
+          fi
+          echo "The $PEER_ENVIRONMENT environment shares '$TARGET_STORAGE_ACCOUNT' and is configured for Entra ID; proving its identity next."
+          echo "shares=true" >> "$GITHUB_OUTPUT"
+
+      - name: Azure login with OIDC (peer environment identity)
+        if: ${{ steps.share.outputs.shares == 'true' }}
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Prove the peer identity's Entra ID access to its state container
+        if: ${{ steps.share.outputs.shares == 'true' }}
+        env:
+          PROBE_ATTEMPTS: "20"
+          PROBE_INTERVAL_SECONDS: "15"
+        run: |
+          if ! TFSTATE_STORAGE_ACCOUNT="$TARGET_STORAGE_ACCOUNT" TFSTATE_CONTAINER="$PEER_TFSTATE_CONTAINER" \
+            bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
+            echo "::error::The $PEER_ENVIRONMENT identity cannot reach '$TARGET_STORAGE_ACCOUNT/$PEER_TFSTATE_CONTAINER' through Entra ID. Grant it Storage Blob Data Contributor on that container (scripts/Initialize-CnaGitHubSecrets.ps1 for that environment). Shared Key has NOT been changed."
+            exit 1
+          fi
+
+      - name: Record the peer environment as cleared
+        id: cleared
+        run: echo "cleared=true" >> "$GITHUB_OUTPUT"
+
+  # ── Shared Key cutover, part 3: the change ──────────────────────────────
+  # Runs only when this environment (job `bootstrap`) and the peer environment
+  # (job `prove_peer_environment`) are both proven. It runs under this run's
+  # own environment, so a prod cutover is approved under `hub` again here, at
+  # the point of change. `actions: read` lets it list the repository's runs.
+  cutover:
+    name: Disable Shared Key on the state account
+    needs: [bootstrap, prove_peer_environment]
+    if: ${{ inputs.disable_shared_key && needs.bootstrap.outputs.entra_proved == 'true' && needs.prove_peer_environment.outputs.cleared == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    env:
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TFSTATE_RG: ${{ needs.bootstrap.outputs.tfstate_rg }}
+      TFSTATE_STORAGE_ACCOUNT: ${{ inputs.tfstate_storage_account }}
+      TFSTATE_CONTAINER: ${{ inputs.tfstate_container }}
+      TFSTATE_USE_AZUREAD_AUTH: ${{ vars.TFSTATE_USE_AZUREAD_AUTH }}
+      ENTRA_PROVED: ${{ needs.bootstrap.outputs.entra_proved }}
+      PEER_CLEARED: ${{ needs.prove_peer_environment.outputs.cleared }}
+      BOOTSTRAP_PROOF_ATTEMPT: ${{ needs.bootstrap.outputs.proof_attempt }}
+      PEER_PROOF_ATTEMPT: ${{ needs.prove_peer_environment.outputs.proof_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Refuse proofs from an earlier run attempt
+        # "Re-run failed jobs" re-runs only this job and hands it the outputs
+        # of the earlier attempt's successful jobs, so the peer proof could be
+        # hours or days old. Only proofs made in this attempt count.
+        run: |
+          if [[ "$BOOTSTRAP_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$PEER_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::The Entra ID proofs come from run attempt '$BOOTSTRAP_PROOF_ATTEMPT'/'$PEER_PROOF_ATTEMPT', not this attempt ($GITHUB_RUN_ATTEMPT). Use 'Re-run all jobs' or dispatch a new 000 run; 'Re-run failed jobs' is refused. Shared Key has NOT been changed."
+            exit 1
+          fi
+
+      - name: Resolve state backend auth mode
+        run: |
+          . "$GITHUB_WORKSPACE/scripts/ci/tfstate_backend_auth.sh"
+          if [[ "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" ]]; then
+            echo "::error::TFSTATE_USE_AZUREAD_AUTH no longer resolves to true for this environment. Shared Key has NOT been changed."
+            exit 1
+          fi
+          if [[ -z "$TFSTATE_RG" ]]; then
+            echo "::error::The bootstrap job did not report the tfstate resource group. Shared Key has NOT been changed."
+            exit 1
+          fi
+          echo "TFSTATE_BACKEND_AUTH_MODE=$TFSTATE_BACKEND_AUTH_MODE" >> "$GITHUB_ENV"
+
+      - name: Azure login with OIDC
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set Azure subscription context
+        run: az account set --subscription "$ARM_SUBSCRIPTION_ID" --only-show-errors
+
+      - name: Refuse while another state-consuming run is in flight
+        # Each workflow serialises only on its own environment, so a run in the
+        # other environment can hold state initialised with the account key.
+        # scripts/ci/tfstate_consumers_quiet.sh explains why this refuses
+        # rather than joining the other environment's concurrency group.
+        id: quiet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_consumers_quiet.sh"
+          echo "quiet=true" >> "$GITHUB_OUTPUT"
+
+      - name: Disable Shared Key on the state account
+        id: disable_shared_key
+        if: ${{ steps.quiet.outputs.quiet == 'true' }}
+        run: |
+          # Belt and braces with the job and step `if:`s: never disable on
+          # anything but explicit, successful proofs from this run.
+          if [[ "$ENTRA_PROVED" != "true" || "$PEER_CLEARED" != "true" || "$TFSTATE_BACKEND_AUTH_MODE" != "entra-id" \
+            || "$BOOTSTRAP_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$PEER_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Entra ID access was not proven in this run for every environment using this account; Shared Key remains enabled."
+            exit 1
+          fi
+          if ! az storage account update \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$ARM_SUBSCRIPTION_ID" \
+            --allow-shared-key-access false \
+            --only-show-errors \
+            --output none; then
+            echo "::error::Disabling Shared Key on '${TFSTATE_STORAGE_ACCOUNT}' failed. Check the account's allowSharedKeyAccess; nothing else was changed."
+            exit 1
+          fi
+          echo "Shared Key disabled on '${TFSTATE_STORAGE_ACCOUNT}'."
+
+      - name: Verify Shared Key is disabled and Entra ID access still works
+        env:
+          PROBE_ATTEMPTS: "20"
+          PROBE_INTERVAL_SECONDS: "15"
+        run: |
+          ROLLBACK="To roll back: az storage account update --name ${TFSTATE_STORAGE_ACCOUNT} --resource-group $TFSTATE_RG --allow-shared-key-access true, then set TFSTATE_USE_AZUREAD_AUTH=false wherever it was set to true."
+          ALLOWED=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$ARM_SUBSCRIPTION_ID" \
+            --query allowSharedKeyAccess \
+            --output tsv)
+          if [[ "$ALLOWED" != "false" ]]; then
+            echo "::error::allowSharedKeyAccess on '${TFSTATE_STORAGE_ACCOUNT}' reads '$ALLOWED', not false. $ROLLBACK"
+            exit 1
+          fi
+          if ! bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
+            echo "::error::Shared Key is disabled but the Entra ID round trip on the state container now fails. Terraform cannot reach state until this is fixed. $ROLLBACK"
+            exit 1
+          fi
+          echo "Shared Key is disabled and Entra ID access to the state container is verified."
+          echo "Shared Key access on \`${TFSTATE_STORAGE_ACCOUNT}\`: \`disabled\` (Entra ID proven for this environment and the peer environment before the change)." >> "$GITHUB_STEP_SUMMARY"
