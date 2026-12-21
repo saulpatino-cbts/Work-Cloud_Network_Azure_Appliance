@@ -31,6 +31,10 @@ Rule 2 - a retired key is only dropped after re-encryption. When the plan
   environment can never satisfy another, and a confirmation left over from an
   earlier rotation never matches a later one.
 
+Fail closed: a plan that records either secret (in state or in the result)
+without a string value, or with an unknown value, is refused rather than read as
+"no key", which would let either rule pass vacuously.
+
 Nothing printed here contains a key: the plan JSON holds the sensitive values,
 and only their comparison results are reported. The expected version is not
 printed either, so the confirmation has to come from the re-encrypt evidence.
@@ -69,6 +73,17 @@ def _value(side: dict | None) -> str | None:
         return None
     value = side.get("value")
     return value if isinstance(value, str) else None
+
+
+def _malformed(side: object) -> bool:
+    """True when a plan side describes an existing object without a string value.
+
+    A side that is null is a create (`before`) or a delete (`after`). A side that
+    is an object stands for a secret in state or in the result, and must carry its
+    value as a string; anything else is a plan this check cannot read, and the
+    check fails closed rather than treating the key as absent.
+    """
+    return isinstance(side, dict) and not isinstance(side.get("value"), str)
 
 
 def _unknown(change: dict | None, attribute: str) -> bool:
@@ -115,6 +130,24 @@ def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
         previous_after_unknown = _unknown(previous, "value")
     previous_before = _keys(previous_before_value)
     previous_after = _keys(previous_after_value)
+
+    # Fail closed on a secret that exists but whose value the plan does not
+    # carry: reading it as "no key" would let rule 1 or rule 2 pass vacuously.
+    unreadable = []
+    if current.get("before") is not None and _malformed(current.get("before")):
+        unreadable.append("the current key as stored in Key Vault")
+    if previous is not None and previous.get("before") is not None and _malformed(previous.get("before")):
+        unreadable.append("the previous-keys list as stored in Key Vault")
+    # A pure delete has a null `after`, which is not malformed.
+    if not current_after_unknown and _malformed(current.get("after")):
+        unreadable.append("the current key this apply writes")
+    if previous is not None and not previous_after_unknown and _malformed(previous.get("after")):
+        unreadable.append("the previous-keys list this apply writes")
+    if unreadable:
+        return [
+            f"{label}: the plan records " + " and ".join(unreadable) + " without a readable value, so it cannot be "
+            f"checked for a lost key. Refusing rather than treating the key as absent. Nothing is applied. {RUNBOOK}"
+        ]
 
     if current_after_unknown or previous_after_unknown:
         return [

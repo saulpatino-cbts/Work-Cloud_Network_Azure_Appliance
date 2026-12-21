@@ -64,6 +64,8 @@ mock_provider "time" {}
 variables {
   fixture_value               = "synthetic-test-only"
   fixture_expiration          = "2030-01-01T00:00:00Z"
+  fixture_expiration_past     = "2000-01-01T00:00:00Z"
+  fixture_expiration_later    = "2031-01-01T00:00:00Z"
   api_image                   = "docker.io/upstream/cna:api-sha-0000000@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   web_image                   = "docker.io/upstream/cna:web-sha-0000000@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   tenant_id                   = "11111111-1111-4111-8111-111111111111"
@@ -364,11 +366,13 @@ run "runtime_refuses_overwriting_an_unretained_live_key" {
 # Expiry (F2). A key change writes new versions of both secrets with the run's
 # pinned secret_expiration_date, even when the live version has long expired,
 # so an environment of any age can rotate through GitHub secrets and 210 alone.
-# The live expiry comes from the ARM listing, in Unix seconds: 946684800 is
-# 2000-01-01T00:00:00Z, 1900000000 is 2030-03-17T17:46:40Z and 1800000000 is
-# 2027-01-15T08:00:00Z.
+# The current key's live expiry comes from the ARM listing, in Unix seconds:
+# 946684800 is 2000-01-01T00:00:00Z and 1900000000 is 2030-03-17T17:46:40Z.
+# Applied (mocked) in its own state, because the previous-keys expiry is only
+# known once terraform_data.credential_keys_previous_expiry has been created.
 run "runtime_key_change_writes_a_fresh_expiry" {
-  command = plan
+  command   = apply
+  state_key = "runtime_key_change"
   override_data {
     target = data.azurerm_key_vault_secret.credential_encryption_key_live
     values = {
@@ -380,8 +384,8 @@ run "runtime_key_change_writes_a_fresh_expiry" {
     target = data.azapi_resource_list.credential_key_expiry
     values = {
       output = {
-        current  = 946684800
-        previous = 946684800
+        current        = 946684800
+        current_exists = true
       }
     }
   }
@@ -409,7 +413,7 @@ run "runtime_key_change_writes_a_fresh_expiry" {
   }
 }
 
-# No key change: both secrets keep their live expiry, so no metadata-only
+# No key change: the current key keeps its live expiry, so no metadata-only
 # update (which the vault policy denies) is planned.
 run "runtime_unchanged_key_keeps_the_live_expiry" {
   command = plan
@@ -424,8 +428,8 @@ run "runtime_unchanged_key_keeps_the_live_expiry" {
     target = data.azapi_resource_list.credential_key_expiry
     values = {
       output = {
-        current  = 1900000000
-        previous = 1800000000
+        current        = 1900000000
+        current_exists = true
       }
     }
   }
@@ -447,10 +451,6 @@ run "runtime_unchanged_key_keeps_the_live_expiry" {
     condition     = azurerm_key_vault_secret.credential_encryption_key.expiration_date == "2030-03-17T17:46:40Z"
     error_message = "An unchanged current key must keep the live expiry, in the provider's RFC 3339 form."
   }
-  assert {
-    condition     = azurerm_key_vault_secret.credential_encryption_keys_previous[0].expiration_date == "2027-01-15T08:00:00Z"
-    error_message = "With the current key unchanged, the previous-keys list must keep its live expiry."
-  }
 }
 
 # Without previous keys nothing reads the live value, but the listing still
@@ -461,8 +461,8 @@ run "runtime_no_previous_keys_keeps_the_live_expiry" {
     target = data.azapi_resource_list.credential_key_expiry
     values = {
       output = {
-        current  = 1900000000
-        previous = null
+        current        = 1900000000
+        current_exists = true
       }
     }
   }
@@ -482,6 +482,208 @@ run "runtime_no_previous_keys_keeps_the_live_expiry" {
   assert {
     condition     = azurerm_key_vault_secret.credential_encryption_key.expiration_date == "2030-03-17T17:46:40Z"
     error_message = "The current key must keep the live expiry when previous keys are not configured."
+  }
+}
+
+# A current key that exists without an expiry (written before the vault
+# policy) keeps having none while unchanged: "exists, no expiry" is not
+# "absent", which would plan a metadata-only update the policy denies.
+run "runtime_current_key_without_expiry_is_not_treated_as_absent" {
+  command = plan
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current        = null
+        current_exists = true
+      }
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name           = "rg-cna-dev-weu"
+    storage_account_id            = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+    database_url                  = var.fixture_value
+    nextauth_secret               = var.fixture_value
+    entra_client_secret           = var.fixture_value
+    api_token                     = var.fixture_value
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_key.expiration_date == null
+    error_message = "An existing current key without an expiry must not be given one while its value is unchanged."
+  }
+}
+
+# Expiry of the previous-keys list when only the list changes (L1). The list
+# was written long ago and its expiry (2000-01-01) has passed; the current key
+# is unchanged throughout. Dropping or adding a retired key writes a new version,
+# which must carry the run's pinned secret_expiration_date, not the stale one;
+# an unchanged list keeps the date it was written with (no metadata-only update).
+run "runtime_previous_keys_written_long_ago" {
+  command   = apply
+  state_key = "runtime_previous_keys_expiry"
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2000-01-01T00:00:00Z"
+    }
+  }
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current        = 946684800
+        current_exists = true
+      }
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_retired_b}"
+    secret_expiration_date              = var.fixture_expiration_past
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_keys_previous[0].expiration_date == "2000-01-01T00:00:00Z"
+    error_message = "A new previous-keys list carries the run's pinned expiry."
+  }
+}
+
+run "runtime_unchanged_previous_keys_keep_their_expiry" {
+  command   = plan
+  state_key = "runtime_previous_keys_expiry"
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2000-01-01T00:00:00Z"
+    }
+  }
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current        = 946684800
+        current_exists = true
+      }
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_retired_b}"
+    secret_expiration_date              = var.fixture_expiration
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_keys_previous[0].expiration_date == "2000-01-01T00:00:00Z"
+    error_message = "An unchanged previous-keys list must keep the expiry it was written with, or the plan is a metadata-only update the vault policy denies."
+  }
+}
+
+run "runtime_dropping_a_retired_key_writes_a_fresh_expiry" {
+  command   = apply
+  state_key = "runtime_previous_keys_expiry"
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2000-01-01T00:00:00Z"
+    }
+  }
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current        = 946684800
+        current_exists = true
+      }
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = var.fixture_retired_a
+    secret_expiration_date              = var.fixture_expiration
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_keys_previous[0].expiration_date == var.secret_expiration_date
+    error_message = "Dropping one of several retired keys writes a new version, which must carry the run's pinned expiry, not the past live one."
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_key.expiration_date == "2000-01-01T00:00:00Z"
+    error_message = "The current key is unchanged, so it must keep its live expiry."
+  }
+}
+
+run "runtime_adding_a_retired_key_writes_a_fresh_expiry" {
+  command   = apply
+  state_key = "runtime_previous_keys_expiry"
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2000-01-01T00:00:00Z"
+    }
+  }
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current        = 946684800
+        current_exists = true
+      }
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_retired_b}"
+    secret_expiration_date              = var.fixture_expiration_later
+  }
+  assert {
+    condition     = azurerm_key_vault_secret.credential_encryption_keys_previous[0].expiration_date == var.secret_expiration_date
+    error_message = "Adding a retired key writes a new version, which must carry the run's pinned expiry."
   }
 }
 

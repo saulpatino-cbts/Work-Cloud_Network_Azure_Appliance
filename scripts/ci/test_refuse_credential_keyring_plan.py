@@ -146,6 +146,40 @@ class RuleTwoRetirementConfirmed(unittest.TestCase):
         self.assertEqual(guard.check(p, "", "t"), [])
 
 
+class FailClosedOnUnreadableValues(unittest.TestCase):
+    """A secret in state whose value the plan does not carry is refused, not read as absent."""
+
+    def test_current_key_in_state_without_a_value_is_refused(self):
+        change = {
+            "actions": ["update"],
+            "before": {"version": "v1", "value": None},
+            "after": {"value": KEY_NEW, "version": None},
+            "after_unknown": {"version": True},
+        }
+        errors = guard.check(plan(change), "", "t")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("without a readable value", errors[0])
+
+    def test_current_key_in_state_with_a_non_string_value_is_refused(self):
+        change = {"actions": ["no-op"], "before": {"version": "v1", "value": 1}, "after": {"value": 1}, "after_unknown": {}}
+        self.assertEqual(len(guard.check(plan(change), "", "t")), 1)
+
+    def test_current_key_written_without_a_value_is_refused(self):
+        change = {"actions": ["update"], "before": {"version": "v1", "value": KEY_OLD}, "after": {"version": None}, "after_unknown": {}}
+        self.assertEqual(len(guard.check(plan(change), "", "t")), 1)
+
+    def test_previous_keys_in_state_without_a_value_are_refused(self):
+        # Without this, a dropped list would read as "nothing to retire" and skip rule 2.
+        previous = {"actions": ["delete"], "before": {"version": "prev2"}, "after": None, "after_unknown": {}}
+        errors = guard.check(plan(steady(KEY_NEW, "cur2"), previous), "", "t")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("previous-keys list as stored", errors[0])
+
+    def test_previous_keys_written_without_a_value_are_refused(self):
+        previous = {"actions": ["update"], "before": {"version": "prev2", "value": KEY_OLD}, "after": {"value": None}, "after_unknown": {}}
+        self.assertEqual(len(guard.check(plan(steady(KEY_NEW, "cur2"), previous), "", "t")), 1)
+
+
 class CommandLine(unittest.TestCase):
     def run_script(self, p, confirmed=""):
         env = dict(os.environ, PLAN_LABEL="dev/workload", CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION=confirmed)

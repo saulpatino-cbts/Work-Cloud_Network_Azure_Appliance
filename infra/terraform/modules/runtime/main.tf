@@ -105,17 +105,20 @@ resource "azurerm_key_vault_secret" "entra_client_secret" {
 # Expiry. A metadata-only expiry update fails the vault policy, so the expiry in
 # configuration must equal the live one whenever the value is unchanged, and a
 # key change (which writes a new version) carries a fresh expiry: the
-# secret_expiration_date 210 pins for the run. The live expiry comes from the
-# ARM listing below, which holds metadata only (never a value), works whether or
-# not the secret exists yet, and is read on every plan. No clock is read here.
+# secret_expiration_date 210 pins for the run. The current key's live expiry
+# comes from the ARM listing below, which holds metadata only (never a value),
+# works whether or not the secret exists yet, and is read on every plan. The
+# previous-keys list follows the same rule through
+# terraform_data.credential_keys_previous_expiry. No clock is read here.
 data "azapi_resource_list" "credential_key_expiry" {
   type      = "Microsoft.KeyVault/vaults/secrets@2023-07-01"
   parent_id = var.key_vault_id
-  # Unix-seconds expiry of each credential secret's latest version, or null
-  # when the secret does not exist (first deploy, or keyring not yet created).
+  # Whether the current key exists, and the Unix-seconds expiry of its latest
+  # version (null when the secret is absent or carries no expiry;
+  # current_exists tells those two apart).
   response_export_values = {
-    current  = "value[?name=='cna-credential-encryption-key'].properties.attributes.exp | [0]"
-    previous = "value[?name=='cna-credential-encryption-keys-previous'].properties.attributes.exp | [0]"
+    current        = "value[?name=='cna-credential-encryption-key'].properties.attributes.exp | [0]"
+    current_exists = "length(value[?name=='cna-credential-encryption-key']) > `0`"
   }
 }
 
@@ -133,19 +136,53 @@ locals {
   # True when this apply would write a different current key than the vault holds.
   credential_key_changing = nonsensitive(local.credential_key_live != "" && local.credential_key_live != var.credential_encryption_key)
 
-  # Live expiries as RFC 3339 UTC, the format the azurerm provider records, or
-  # null when the secret does not exist yet.
-  credential_key_exp_current          = try(data.azapi_resource_list.credential_key_expiry.output.current, null)
-  credential_key_exp_previous         = try(data.azapi_resource_list.credential_key_expiry.output.previous, null)
-  credential_key_live_expiry_current  = local.credential_key_exp_current == null ? null : timeadd("1970-01-01T00:00:00Z", "${local.credential_key_exp_current}s")
-  credential_key_live_expiry_previous = local.credential_key_exp_previous == null ? null : timeadd("1970-01-01T00:00:00Z", "${local.credential_key_exp_previous}s")
+  # Whether the current key exists, per the ARM listing: tells "absent" (create
+  # it with the pinned expiry) from "exists without an expiry" (keep none, so
+  # no metadata-only update is planned). On a first deploy the vault is created
+  # in the same apply, so the listing is deferred and this is unknown until
+  # apply, when the secret does not exist yet.
+  credential_key_exists = try(data.azapi_resource_list.credential_key_expiry.output.current_exists, false) == true
 
-  # A key change writes new versions of both secrets (the outgoing key joins
-  # the previous-keys list), each with the run's pinned expiry. Otherwise each
-  # keeps its live expiry, so no metadata-only update is planned; a secret that
-  # does not exist yet is created with the pinned expiry.
-  credential_key_expiry           = local.credential_key_changing || local.credential_key_live_expiry_current == null ? var.secret_expiration_date : local.credential_key_live_expiry_current
-  credential_keys_previous_expiry = local.credential_key_changing || local.credential_key_live_expiry_previous == null ? var.secret_expiration_date : local.credential_key_live_expiry_previous
+  # Live expiries as RFC 3339 UTC, the format the azurerm provider records, or
+  # null when the secret is absent or has no expiry.
+  credential_key_exp_current         = try(data.azapi_resource_list.credential_key_expiry.output.current, null)
+  credential_key_live_expiry_current = local.credential_key_exp_current == null ? null : timeadd("1970-01-01T00:00:00Z", "${local.credential_key_exp_current}s")
+
+  # A current-key change, or a current key that does not exist yet, carries the
+  # run's pinned expiry. An unchanged current key keeps its live expiry, so no
+  # metadata-only update is planned; one that exists without an expiry keeps
+  # having none for the same reason, until its value next changes.
+  credential_key_expiry = (
+    local.credential_key_changing || !local.credential_key_exists ? var.secret_expiration_date : local.credential_key_live_expiry_current
+  )
+  # The previous-keys list: see terraform_data.credential_keys_previous_expiry.
+  credential_keys_previous_expiry = terraform_data.credential_keys_previous_expiry.output
+}
+
+# Expiry of the previous-keys list. Every edit of the list (a retired key added
+# or dropped, or a key change moving the outgoing key in) writes a new Key Vault
+# version, and that version must carry the run's pinned secret_expiration_date:
+# the live expiry of the version it replaces may already have passed. While the
+# list is unchanged it must keep the expiry it was written with, because a
+# metadata-only expiry update fails the vault policy.
+#
+# This records exactly that, without a clock and without a value: it is
+# replaced whenever the list's fingerprint changes, taking the run's pinned
+# date, and otherwise keeps the date recorded by the apply that last wrote the
+# list (`input` is ignored after creation). The fingerprint is the same
+# sensitive sha256 terraform_data.credential_encryption_key_fingerprint already
+# keys on. Not read from the vault: reading the live list needs a data source
+# whose count depends on whether the secret exists, which is unknown on a first
+# deploy, where the vault is created in the same apply. The list is only ever
+# written by this configuration (no out-of-band writes; see the README runbook),
+# so the recorded date is the live one.
+resource "terraform_data" "credential_keys_previous_expiry" {
+  input            = var.secret_expiration_date
+  triggers_replace = sha256(var.credential_encryption_keys_previous)
+
+  lifecycle {
+    ignore_changes = [input]
+  }
 }
 
 # Fingerprint of the current key as of the last apply. `input` is ignored after
@@ -208,10 +245,10 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
 # (not the versionless URI) so web and api switch keyrings in one apply rather
 # than on Key Vault's independent 30-minute refresh.
 #
-# Expiry follows the current key's rule above: the live expiry while the
-# current key is unchanged (an edit that only drops a retired key keeps it), and
-# the run's pinned secret_expiration_date when the secret is created or a key
-# change rewrites it.
+# Expiry follows the current key's rule above: the run's pinned
+# secret_expiration_date whenever this apply writes a new version (created,
+# a retired key added or dropped, or a key change), and the live expiry while
+# the value is unchanged.
 resource "azurerm_key_vault_secret" "credential_encryption_keys_previous" {
   count           = nonsensitive(var.credential_encryption_keys_previous != "") ? 1 : 0
   name            = "cna-credential-encryption-keys-previous"

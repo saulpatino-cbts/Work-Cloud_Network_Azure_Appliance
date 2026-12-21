@@ -268,13 +268,25 @@ class RuntimeModuleTests(unittest.TestCase):
                 lines.extend(code_lines(path))
         whole = squash(lines)
         self.assertIn('data "azapi_resource_list" "credential_key_expiry"', whole)
-        for local in ("credential_key_expiry", "credential_keys_previous_expiry"):
-            with self.subTest(local=local):
-                self.assertRegex(
-                    whole,
-                    r"%s = local\.credential_key_changing \|\| local\.credential_key_live_expiry_\w+ == null "
-                    r"\? var\.secret_expiration_date : local\.credential_key_live_expiry_\w+" % local,
-                )
+        # Current key: pinned when it changes or does not exist yet ("exists
+        # without an expiry" is not "absent"), otherwise the live expiry.
+        self.assertRegex(
+            whole,
+            r"credential_key_expiry = \( local\.credential_key_changing \|\| !local\.credential_key_exists "
+            r"\? var\.secret_expiration_date : local\.credential_key_live_expiry_current \)",
+        )
+        # Previous keys: pinned whenever the list's value changes, kept while it
+        # does not. The record is replaced on every change of the list's
+        # fingerprint and otherwise keeps the date it was written with.
+        self.assertIn(
+            "credential_keys_previous_expiry = terraform_data.credential_keys_previous_expiry.output", whole
+        )
+        record = squash(
+            block_body(lines, r'^\s*resource\s+"terraform_data"\s+"credential_keys_previous_expiry"\s*\{')
+        )
+        self.assertIn("input = var.secret_expiration_date", record)
+        self.assertIn("triggers_replace = sha256(var.credential_encryption_keys_previous)", record)
+        self.assertIn("ignore_changes = [input]", record)
         body = block_body(
             lines,
             r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_keys_previous"\s*\{',
