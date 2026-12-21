@@ -31,13 +31,12 @@ on:
           - "false"
           - "true"
       purge_soft_deleted_ai_accounts:
-        description: "AI soft-delete purge (irreversible, #37): false keeps accounts recoverable; true purges after deletion; purge-only deletes nothing else"
+        description: "AI soft-delete purge (#37): false retains accounts; purge-only irreversibly purges the reviewed list and deletes nothing else"
         required: false
         default: "false"
         type: choice
         options:
           - "false"
-          - "true"
           - "purge-only"
       region_short:
         description: "Short Azure region code used in CNA resource names; defaults to AZURE_REGION_SHORT variable"
@@ -112,12 +111,16 @@ jobs:
           fi
           echo "Confirmation accepted. Proceeding with teardown of ${ENVIRONMENT}."
 
-      - name: Validate purge-only combination
+      - name: Validate purge mode
         env:
           PURGE_MODE: ${{ github.event.inputs.purge_soft_deleted_ai_accounts }}
           DESTROY_BACKEND: ${{ github.event.inputs.destroy_tfstate_backend }}
           DELETE_DRIFTED: ${{ github.event.inputs.delete_drifted_resources }}
         run: |
+          case "${PURGE_MODE:-false}" in
+            false|purge-only) ;;
+            *) echo "::error::Unsupported AI purge mode. Use false or a separate reviewed purge-only run."; exit 1 ;;
+          esac
           if [[ "$PURGE_MODE" == "purge-only" && ( "$DESTROY_BACKEND" == "true" || "$DELETE_DRIFTED" == "true" ) ]]; then
             echo "::error::purge-only deletes nothing else; leave destroy_tfstate_backend and delete_drifted_resources false."
             exit 1
@@ -173,8 +176,7 @@ jobs:
           INVENTORY=""
           # The approver must see an irreversible purge before approving it.
           case "${PURGE_MODE:-false}" in
-            true) PURGE_LINE="**AI soft-delete purge requested: yes (irreversible), after the group is deleted.**" ;;
-            purge-only) PURGE_LINE="**Purge-only run: nothing is deleted; soft-deleted AI accounts from \`$RG\` are purged (irreversible).**" ;;
+            purge-only) PURGE_LINE="**Purge-only run: nothing is deleted except the reviewed soft-deleted AI accounts from \`$RG\` (irreversible).**" ;;
             *) PURGE_LINE="AI soft-delete purge requested: no — soft-deleted AI accounts stay recoverable." ;;
           esac
           if [[ "${PURGE_MODE:-false}" == "purge-only" ]]; then
@@ -482,12 +484,16 @@ jobs:
       - name: Wait for RG deletion, then purge
         env:
           PURGE_APPROVED: ${{ github.event.inputs.purge_soft_deleted_ai_accounts }}
+          RG: ${{ needs.preflight.outputs.workload_rg }}
           APPROVED_PURGE_DIGEST: ${{ needs.preflight.outputs.purge_digest }}
         run: |
-          RG="${{ needs.preflight.outputs.workload_rg }}"
+          case "${PURGE_APPROVED:-false}" in
+            false|purge-only) ;;
+            *) echo "::error::Unsupported AI purge mode. Use false or a separate reviewed purge-only run."; exit 1 ;;
+          esac
           if [[ -z "$RG" ]]; then
-            echo "::warning::Workload RG name unavailable — skipping purge backstop."
-            exit 0
+            echo "::error::Workload RG name unavailable; refusing to process soft-deleted AI accounts."
+            exit 1
           fi
 
           # Accounts only enter the soft-deleted list once the async
@@ -526,7 +532,7 @@ jobs:
           while IFS=$'\t' read -r NAME LOC; do
             [[ -z "$NAME" ]] && continue
             FOUND=1
-            if [[ "${PURGE_APPROVED:-false}" != "true" && "${PURGE_APPROVED:-false}" != "purge-only" ]]; then
+            if [[ "${PURGE_APPROVED:-false}" != "purge-only" ]]; then
               echo "::warning::Retained soft-deleted AI account $NAME ($LOC); it stays recoverable. Before redeploying with these names, run 330 with purge_soft_deleted_ai_accounts=purge-only once the owner approves an irreversible purge."
               echo "- Retained (recoverable): \`$NAME\` (\`$LOC\`)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
               continue

@@ -562,9 +562,9 @@ Preflight refuses a resource group that carries a management lock: `330` never r
 authorized owner removes one deliberately before re-running. Soft-deleted AI accounts are
 **retained and reported** by default and stay recoverable for their retention period. The run
 summary the approver reads states whether a purge was requested. Purging is irreversible:
-`purge_soft_deleted_ai_accounts=true` purges after the deletion, and `purge-only` purges the
-soft-deleted accounts of the workload group **without deleting, inventorying or clearing anything
-else** (it refuses `destroy_tfstate_backend`/`delete_drifted_resources`), so it is safe even after
+only a separate `purge_soft_deleted_ai_accounts=purge-only` run can purge the soft-deleted
+accounts of the workload group. It skips workload inventory and deletion, state clearing, and
+drift cleanup, and rejects `destroy_tfstate_backend` and `delete_drifted_resources`, even after
 `000` has recreated the group. Its preflight lists every account it will purge and the purge job
 refuses any list other than the one the approver saw. A redeploy that reuses the same names fails until those accounts are
 purged or recovered: run `purge-only` before `210`, or recover with

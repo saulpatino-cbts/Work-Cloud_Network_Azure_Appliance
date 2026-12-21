@@ -721,9 +721,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
         step = workflow.split("      - name: Wait for RG deletion, then purge\n", 1)[1]
         block = step.split("        run: |\n", 1)[1]
-        script = textwrap.dedent(block.split("\n  #", 1)[0]).replace(
-            "${{ needs.preflight.outputs.workload_rg }}", "rg-synthetic"
-        )
+        script = textwrap.dedent(block.split("\n  #", 1)[0])
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -746,6 +744,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                 "MOCK_ACCOUNTS": accounts,
                 "MOCK_CALLS": str(calls),
                 "MOCK_GROUP_EXISTS": group_exists,
+                "RG": "rg-synthetic",
                 "GITHUB_STEP_SUMMARY": str(path / "summary"),
             }
             env.pop("PURGE_APPROVED", None)
@@ -859,10 +858,29 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(len(seeding), 1, seeding)
         self.assertTrue(seeding[0].startswith("$ProvisionBreakGlassAdmin -and "), seeding[0])
 
-    def test_purge_successful_listing_is_processed(self):
-        result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n", approved="true")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, "purge")
+    def test_legacy_true_cannot_purge_older_unreviewed_accounts(self):
+        result, calls = self.run_purge(
+            accounts="current-account\twesteurope\nolder-account\twesteurope\n", approved="true"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsupported AI purge mode", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_preflight_rejects_legacy_true_before_login(self):
+        steps = parsed_workflow("330-teardown.yml")["jobs"]["preflight"]["steps"]
+        index = next(i for i, step in enumerate(steps) if step.get("name") == "Validate purge mode")
+        login = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("azure/login@"))
+        self.assertLess(index, login)
+        require_bash(self)
+        result = subprocess.run(
+            [BASH, "-e", "-c", steps[index]["run"]],
+            env={**os.environ, "PURGE_MODE": "true", "DESTROY_BACKEND": "false", "DELETE_DRIFTED": "false"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsupported AI purge mode", result.stdout)
 
     def test_purge_only_purges_without_waiting_for_a_recreated_group(self):
         # After 000 recreates the group, purge-only must not wait for (or
@@ -889,7 +907,7 @@ class WorkflowRegressionTests(unittest.TestCase):
 
     def test_soft_deleted_ai_accounts_are_retained_by_default(self):
         # #37: purge is irreversible, so only an explicit dispatch choice purges.
-        for approved in (None, "false", "TRUE", ""):
+        for approved in (None, "false", ""):
             result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n", approved=approved)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Retained soft-deleted AI account", result.stdout)
@@ -900,7 +918,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         inputs = workflow[True]["workflow_dispatch"]["inputs"]
         purge = inputs["purge_soft_deleted_ai_accounts"]
         self.assertEqual(purge["default"], "false")
-        self.assertEqual(purge["options"], ["false", "true", "purge-only"])
+        self.assertEqual(purge["options"], ["false", "purge-only"])
         step = next(
             s for s in workflow["jobs"]["purge-soft-deleted"]["steps"]
             if s.get("name") == "Wait for RG deletion, then purge"
@@ -3289,15 +3307,10 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, "")
 
-    def test_the_approver_sees_whether_a_purge_was_requested(self):
-        # #37 review: the purge is chosen at dispatch, so the summary the
-        # approver reads must state it.
-        for mode, expected in ((None, "purge requested: no"), ("true", "purge requested: yes")):
-            result, _, summary, _ = self.run_script(
-                self.inventory_script, resources=self.RESOURCES, purge_mode=mode
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(expected, summary)
+    def test_the_approver_sees_that_normal_teardown_retains_accounts(self):
+        result, _, summary, _ = self.run_script(self.inventory_script, resources=self.RESOURCES)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("purge requested: no", summary)
 
     def test_purge_only_inventories_and_deletes_nothing(self):
         import hashlib

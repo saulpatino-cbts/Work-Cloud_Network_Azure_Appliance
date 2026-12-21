@@ -46,7 +46,7 @@ provider "azurerm" {
       # Terraform-managed destroy so the name frees immediately. NOTE: this only
       # fires on `terraform destroy`; the RG-level `az group delete` teardown
       # bypasses it; 330-teardown.yml purges only when dispatched with
-      # purge_soft_deleted_ai_accounts=true or purge-only (#37).
+      # purge_soft_deleted_ai_accounts=purge-only (#37).
       purge_soft_delete_on_destroy = true
     }
     key_vault {
