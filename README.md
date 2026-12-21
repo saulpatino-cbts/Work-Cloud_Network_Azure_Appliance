@@ -507,7 +507,8 @@ HTTPS egress rules. No wildcard or arbitrary hostname is accepted. API keys are 
 the app's AI Engine page by an authorized admin, never in Terraform, workflow inputs, repo
 Variables, or this runbook. This selection configures Azure network rules only; it is not
 proof that Python traffic traverses those rules. In BYO mode, both workload roots also inject
-the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API,
+the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API, in the order it was
+configured (never sorted: the Core uses that order as its tie-break),
 requiring `CNA_AI_ENGINE_DEFAULT` to be in that list. SaaS omits this runtime variable.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application

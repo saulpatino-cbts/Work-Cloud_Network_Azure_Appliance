@@ -40,7 +40,7 @@ locals {
     CNA_APPLIANCE_CLOUD   = "azure"
     CNA_AI_ENGINE_DEFAULT = var.ai_engine_default
     }, local.ai_saas ? {} : {
-    CNA_BYO_AI_PROVIDERS = jsonencode(sort(tolist(var.byo_ai_providers)))
+    CNA_BYO_AI_PROVIDERS = jsonencode(var.byo_ai_providers)
   })
 
   # saas-only env. Empty in byo-api so AZURE_OPENAI_* / FOUNDRY_* are absent and

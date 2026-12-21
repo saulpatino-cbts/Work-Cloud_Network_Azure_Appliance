@@ -172,10 +172,14 @@ variable "manage_diagnostic_settings" {
 }
 
 variable "byo_ai_providers" {
-  description = "Client-approved BYO providers, shared by API/web runtime policy and platform egress. Required in byo-api; ignored in saas."
-  type        = set(string)
+  description = "Client-approved BYO providers, shared by API/web runtime policy and platform egress. Passed to the images in the given order (Core uses it as the tie-break), never sorted. Required in byo-api; ignored in saas."
+  type        = list(string)
   default     = []
   nullable    = false
+  validation {
+    condition     = length(distinct(var.byo_ai_providers)) == length(var.byo_ai_providers)
+    error_message = "byo_ai_providers must not repeat a provider."
+  }
   validation {
     condition = var.ai_mode != "byo-api" || (
       length(var.byo_ai_providers) > 0 &&
