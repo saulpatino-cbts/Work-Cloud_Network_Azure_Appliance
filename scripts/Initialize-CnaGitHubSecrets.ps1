@@ -2356,6 +2356,59 @@ if (-not $SkipAzureSetup) {
     }
 }
 
+# AZURE #29: scripts/ci/assert_distinct_azure_subscriptions.sh refuses every
+# mutating run unless BOTH repository variables are set, differ, and the target
+# matches its environment's entry. This run targets one environment, so it
+# registers that one (default: the subscription it just used) and asks for the
+# other only when it is missing; a dev-only client must still name the distinct
+# subscription it intends for prod. Both must be repository-scoped: an
+# environment variable of the same name would shadow the registry the guard
+# compares against, so one is refused here.
+$subscriptionUuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+$subscriptionRegistry = [ordered]@{
+    $Environment = "CNA_AZURE_SUBSCRIPTION_ID_$($Environment.ToUpperInvariant())"
+}
+$otherEnvironment = if ($Environment -eq "prod") { "dev" } else { "prod" }
+$subscriptionRegistry[$otherEnvironment] = "CNA_AZURE_SUBSCRIPTION_ID_$($otherEnvironment.ToUpperInvariant())"
+foreach ($githubEnvironment in @("dev", "prod", "hub")) {
+    $envJson = & gh variable list --repo $Repo --env $githubEnvironment --json name 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($envJson)) { continue }
+    foreach ($item in ($envJson | ConvertFrom-Json)) {
+        if ($subscriptionRegistry.Values -contains [string]$item.name) {
+            throw "$($item.name) is set on the '$githubEnvironment' environment. It must be a repository variable only; delete the environment-scoped one (gh variable delete $($item.name) --repo $Repo --env $githubEnvironment) and re-run."
+        }
+    }
+}
+foreach ($registryEntry in $subscriptionRegistry.GetEnumerator()) {
+    $registryName = $registryEntry.Value
+    $existingRegistryValue = if ($existingVariables.ContainsKey($registryName)) { [string]$existingVariables[$registryName] } else { "" }
+    if ($registryEntry.Key -eq $Environment) {
+        $registryDefault = if (-not [string]::IsNullOrWhiteSpace($resolvedSubscriptionId)) { $resolvedSubscriptionId } else { $existingRegistryValue }
+        $registryPrompt = "Azure subscription ID registered for $($registryEntry.Key)"
+    } elseif ($existingRegistryValue -match $subscriptionUuidPattern) {
+        Write-Info "Keeping existing $registryName = $existingRegistryValue"
+        $variableValues[$registryName] = $existingRegistryValue
+        continue
+    } else {
+        $registryDefault = ""
+        $registryPrompt = "Azure subscription ID you will use for $($registryEntry.Key) (must differ from $Environment; required even if you only deploy $Environment for now)"
+    }
+    while ($true) {
+        $candidate = Read-TextValue -Name $registryName -Prompt $registryPrompt -Default $registryDefault -Required
+        $otherValues = @($subscriptionRegistry.Values | Where-Object { $_ -ne $registryName } | ForEach-Object {
+            if ($variableValues.Contains($_)) { [string]$variableValues[$_] } elseif ($existingVariables.ContainsKey($_)) { [string]$existingVariables[$_] }
+        })
+        if ($candidate -notmatch $subscriptionUuidPattern) {
+            Write-Warn "$registryName must be a subscription ID (UUID)."
+        } elseif ($otherValues -contains $candidate) {
+            Write-Warn "dev and prod must use different Azure subscriptions."
+        } else {
+            $variableValues[$registryName] = $candidate
+            break
+        }
+    }
+}
+
 $dockerHubSecretValues = Read-DockerHubSecretValues `
     -Namespace ([string]$variableValues["DOCKERHUB_NAMESPACE"]) `
     -TokenExists ($existingSecrets.ContainsKey("DOCKERHUB_TOKEN") -and -not $hadLegacyDockerHubSecret)

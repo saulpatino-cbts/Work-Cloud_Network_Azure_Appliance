@@ -142,8 +142,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   called by `validate_client_config.sh`, refuses a run unless the new
   repository variables `CNA_AZURE_SUBSCRIPTION_ID_DEV` and
   `CNA_AZURE_SUBSCRIPTION_ID_PROD` are set, differ, and the target matches its
-  environment's entry (AWS R-016). **Owner step: set both variables before the
-  next run; every mutating and drift workflow fails closed until then.**
+  environment's entry (AWS R-016). `Initialize-CnaGitHubSecrets.ps1` now
+  writes the target environment's entry (default: the subscription it just
+  used), asks for the other when missing, and refuses an environment-scoped
+  copy of either. **Rollout: before merging or upgrading, set both repository
+  variables** (never per environment); every mutating and drift workflow fails
+  closed until then. A dev-only client must still register the distinct
+  subscription it intends for prod.
   (3) Every "Verify target subscription" step (`000`, `210`, `330`) now fails
   when `AZURE_SUBSCRIPTION_ID` is empty or `none` instead of skipping the check.
   (4) `refuse_destructive_plan.py` refuses an input that is not a plan document
