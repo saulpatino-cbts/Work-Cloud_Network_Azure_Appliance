@@ -62,7 +62,7 @@ complete() {
   : > "$TMP/calls"
   rm -f "$TMP"/deny.*
   printf '%s\n' $EXPECTED_CREDENTIAL_NAMES FRONTDOOR_CERTIFICATE_PFX_PASSWORD > "$TMP/secret.repo"
-  printf '%s\n' $REQUIRED_VARIABLES AZURE_LOCATION FOUNDRY_LOCATION > "$TMP/variable.repo"
+  printf '%s\n' $REQUIRED_VARIABLES AZURE_LOCATION FOUNDRY_LOCATION FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION > "$TMP/variable.repo"
   printf 'AZURE_CLIENT_ID\n' > "$TMP/secret.dev"
   printf 'AZURE_CLIENT_ID\n' > "$TMP/secret.hub"
   printf 'CNA_NEXTAUTH_URL\n' > "$TMP/variable.dev"
@@ -97,7 +97,7 @@ complete
 printf 'dev\n' > "$TMP/environments"
 run 1 "$REPO" dev
 for name in $EXPECTED_CREDENTIAL_NAMES; do has "secret ${name} is not set at repository scope"; has "secret ${name} is not visible to environment 'dev'"; done
-for name in $REQUIRED_VARIABLES AZURE_LOCATION CNA_NEXTAUTH_URL FOUNDRY_LOCATION; do has "variable ${name} is not visible to environment 'dev'"; done
+for name in $REQUIRED_VARIABLES AZURE_LOCATION CNA_NEXTAUTH_URL FOUNDRY_LOCATION FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION; do has "variable ${name} is not visible to environment 'dev'"; done
 has "210 with ai_mode=saas for dev needs it"
 for name in $REQUIRED_VARIABLES; do has "variable ${name} is not set at repository scope"; done
 has "secret AZURE_CLIENT_ID is not set on environment 'dev'"
@@ -116,6 +116,23 @@ has "variable CNA_BYO_AI_PROVIDERS is not visible to environment 'dev' (210 with
 has "variable CNA_AI_ENGINE_DEFAULT is not visible to environment 'dev'"
 printf 'CNA_NEXTAUTH_URL\nCNA_BYO_AI_PROVIDERS\nCNA_AI_ENGINE_DEFAULT\n' > "$TMP/variable.dev"
 run 0 "$REPO" dev --ai-mode byo-api
+
+# With no configured SKU, SaaS defaults to Standard and needs both model names.
+# A configured SKU is not read by this names-only check; report that limitation.
+complete
+grep -v '^FOUNDRY_CHAT_MODEL_' "$TMP/variable.repo" > "$TMP/variable.trim"
+mv "$TMP/variable.trim" "$TMP/variable.repo"
+run 1 "$REPO" dev
+has "variable FOUNDRY_CHAT_MODEL_NAME is not visible to environment 'dev'"
+has "variable FOUNDRY_CHAT_MODEL_VERSION is not visible to environment 'dev'"
+printf 'FOUNDRY_CHAT_DEPLOYMENT_SKU\n' >> "$TMP/variable.dev"
+run 0 "$REPO" dev
+has "Standard (including a blank SKU) requires FOUNDRY_CHAT_MODEL_NAME and FOUNDRY_CHAT_MODEL_VERSION"
+printf 'FOUNDRY_CHAT_MODEL_NAME\n' >> "$TMP/variable.dev"
+run 1 "$REPO" dev
+has "variable FOUNDRY_CHAT_MODEL_VERSION is not visible to environment 'dev'"
+printf 'FOUNDRY_CHAT_MODEL_VERSION\n' >> "$TMP/variable.repo"
+run 0 "$REPO" dev
 
 # Prod: hub and prod must exist and hub must have required reviewers.
 complete
@@ -204,10 +221,18 @@ has 'cannot parse this line of .github/workflows/100-validate-prereqs.yml, so it
 if command -v jq > /dev/null 2>&1; then
   has "variable FOUNDRY_ACCOUNT_NAME is not visible to environment 'dev' (this clone's catalog records dev as saas"
   has "variable FOUNDRY_PROJECT_NAME is not visible to environment 'dev'"
+  printf '{"api_image":"docker.io/example/cna:api-sha-0123456"}\n' > "$FAKE/.deployment-catalog/dev/latest.json"
+  run_fake 1 "$REPO" dev
+  has "variable FOUNDRY_ACCOUNT_NAME is not visible to environment 'dev'"
+  has "variable FOUNDRY_PROJECT_NAME is not visible to environment 'dev'"
   run_fake 1 "$REPO" dev --ai-mode byo-api
   has "records dev as ai_mode=saas, not byo-api"
+  printf '{"ai_mode":"unknown"}\n' > "$FAKE/.deployment-catalog/dev/latest.json"
+  run_fake 1 "$REPO" dev
+  has "cannot read the recorded AI mode"
+  lacks "variable FOUNDRY_ACCOUNT_NAME is not visible"
 else
-  has "jq is not installed"
+  has "install jq and verify the catalog record is valid"
 fi
 
 # The version gate: bash 4.4 or later, and older shells are refused.

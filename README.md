@@ -684,12 +684,14 @@ automatic cleanup is added.
 0. **Local preflight (optional, read-only)** — from a clone, with `gh` logged in:
    `bash scripts/ci/bootstrap_preflight.sh <owner>/<repo> <dev|prod> [--ai-mode saas|byo-api] [--client-id <deploy-app-uuid>]`
    (bash 4.4 or later).
-   It lists every gap `000`, `100` and `210` would hit — missing GitHub environments, `hub`
+   It lists configuration gaps before `000`, `100` and `210` — missing GitHub environments, `hub`
    without required reviewers, secret and variable **names** missing at repository or environment
    scope (it never reads a value), `AZURE_CLIENT_ID` not environment-scoped, and the AI variables
-   `210` needs for `--ai-mode` (default `saas`: `FOUNDRY_LOCATION`; `byo-api`:
-   `CNA_BYO_AI_PROVIDERS`, `CNA_AI_ENGINE_DEFAULT`; plus `FOUNDRY_ACCOUNT_NAME` and
-   `FOUNDRY_PROJECT_NAME` when `.deployment-catalog/<env>/latest.json` records `saas`) — and exits `1`
+   `210` needs for `--ai-mode` (default `saas`: `FOUNDRY_LOCATION` and the model name/version
+   for default Standard; `byo-api`: `CNA_BYO_AI_PROVIDERS`, `CNA_AI_ENGINE_DEFAULT`). If a SKU
+   variable is present without model settings, the preflight cannot tell whether that SKU
+   requires them. Existing SaaS catalog records, including legacy records with no `ai_mode`,
+   also require `FOUNDRY_ACCOUNT_NAME` and `FOUNDRY_PROJECT_NAME`. The preflight exits `1`
    with all of them rather than stopping at the first. The required names are read from
    `100-validate-prereqs.yml`, not kept in a second list; a line there it cannot parse is reported
    as a gap rather than skipped. With `--client-id` and `az` logged in it
