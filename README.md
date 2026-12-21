@@ -577,15 +577,58 @@ at repository level; an environment value overrides the repository value for job
 that environment.
 
 **Shared state account.** The `TFSTATE_*` variables are normally repository-level, so dev and prod
-keep their state (`dev.*` and `prod.*` keys) in the **same** storage account, and disabling Shared
-Key affects both. A `000` run proves Entra ID access only for its own environment's identity and
-reads only its own environment's `TFSTATE_USE_AZUREAD_AUTH`. Before step 4, set the variable to
-`true` at repository level (or in **every** environment that shares the account, `hub` included),
-and confirm every sharing environment's identity holds the grant — `Initialize-CnaGitHubSecrets.ps1`
-grants only the environment named by its `-Environment`, so step 0 is one run per environment.
-Otherwise a dev cutover passes and every prod `terraform init` then fails until rolled back. The
-grant check counts only direct (not group-held) Storage Blob Data Contributor assignments; a
-group-held or Storage Blob Data Owner grant makes `000` try to create one and stop safely.
+keep their state (`dev.*` and `prod.*` keys) in the **same** storage account, and Shared Key is an
+**account-wide** setting: disabling it affects both. `000` therefore never disables it on the
+strength of one environment's proof. A cutover run proves Entra ID access for its own environment
+(job `bootstrap`), then runs job `prove_peer_environment` **under the other environment** (`hub`
+for a dev run, `dev` for a prod run), so that environment's own `TFSTATE_*` variables, its
+`TFSTATE_USE_AZUREAD_AUTH` and its OIDC identity are resolved exactly as its workflows resolve
+them. If the peer environment keeps its state in a different account (or resolves none), it is
+cleared without an Azure call. If it shares the account, it must resolve `TFSTATE_USE_AZUREAD_AUTH`
+to `true` and its identity must pass the same Entra ID round trip on its container, or Shared Key
+is left enabled. Before step 4, set the variable to `true` at repository level (or in **every**
+environment that shares the account, `hub` included), and confirm every sharing environment's
+identity holds the grant — `Initialize-CnaGitHubSecrets.ps1` grants only the environment named by
+its `-Environment`, so step 0 is one run per environment. The grant check counts only direct (not
+group-held) Storage Blob Data Contributor assignments; a group-held or Storage Blob Data Owner
+grant makes `000` try to create one and stop safely.
+
+**In-flight runs.** Every workflow serialises only on its own environment
+(`azure-environment-<env>`), so a run in the other environment can already hold state initialised
+with the account key. The change itself happens in job `cutover`, which first runs
+`scripts/ci/tfstate_consumers_quiet.sh`: it lists the repository's queued, waiting, requested,
+pending and in-progress runs and **refuses** (Shared Key unchanged) while any other run of a
+state-consuming workflow (`000`, `210`, `230`, `330`, `350`, `360`) has not completed, or if the
+run list cannot be read. It queries every active status in lifecycle order and does the whole sweep
+twice, which narrows (but cannot close) the window in which a run changes status between API calls.
+Runs queued behind the `000` run's own concurrency lock (a scheduled `350`, a `230`, a `210`
+dispatched while `000` waits for approval) are counted too, because the API does not say which lock
+a run waits on, so a busy period can make the cutover refuse more than once. Once they finish,
+dispatch a new `000` run (or use **Re-run all jobs**). **Re-run failed jobs** is refused: it would
+re-run only `cutover` with the earlier attempt's proofs, so `cutover` requires both proofs to come
+from its own run attempt. It refuses rather than joining the other
+environment's concurrency group because GitHub cancels an already-pending run in a group when
+another queues, which would silently drop a waiting deploy. A run that starts after the check
+resolves `TFSTATE_USE_AZUREAD_AUTH=true`, which was just proven for both environments, so it uses
+Entra ID. Two windows remain that no workflow can close, and the operator must avoid them while a
+cutover is running: an admin setting `TFSTATE_USE_AZUREAD_AUTH` back to `false` between the proof
+and the change, and a run dispatched from an old ref whose workflow code predates Entra ID backend
+support.
+
+**Approvals.** The three jobs run under different environments, and each waits for that
+environment's protection rules: a dev cutover runs under `dev`, then `hub` (the peer proof), then
+`dev`; a prod cutover runs under `hub`, then `dev`, then `hub` again at the point of change. This
+relies on the `hub` environment exists with required reviewers: GitHub creates a missing
+environment on first reference, with no protection rules, so configure `hub` before a dev cutover.
+Within one run the proofs are as old as the wait for the `cutover` approval; do not approve a
+`cutover` that has waited long, dispatch a new run instead.
+
+**Probe cleanup.** Each probe attempt writes its own `cna-entra-probe-*` blob and deletes it after
+any failed step, including a failed or partial upload. A delete that fails is checked with
+`az storage blob exists` and, unless the blob is confirmed absent, reported as a warning carrying
+both az errors; every such blob is retried once before the probe exits, and any that may remain
+fail the probe with an error naming them, even if a later attempt succeeded. An identity that
+cannot clean up after itself has not proven the access the cutover relies on.
 
 Moving `terraform init` off the account key and then disabling Shared Key goes in this order:
 
@@ -599,12 +642,14 @@ Moving `terraform init` off the account key and then disabling Shared Key goes i
 3. Set `TFSTATE_USE_AZUREAD_AUTH=true` (repository level, or every environment sharing the
    account) and run a dev `210` or `350` **and** a prod `360` to prove Entra ID access for each
    identity.
-4. Re-run `000` with `disable_shared_key: true`. Before creating anything it refuses unless
-   `TFSTATE_USE_AZUREAD_AUTH` is `true`, the resolved resource group, `tfstate_storage_account` and
-   `tfstate_container` equal the `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT` and
-   `TFSTATE_CONTAINER` variables, and the storage account already exists. It then initialises state
-   with Entra ID, proves an Entra ID upload/download/delete round trip on the container and that
-   the `<environment>.terraform.tfstate` blob is visible through Entra ID, and only then sets
+4. Dispatch `000` again with `disable_shared_key: true`, when no other deploy, teardown or drift run is
+   queued or running. Before creating anything it refuses unless `TFSTATE_USE_AZUREAD_AUTH` is
+   `true`, the resolved resource group, `tfstate_storage_account` and `tfstate_container` equal the
+   `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT` and `TFSTATE_CONTAINER` variables, and the
+   storage account already exists. It then initialises state with Entra ID, proves an Entra ID
+   upload/download/delete round trip on the container and that the
+   `<environment>.terraform.tfstate` blob is visible through Entra ID; proves the peer environment
+   as above; refuses while another state-consuming run is in flight; and only then sets
    `allowSharedKeyAccess=false`, re-reads it and re-runs the round trip. Any failure before the
    change leaves Shared Key enabled; a failure after it names the rollback.
 

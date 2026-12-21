@@ -183,6 +183,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     decision, and no automatic cleanup is added. Not run against Azure: no
     cloud call was made to verify any of this.
 
+- **Shared Key cutover no longer races the other environment, and the Entra
+  probe cleans up after itself.** Cloud-specific (state backend and OIDC
+  identity, per `CLAUDE.md`): `000` and the two `tfstate_*` scripts are not
+  sibling-shared files, so no sibling mirror and no shared-surface change.
+  - Shared Key is account-wide, but dev and prod normally share the state
+    account while every workflow serialises only on its own environment. A
+    dev cutover could therefore disable Shared Key under a prod run, or for a
+    prod identity never proven on Entra ID. `000` is now three jobs:
+    `bootstrap` (unchanged proof for this environment), then
+    `prove_peer_environment`, which runs under the **other** environment
+    (`hub` for dev, `dev` for prod) so it resolves that environment's own
+    `TFSTATE_*` variables, `TFSTATE_USE_AZUREAD_AUTH` and OIDC identity, and
+    either clears it (different or no state account) or requires `entra-id`
+    and a passing probe on its container; then `cutover`, which refuses while
+    any other run of a state-consuming workflow is queued, waiting or running
+    (new `scripts/ci/tfstate_consumers_quiet.sh`, `actions: read`, fails
+    closed on an unreadable run list) and only then disables Shared Key and
+    verifies. It refuses rather than joining the other environment's
+    concurrency group, which would cancel an already-pending run there.
+    `cutover` also refuses proofs from an earlier run attempt, so
+    "Re-run failed jobs" cannot act on a stale peer proof. The in-flight
+    check sweeps every active status twice in lifecycle order.
+    Remaining windows (an admin flipping `TFSTATE_USE_AZUREAD_AUTH` back
+    mid-cutover, a run from an old ref, a status change between API calls)
+    and the `hub` protection precondition are documented in the README.
+  - `scripts/ci/tfstate_entra_probe.sh`: each attempt uses its own blob; any
+    failed step, including a failed or partial upload, deletes that attempt's
+    blob; a failed delete is checked with `az storage blob exists` and, unless
+    the blob is confirmed absent, surfaced as a warning carrying both az
+    errors; remaining blobs are retried once and, if they may remain, fail
+    the probe with an error naming them, even after a later successful
+    attempt.
+  - Tests in `scripts/ci/test_workflow_regressions.py` (already a step of
+    `300-validate`): the peer and cutover job structure, the consumer list
+    derived from the workflow tree, stub-`gh` refusal behaviour, and stub-`az`
+    partial-upload, persistent and transient cleanup-failure cases. Not run
+    against Azure or GitHub's runs API.
+
 - **The production approval is now bound to the plan that is applied
   ([#126](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/126),
   mirroring [AWS #68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68)).**

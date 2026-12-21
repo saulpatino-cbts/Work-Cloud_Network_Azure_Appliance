@@ -5051,6 +5051,7 @@ class PlanFingerprintTests(unittest.TestCase):
 BOOTSTRAP_WORKFLOW = "000-bootstrap-backend.yml"
 BACKEND_AUTH_SCRIPT = "scripts/ci/tfstate_backend_auth.sh"
 ENTRA_PROBE_SCRIPT = "scripts/ci/tfstate_entra_probe.sh"
+QUIET_SCRIPT = "scripts/ci/tfstate_consumers_quiet.sh"
 #: Workflows whose jobs `terraform init` the azurerm state backend.
 STATE_INIT_WORKFLOWS = (
     BOOTSTRAP_WORKFLOW,
@@ -5065,6 +5066,15 @@ CONTAINER_SCOPE = "/blobServices/default/containers/"
 def _bootstrap_steps():
     workflow = yaml.safe_load((WORKFLOWS / BOOTSTRAP_WORKFLOW).read_text(encoding="utf-8"))
     return workflow["jobs"]["bootstrap"]["steps"]
+
+
+def _bootstrap_jobs():
+    workflow = yaml.safe_load((WORKFLOWS / BOOTSTRAP_WORKFLOW).read_text(encoding="utf-8"))
+    return workflow["jobs"]
+
+
+def _expr(value):
+    return str(value or "").replace(" ", "")
 
 
 def _step_index(steps, predicate, what):
@@ -5083,11 +5093,7 @@ class StateBackendCutoverTests(unittest.TestCase):
 
     def test_shared_key_is_disabled_only_after_init_and_the_entra_probe(self):
         steps = self.steps
-        disable = _step_index(
-            steps,
-            lambda s: "--allow-shared-key-access false" in (s.get("run") or ""),
-            "that disables Shared Key",
-        )
+        jobs = _bootstrap_jobs()
         probe = _step_index(steps, lambda s: s.get("id") == "entra_probe", "with id entra_probe")
         init = _step_index(
             steps,
@@ -5095,24 +5101,54 @@ class StateBackendCutoverTests(unittest.TestCase):
             "that runs terraform init",
         )
         self.assertLess(init, probe, "the Entra probe must follow the state init")
-        self.assertLess(
-            probe,
-            disable,
-            "Shared Key must never be disabled before Entra ID access is proven",
-        )
-        condition = str(steps[disable].get("if", ""))
-        self.assertIn("inputs.disable_shared_key", condition)
-        self.assertIn(
-            "steps.entra_probe.outputs.proved == 'true'",
-            condition,
-            "the disable step must require the probe's own success output, so a "
-            "skipped probe cannot let it run",
-        )
-        self.assertNotIn("always()", condition)
         self.assertIn(ENTRA_PROBE_SCRIPT, steps[probe]["run"])
+        self.assertFalse(
+            [s for s in steps if "--allow-shared-key-access false" in (s.get("run") or "")],
+            "Shared Key must not be disabled inside the bootstrap job: the peer "
+            "environment has not been proven at that point",
+        )
+        self.assertEqual(
+            _expr(jobs["bootstrap"]["outputs"]["entra_proved"]),
+            "${{steps.entra_probe.outputs.proved}}",
+        )
+
+        # Exactly one job disables Shared Key, and only after both proofs.
+        disabling = [
+            name for name, job in jobs.items()
+            if any("--allow-shared-key-access false" in (s.get("run") or "") for s in job.get("steps") or [])
+        ]
+        self.assertEqual(disabling, ["cutover"])
+        cutover = jobs["cutover"]
+        self.assertEqual(sorted(cutover["needs"]), ["bootstrap", "prove_peer_environment"])
+        condition = _expr(cutover.get("if"))
+        for required in (
+            "inputs.disable_shared_key",
+            "needs.bootstrap.outputs.entra_proved=='true'",
+            "needs.prove_peer_environment.outputs.cleared=='true'",
+        ):
+            self.assertIn(required, condition)
+        for forbidden in ("always()", "failure()", "cancelled()"):
+            self.assertNotIn(forbidden, condition)
+
+        csteps = cutover["steps"]
+        quiet = _step_index(csteps, lambda s: s.get("id") == "quiet", "with id quiet")
+        disable = _step_index(
+            csteps,
+            lambda s: "--allow-shared-key-access false" in (s.get("run") or ""),
+            "that disables Shared Key",
+        )
+        self.assertLess(quiet, disable, "the in-flight check must precede the change")
+        self.assertIn(QUIET_SCRIPT, csteps[quiet]["run"])
+        self.assertEqual(_expr(csteps[disable].get("if")), "${{steps.quiet.outputs.quiet=='true'}}")
+        run = csteps[disable]["run"]
+        for flag in ('"$ENTRA_PROVED" != "true"', '"$PEER_CLEARED" != "true"'):
+            self.assertIn(flag, run)
+        env = {k: _expr(v) for k, v in cutover["env"].items()}
+        self.assertEqual(env["ENTRA_PROVED"], "${{needs.bootstrap.outputs.entra_proved}}")
+        self.assertEqual(env["PEER_CLEARED"], "${{needs.prove_peer_environment.outputs.cleared}}")
         # Shared Key is re-verified, and Entra re-proved, after the change.
         after = [
-            s for s in steps[disable + 1 :]
+            s for s in csteps[disable + 1 :]
             if "allowSharedKeyAccess" in (s.get("run") or "")
             and ENTRA_PROBE_SCRIPT in (s.get("run") or "")
         ]
@@ -5300,32 +5336,87 @@ class StateBackendCutoverGuardTests(unittest.TestCase):
         self.assertLess(gate, first_change)
 
     def test_no_step_runs_past_a_failure(self):
-        for step in self.steps:
-            with self.subTest(step=step.get("name")):
-                self.assertNotIn("continue-on-error", step)
-                condition = str(step.get("if", ""))
-                for forbidden in ("always()", "failure()", "cancelled()"):
-                    self.assertNotIn(forbidden, condition)
+        for job_name, job in _bootstrap_jobs().items():
+            self.assertNotIn("continue-on-error", job)
+            for step in job.get("steps") or []:
+                with self.subTest(job=job_name, step=step.get("name")):
+                    self.assertNotIn("continue-on-error", step)
+                    condition = str(step.get("if", ""))
+                    for forbidden in ("always()", "failure()", "cancelled()"):
+                        self.assertNotIn(forbidden, condition)
 
 
 STUB_AZ = """#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG"
 sub="$3"
 file=""
+name=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --file) file="$2"; shift ;;
+    --name) name="$2"; shift ;;
   esac
   shift
 done
+counter="$STUB_STORE/.count-$sub"
+n=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$counter"
 case "$sub" in
-  upload) cp "$file" "$STUB_STORE/blob" ;;
+  upload)
+    case "$STUB_MODE" in
+      upload_partial) cp "$file" "$STUB_STORE/$name"; echo "connection reset mid-upload" >&2; exit 1 ;;
+      upload_fails|denied) echo "AuthorizationPermissionMismatch" >&2; exit 1 ;;
+    esac
+    cp "$file" "$STUB_STORE/$name" ;;
   download)
-    if [ "$STUB_MODE" = mismatch ]; then printf 'not-the-probe' > "$file"; else cp "$STUB_STORE/blob" "$file"; fi ;;
-  delete) rm -f "$STUB_STORE/blob" ;;
+    if [ "$STUB_MODE" = mismatch ]; then printf 'not-the-probe' > "$file"; else cp "$STUB_STORE/$name" "$file"; fi ;;
+  delete)
+    if [ "$STUB_MODE" = delete_fails ] || [ "$STUB_MODE" = denied ] || { [ "$STUB_MODE" = delete_fails_once ] && [ "$n" = 1 ]; }; then
+      echo "AuthorizationPermissionMismatch on delete" >&2; exit 1
+    fi
+    if [ ! -e "$STUB_STORE/$name" ]; then echo "BlobNotFound" >&2; exit 1; fi
+    rm -f "$STUB_STORE/$name" ;;
+  exists)
+    if [ "$STUB_MODE" = denied ]; then echo "AuthorizationPermissionMismatch on exists" >&2; exit 1; fi
+    if [ -e "$STUB_STORE/$name" ]; then echo true; else echo false; fi ;;
   *) exit 2 ;;
 esac
 """
+
+
+def _run_with_stub(stub_name, stub_body, script, env_extra, timeout=60):
+    """Run a repository script with one stub command first on PATH."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        stub_dir = tmp_path / "bin"
+        store = tmp_path / "store"
+        stub_dir.mkdir()
+        store.mkdir()
+        stub = stub_dir / stub_name
+        stub.write_text(stub_body, encoding="utf-8", newline="\n")
+        stub.chmod(0o755)
+        log = tmp_path / "stub.log"
+        env = dict(
+            os.environ,
+            RUNNER_TEMP=tmp_path.as_posix(),
+            STUB_LOG=log.as_posix(),
+            STUB_STORE=store.as_posix(),
+        )
+        env.update({k: (v(tmp_path) if callable(v) else v) for k, v in env_extra.items()})
+        result = subprocess.run(
+            [
+                BASH,
+                "-c",
+                'd=$(cygpath -u "$1" 2>/dev/null || printf %s "$1"); PATH="$d:$PATH"; exec bash "$2"',
+                "_",
+                stub_dir.as_posix(),
+                (ROOT / script).as_posix(),
+            ],
+            capture_output=True, text=True, env=env, timeout=timeout,
+        )
+        calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        leftover = sorted(p.name for p in store.iterdir() if not p.name.startswith("."))
+    return result, calls, leftover
 
 
 class EntraProbeBehaviourTests(unittest.TestCase):
@@ -5333,59 +5424,284 @@ class EntraProbeBehaviourTests(unittest.TestCase):
 
     def probe(self, mode):
         require_bash(self)
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            stub_dir = tmp_path / "bin"
-            store = tmp_path / "store"
-            stub_dir.mkdir()
-            store.mkdir()
-            stub = stub_dir / "az"
-            stub.write_text(STUB_AZ, encoding="utf-8", newline="\n")
-            stub.chmod(0o755)
-            log = tmp_path / "az.log"
-            env = dict(
-                os.environ,
-                TFSTATE_STORAGE_ACCOUNT="stubaccount",
-                TFSTATE_CONTAINER="tfstate",
-                PROBE_ATTEMPTS="2",
-                PROBE_INTERVAL_SECONDS="1",
-                RUNNER_TEMP=tmp_path.as_posix(),
-                STUB_LOG=log.as_posix(),
-                STUB_STORE=store.as_posix(),
-                STUB_MODE=mode,
-            )
-            result = subprocess.run(
-                [
-                    BASH,
-                    "-c",
-                    'd=$(cygpath -u "$1" 2>/dev/null || printf %s "$1"); PATH="$d:$PATH"; exec bash "$2"',
-                    "_",
-                    stub_dir.as_posix(),
-                    (ROOT / ENTRA_PROBE_SCRIPT).as_posix(),
-                ],
-                capture_output=True, text=True, env=env, timeout=60,
-            )
-            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-            leftover = (store / "blob").exists()
-        return result, calls, leftover
+        return _run_with_stub(
+            "az",
+            STUB_AZ,
+            ENTRA_PROBE_SCRIPT,
+            {
+                "TFSTATE_STORAGE_ACCOUNT": "stubaccount",
+                "TFSTATE_CONTAINER": "tfstate",
+                "PROBE_ATTEMPTS": "2",
+                "PROBE_INTERVAL_SECONDS": "1",
+                "STUB_MODE": mode,
+            },
+        )
+
+    @staticmethod
+    def verbs(calls):
+        return [c.split()[2] for c in calls]
 
     def test_round_trip_succeeds(self):
         result, calls, leftover = self.probe("ok")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([c.split()[2] for c in calls], ["upload", "download", "delete"])
+        self.assertEqual(self.verbs(calls), ["upload", "download", "delete"])
         self.assertTrue(all("--auth-mode login" in c for c in calls))
-        self.assertFalse(leftover)
+        self.assertEqual(leftover, [])
 
     def test_mismatch_fails_and_cleans_up_each_attempt(self):
         result, calls, leftover = self.probe("mismatch")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("::error::", result.stdout)
         self.assertEqual(
-            [c.split()[2] for c in calls],
+            self.verbs(calls),
             ["upload", "download", "delete"] * 2,
             "a failed attempt after a successful upload must try to delete the probe blob",
         )
-        self.assertFalse(leftover)
+        self.assertEqual(leftover, [])
+
+    def test_each_attempt_uses_its_own_blob(self):
+        _, calls, _ = self.probe("mismatch")
+        uploads = [c for c in calls if c.split()[2] == "upload"]
+        names = [re.search(r"--name (\S+)", c).group(1) for c in uploads]
+        self.assertEqual(len(set(names)), 2, names)
+
+    def test_partial_upload_is_cleaned_up(self):
+        # The upload call failed, but the blob was created: it must not be left.
+        result, calls, leftover = self.probe("upload_partial")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.verbs(calls), ["upload", "delete"] * 2)
+        self.assertEqual(leftover, [])
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_failed_upload_with_nothing_to_remove_is_not_a_cleanup_error(self):
+        result, calls, leftover = self.probe("upload_fails")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.verbs(calls), ["upload", "delete", "exists"] * 2)
+        self.assertEqual(leftover, [])
+        self.assertNotIn("::warning::", result.stdout)
+        self.assertNotIn("could not be removed", result.stdout)
+        self.assertIn("Storage Blob Data Contributor", result.stdout)
+
+    def test_persistent_cleanup_failure_is_surfaced_and_fails(self):
+        result, calls, leftover = self.probe("delete_fails")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.verbs(calls),
+            ["upload", "download", "delete", "exists"] * 2 + ["delete", "exists"] * 2,
+        )
+        self.assertEqual(len(leftover), 2)
+        self.assertIn("::warning::Could not remove probe blob", result.stdout)
+        self.assertIn("AuthorizationPermissionMismatch on delete", result.stdout)
+        error = [line for line in result.stdout.splitlines() if "could not be removed" in line]
+        self.assertTrue(error and error[0].startswith("::error::"), result.stdout)
+        for blob in leftover:
+            self.assertIn(blob, error[0])
+
+    def test_an_unreadable_existence_check_is_surfaced_not_swallowed(self):
+        # No data role at all: upload, delete and exists all return 403.
+        result, calls, leftover = self.probe("denied")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.verbs(calls),
+            ["upload", "delete", "exists"] * 2 + ["delete", "exists"] * 2,
+        )
+        self.assertEqual(leftover, [])
+        warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning::")]
+        self.assertEqual(len(warnings), 4, result.stdout)
+        for line in warnings:
+            self.assertIn("AuthorizationPermissionMismatch on delete", line)
+            self.assertIn("AuthorizationPermissionMismatch on exists", line)
+        self.assertIn("may remain", result.stdout)
+
+    def test_transient_cleanup_failure_is_swept_before_success(self):
+        result, calls, leftover = self.probe("delete_fails_once")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.verbs(calls),
+            ["upload", "download", "delete", "exists", "upload", "download", "delete", "delete"],
+        )
+        self.assertEqual(leftover, [])
+        self.assertIn("::warning::", result.stdout)
+
+
+class PeerEnvironmentProofTests(unittest.TestCase):
+    """Shared Key is account-wide: the other environment is proven too."""
+
+    def setUp(self):
+        self.job = _bootstrap_jobs()["prove_peer_environment"]
+
+    def test_runs_under_the_other_environment_after_this_ones_proof(self):
+        job = self.job
+        self.assertEqual(job["needs"], "bootstrap")
+        self.assertEqual(
+            _expr(job["environment"]),
+            "${{inputs.environment=='prod'&&'dev'||'hub'}}",
+        )
+        condition = _expr(job["if"])
+        self.assertIn("inputs.disable_shared_key", condition)
+        self.assertIn("needs.bootstrap.outputs.entra_proved=='true'", condition)
+        self.assertEqual(_expr(job["outputs"]["cleared"]), "${{steps.cleared.outputs.cleared}}")
+
+    def test_reads_the_peer_environments_own_variables(self):
+        env = {k: _expr(v) for k, v in self.job["env"].items()}
+        self.assertEqual(env["PEER_TFSTATE_STORAGE_ACCOUNT"], "${{vars.TFSTATE_STORAGE_ACCOUNT}}")
+        self.assertEqual(env["PEER_TFSTATE_CONTAINER"], "${{vars.TFSTATE_CONTAINER}}")
+        self.assertEqual(env["TFSTATE_USE_AZUREAD_AUTH"], "${{vars.TFSTATE_USE_AZUREAD_AUTH}}")
+        self.assertEqual(env["TARGET_STORAGE_ACCOUNT"], "${{inputs.tfstate_storage_account}}")
+
+    def test_a_sharing_peer_must_be_on_entra_and_pass_the_probe(self):
+        steps = self.job["steps"]
+        share = steps[_step_index(steps, lambda s: s.get("id") == "share", "with id share")]["run"]
+        self.assertIn(BACKEND_AUTH_SCRIPT, share)
+        self.assertIn('"$TFSTATE_BACKEND_AUTH_MODE" != "entra-id"', share)
+        self.assertIn('"$PEER_TFSTATE_STORAGE_ACCOUNT" != "$TARGET_STORAGE_ACCOUNT"', share)
+        probe = _step_index(steps, lambda s: ENTRA_PROBE_SCRIPT in (s.get("run") or ""), "that runs the probe")
+        login = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("azure/login@"), "that logs in")
+        cleared = _step_index(steps, lambda s: s.get("id") == "cleared", "with id cleared")
+        self.assertLess(login, probe)
+        self.assertLess(probe, cleared, "cleared must be recorded only after the probe")
+        for index in (login, probe):
+            self.assertEqual(_expr(steps[index].get("if")), "${{steps.share.outputs.shares=='true'}}")
+        self.assertNotIn("if", steps[cleared], "an unconditional final step runs only if every earlier step passed")
+        self.assertIn('TFSTATE_CONTAINER="$PEER_TFSTATE_CONTAINER"', steps[probe]["run"])
+
+
+class StateConsumersQuietTests(unittest.TestCase):
+    """The cutover refuses while another state-consuming run is active."""
+
+    def script_list(self):
+        text = (ROOT / QUIET_SCRIPT).read_text(encoding="utf-8")
+        block = re.search(r"STATE_CONSUMER_WORKFLOWS=\(\n(.*?)\n\)", text, re.S).group(1)
+        return sorted(re.findall(r'"\.github/workflows/([^"]+)"', block))
+
+    @staticmethod
+    def derived_consumers():
+        consumers, callers = set(), {}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job in (workflow.get("jobs") or {}).values():
+                uses = str(job.get("uses") or "")
+                if uses.startswith("./.github/workflows/"):
+                    callers.setdefault(uses.rsplit("/", 1)[-1], set()).add(path.name)
+                steps = job.get("steps") or []
+                text = "\n".join(
+                    [str(s.get("run") or "") for s in steps]
+                    + [str(k) for s in steps for k in (s.get("env") or {})]
+                    + [str(k) for k in (job.get("env") or {})]
+                    + [str(k) for k in (workflow.get("env") or {})]
+                )
+                if (
+                    "tfstate_backend_auth.sh" in text
+                    or re.search(
+                        r"^\s*(?:if\s+)?!?\s*terraform(?:\s+-chdir=\S+)?\s+init\b(?![^\n]*-backend=false)",
+                        text,
+                        re.M,
+                    )
+                    or ("az storage blob" in text and "TFSTATE_STORAGE_ACCOUNT" in text)
+                ):
+                    consumers.add(path.name)
+        pending = list(consumers)
+        while pending:
+            for caller in callers.get(pending.pop(), ()):
+                if caller not in consumers:
+                    consumers.add(caller)
+                    pending.append(caller)
+        return sorted(consumers)
+
+    def test_consumer_list_matches_the_tree(self):
+        derived = self.derived_consumers()
+        self.assertIn("210-deploy.yml", derived)
+        self.assertIn("230-image-update.yml", derived, "a caller of 210 runs under its own path")
+        self.assertEqual(self.script_list(), derived)
+
+    def test_cutover_job_has_least_privilege_and_uses_the_check(self):
+        cutover = _bootstrap_jobs()["cutover"]
+        self.assertEqual(
+            cutover["permissions"],
+            {"id-token": "write", "contents": "read", "actions": "read"},
+        )
+        quiet = next(s for s in cutover["steps"] if s.get("id") == "quiet")
+        self.assertEqual(_expr(quiet["env"]["GH_TOKEN"]), "${{github.token}}")
+
+    def test_cutover_refuses_proofs_from_an_earlier_run_attempt(self):
+        # "Re-run failed jobs" reuses the earlier attempt's job outputs.
+        jobs = _bootstrap_jobs()
+        for name in ("bootstrap", "prove_peer_environment"):
+            self.assertEqual(_expr(jobs[name]["outputs"]["proof_attempt"]), "${{github.run_attempt}}", name)
+        cutover = jobs["cutover"]
+        env = {k: _expr(v) for k, v in cutover["env"].items()}
+        self.assertEqual(env["BOOTSTRAP_PROOF_ATTEMPT"], "${{needs.bootstrap.outputs.proof_attempt}}")
+        self.assertEqual(env["PEER_PROOF_ATTEMPT"], "${{needs.prove_peer_environment.outputs.proof_attempt}}")
+        steps = cutover["steps"]
+        check = _step_index(
+            steps,
+            lambda s: '"$PEER_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT"' in (s.get("run") or "")
+            and "disable_shared_key" != s.get("id"),
+            "that compares the proof attempts",
+        )
+        login = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("azure/login@"), "that logs in")
+        self.assertLess(check, login, "a stale proof must be refused before any Azure call")
+        disable = steps[_step_index(steps, lambda s: s.get("id") == "disable_shared_key", "that disables")]["run"]
+        self.assertIn('"$BOOTSTRAP_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT"', disable)
+        self.assertIn('"$PEER_PROOF_ATTEMPT" != "$GITHUB_RUN_ATTEMPT"', disable)
+
+    STUB_GH = """#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+if [ "${STUB_GH_FAIL:-}" = 1 ]; then echo "HTTP 403: Resource not accessible" >&2; exit 1; fi
+status=""
+for a in "$@"; do case "$a" in status=*) status="${a#status=}" ;; esac; done
+while IFS='|' read -r s id path url; do
+  if [ "$s" = "$status" ]; then printf '%s\\t%s\\t%s\\t%s\\n' "$id" "$path" "$s" "$url"; fi
+done < "$STUB_RUNS"
+exit 0
+"""
+
+    def quiet(self, runs, fail=False):
+        require_bash(self)
+
+        def runs_file(tmp_path):
+            target = tmp_path / "runs.txt"
+            target.write_text("".join(line + "\n" for line in runs), encoding="utf-8", newline="\n")
+            return target.as_posix()
+
+        return _run_with_stub(
+            "gh",
+            self.STUB_GH,
+            QUIET_SCRIPT,
+            {
+                "GH_TOKEN": "stub",
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_RUN_ID": "100",
+                "STUB_GH_FAIL": "1" if fail else "0",
+                "STUB_RUNS": runs_file,
+            },
+        )
+
+    def test_passes_when_only_this_run_and_non_consumers_are_active(self):
+        result, calls, _ = self.quiet([
+            "in_progress|100|.github/workflows/000-bootstrap-backend.yml|u100",
+            "in_progress|101|.github/workflows/300-validate.yml|u101",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No other state-consuming run", result.stdout)
+        order = ["requested", "pending", "queued", "waiting", "in_progress"]
+        queried = [re.search(r"status=(\w+)", c).group(1) for c in calls]
+        self.assertEqual(queried, order * 2, "both sweeps, in lifecycle order")
+
+    def test_refuses_while_another_consumer_is_active(self):
+        result, _, _ = self.quiet([
+            "waiting|200|.github/workflows/360-drift-prod.yml|u200",
+            "queued|201|.github/workflows/210-deploy.yml@refs/heads/main|u201",
+        ])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("::error::Refusing to disable Shared Key", result.stdout)
+        self.assertIn("u200", result.stdout)
+        self.assertIn("u201", result.stdout)
+
+    def test_an_unreadable_run_list_fails_closed(self):
+        result, _, _ = self.quiet([], fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("No other state-consuming run", result.stdout)
 
 
 if __name__ == "__main__":
