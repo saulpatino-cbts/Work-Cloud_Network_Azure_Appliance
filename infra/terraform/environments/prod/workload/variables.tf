@@ -188,6 +188,30 @@ variable "ai_engine_default" {
   }
 }
 
+variable "foundry_allow_cross_region" {
+  description = "Explicit client approval for a Foundry account in a different region from the workload."
+  type        = bool
+  default     = false
+}
+
+variable "foundry_chat_deployment_sku" {
+  description = "Geography-restricted Standard by default. DataZoneStandard and GlobalStandard explicitly opt into broader inferencing."
+  type        = string
+  default     = "Standard"
+}
+
+variable "foundry_chat_model_name" {
+  description = "Client-approved model that supports the selected SKU and region. Required for Standard."
+  type        = string
+  default     = null
+}
+
+variable "foundry_chat_model_version" {
+  description = "Pinned version of the selected model. Required when supplying the model name."
+  type        = string
+  default     = null
+}
+
 variable "foundry_location" {
   description = "Client-approved region with model capacity. Required in saas; unused in byo-api."
   type        = string

@@ -223,20 +223,21 @@ module "ai" {
   name_prefix         = local.name_prefix
   tags                = local.tags
 
-  environment          = var.environment
-  foundry_location     = var.foundry_location
-  foundry_account_name = local.foundry_account_name
-  foundry_project_name = local.foundry_project_name
+  environment                = var.environment
+  foundry_location           = var.foundry_location
+  foundry_allow_cross_region = var.foundry_allow_cross_region
+  foundry_account_name       = local.foundry_account_name
+  foundry_project_name       = local.foundry_project_name
 
   # Azure ARCH-01: prod declared no chat deployment, so in saas mode the Foundry
   # account came up with zero model deployments and every AI call 404s/503s —
   # the same failure dev hit. Declared here exactly as dev declares it. The
-  # model, version, SKU and capacity are deliberately NOT restated at this call
-  # site: they resolve from modules/ai/variables.tf (chat_model_name,
-  # chat_model_version, chat_deployment_sku_name, chat_deployment_capacity), the
-  # single place both environments take them from.
-  chat_deployment_enabled = true
-  chat_deployment_name    = var.azure_openai_deployment
+  # capacity continues to resolve from the AI module.
+  chat_deployment_enabled  = true
+  chat_deployment_name     = var.azure_openai_deployment
+  chat_deployment_sku_name = var.foundry_chat_deployment_sku
+  chat_model_name          = var.foundry_chat_model_name
+  chat_model_version       = var.foundry_chat_model_version
 }
 
 # Adding count re-addresses every resource in the module (module.ai ->

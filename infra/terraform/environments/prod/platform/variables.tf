@@ -74,6 +74,18 @@ variable "subnet_firewall_prefixes" {
   nullable    = false
 }
 
+variable "firewall_sku_tier" {
+  description = "Azure Firewall and policy tier. Standard for fresh installs; explicitly keep Premium for existing Premium installs until a reviewed migration."
+  type        = string
+  default     = "Standard"
+  nullable    = false
+
+  validation {
+    condition     = contains(["Standard", "Premium"], var.firewall_sku_tier)
+    error_message = "Select Standard or explicitly opt into Premium."
+  }
+}
+
 variable "ai_mode" {
   description = "AI provisioning mode of the workload this platform hosts (saas | byo-api). Must match the workload root's ai_mode: byo-api opens firewall egress to the bring-your-own AI providers, which saas does not need (Azure OpenAI is reached over a private endpoint)."
   type        = string

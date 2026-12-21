@@ -9,6 +9,13 @@ resource "azurerm_cognitive_account" "foundry" {
   local_auth_enabled            = false
   public_network_access_enabled = false
 
+  lifecycle {
+    precondition {
+      condition     = var.foundry_location == var.location || var.foundry_allow_cross_region
+      error_message = "Foundry must be in the workload region unless foundry_allow_cross_region is explicitly enabled after client review."
+    }
+  }
+
   identity {
     type = "SystemAssigned"
   }
@@ -38,13 +45,14 @@ resource "time_sleep" "foundry_account_settle" {
 resource "azurerm_cognitive_deployment" "chat" {
   count = var.chat_deployment_enabled ? 1 : 0
 
-  cognitive_account_id = azurerm_cognitive_account.foundry.id
-  name                 = var.chat_deployment_name
+  cognitive_account_id   = azurerm_cognitive_account.foundry.id
+  name                   = var.chat_deployment_name
+  version_upgrade_option = "NoAutoUpgrade"
 
   model {
     format  = "OpenAI"
-    name    = var.chat_model_name
-    version = var.chat_model_version
+    name    = local.chat_model_name
+    version = local.chat_model_version
   }
 
   sku {
