@@ -522,6 +522,16 @@ list intentionally blocks BYO in the new runtime; it must not fall back to keys 
 in the database. Verify both revisions and Core's negative-provider tests before client traffic.
 This upgrade does not change `ai_mode`, rotate keys or alter SaaS behavior.
 
+**AWS assessment from this appliance (core #193).** Images from core #193 onward add a keyless
+AWS discovery mode, but only for AWS-hosted appliances. This appliance runs with
+`CNA_APPLIANCE_CLOUD=azure`, so AWS targets still use the stored access key (`ACCESS_KEY`
+mode), and the core refuses keyless mode on the server side. No Terraform or workflow change
+is needed. Those images do validate the role ARN and ExternalId more strictly, including on
+existing `ACCESS_KEY` credentials. After the upgrade, if starting discovery returns HTTP 422,
+re-save that credential in the app with a conforming role ARN and ExternalId. The Azure
+service-principal secret this appliance uses to assess Azure tenants is unchanged. Moving it
+to workload identity is a separate core follow-up.
+
 **Publication gate.** Committing this repository is not a deployment. Merging does, however,
 change the default-branch automation used by the active six-hourly `230` updater and the
 daily `350` dev-drift definition (currently manually disabled per the read-only check above).

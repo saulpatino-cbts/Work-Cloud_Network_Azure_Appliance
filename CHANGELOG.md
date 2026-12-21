@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - AWS #187's other hardening, running the check in both `210` modes, was
     already in place here: neither the token step nor the check step has an
     `if:`.
+- **Upgrade note for keyless AWS discovery
+  ([#146](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/146),
+  from [CORE #193](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/193);
+  AWS sibling [AWS #182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**
+  The core's keyless AWS discovery mode applies only to AWS-hosted appliances. On this
+  appliance, AWS targets still use the stored access key, and nothing here changes. README's
+  client checklist now says what the stricter role ARN and ExternalId check means for existing
+  `ACCESS_KEY` credentials: re-save any credential that makes discovery return 422.
+  Documentation only.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror
