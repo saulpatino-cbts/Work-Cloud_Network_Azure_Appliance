@@ -73,6 +73,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - AWS #187's other hardening, running the check in both `210` modes, was
     already in place here: neither the token step nor the check step has an
     `if:`.
+- **Credential encryption key rotation
+  ([#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/140),
+  CORE #165, mirror
+  [AWS #181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
+  New optional GitHub secret `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (retired,
+  decrypt-only keys) flows through `TF_VAR_credential_encryption_keys_previous`
+  in `210`, `350` and `360` into a Key Vault secret. That secret exists only when
+  the list is non-empty. It is mapped as `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to
+  web always and to api in `byo-api`, the same containers that get
+  `CREDENTIAL_ENCRYPTION_KEY`. Both keyring secrets are now referenced by Key
+  Vault version, with a `CNA_CREDENTIAL_KEYRING_VERSION` env var, so one apply
+  moves web and api to a new keyring together. The first deploy restarts both
+  apps once for that change.
+  - The workload variable, `validate_client_config.sh` and a runtime-module
+    precondition reject malformed, duplicate or current-key entries.
+  - Terraform now manages the value and expiry of both keyring Key Vault secrets
+    (no `ignore_changes`), so key changes go only through the GitHub secrets and
+    `210`. Plan-time guards refuse to overwrite a live key that is not retired
+    and a change of the current key alone. A postcondition proves the vault's
+    current key equals `CNA_CREDENTIAL_ENCRYPTION_KEY`. The api app in `saas` no
+    longer gets the previous-keys Container App secret.
+  - Every new version of either secret carries the run's pinned
+    `secret_expiration_date`: a key change (both secrets) and any edit of the
+    previous keys alone (adding or dropping a retired key). Otherwise the
+    current key keeps its live expiry, read from the vault's ARM metadata
+    (`azapi_resource_list`, no values; a key that exists without an expiry is
+    not treated as absent), and the previous keys keep the date Terraform
+    recorded when it last wrote them (`terraform_data`, replaced on each change
+    of the list's fingerprint). So environments of any age can rotate and no
+    metadata-only update is planned. The earlier
+    7-day expiry precondition and its `plantimestamp()` are gone; Terraform
+    reads no clock.
+  - New `scripts/ci/refuse_credential_keyring_plan.py` runs in `210` after each
+    workload destructive-plan refusal (**workflow change; AWS #181 to mirror**).
+    It refuses a plan that replaces the vault's current key without keeping it
+    as a retired key, which covers the first deploy on an existing environment
+    and emptying the previous keys while changing the current key. It also
+    refuses to retire a previous key unless the environment variable
+    `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` equals the keyring
+    version being replaced; Key Vault versions are per vault, so one
+    environment's confirmation cannot retire another's key. A plan that records
+    a keyring secret without a readable value is refused (fail closed). Tested by
+    `scripts/ci/test_refuse_credential_keyring_plan.py`, wired into `300`.
+  - The runbook requires both keyring secrets to be environment-scoped (`dev`;
+    `hub` for prod) during a rotation, because repository secrets are shared by
+    dev and prod.
+  - New manual-trigger Container Apps jobs `<prefix>-reenc-dry` and
+    `<prefix>-reenc-apply` run the web image's
+    `credential-tools/scripts/reencrypt-credentials.mjs` with the web app's
+    environment and secrets.
+  - README adds the rotation runbook.
+  - Covered by `tests/credential_keyring.tftest.hcl` in both workload roots,
+    now run by `300`'s `terraform test`, and by
+    `scripts/ci/test_credential_keyring_wiring.py`.
 - **Upgrade note for keyless AWS discovery
   ([#146](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/146),
   from [CORE #193](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/193);
