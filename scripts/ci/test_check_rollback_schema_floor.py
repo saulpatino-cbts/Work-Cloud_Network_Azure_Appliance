@@ -1,220 +1,385 @@
-"""Offline tests of check_rollback_schema_floor.py; no network, no workflow run."""
+"""Tests for scripts/ci/check_rollback_schema_floor.py.
 
+Offline: the GitHub API is replaced by a fake history, and the one test of the
+real client hands it a fake opener, so nothing here reaches the network.
+
+Cloud-neutral, like the script it tests, and meant to be the same bytes in the
+sibling appliance (AWS #168 / AZURE #127).
+"""
+
+import http.client
 import io
 import json
-import os
 from pathlib import Path
-import re
-import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_rollback_schema_floor as floor_check  # noqa: E402
 
-CHECKER = Path(__file__).with_name("check_rollback_schema_floor.py")
-CORE_GUARD = Path(__file__).with_name("validate_core_source.sh")
-#: A synthetic value, never a real credential; asserted absent from all output.
-TOKEN = "synthetic-token-value-not-a-credential"
-FLOOR = floor_check.floor_commit(floor_check.SCHEMA_FLOORS[0])
+#: Real core commits, written in groups like the floor data (see Floor in the
+#: script for why), and one synthetic commit for the diverged case.
+FLOOR = "cf4d389b-f85ac3ee-04853e5d-353abd08-20264624".replace("-", "")
+BEFORE = "6902b316-f4d5b5e2-29db4452-da7d32d0-a0848292".replace("-", "")  # cf4d389's parent
+AFTER = "f56dad0b-5612f955-88767325-2e5d6f04-dcd82923".replace("-", "")
+SIDE = "abcdef01-23456789-abcdef01-23456789-abcdef01".replace("-", "")
+
+CONSEQUENCE = "all sign-in stops; existing sessions survive; roll forward to restore"
 
 
-def ref(role, digit):
-    tag = f"sha-{digit * 7}" if role == "cli" else f"{role}-sha-{digit * 7}"
-    return f"docker.io/example/cna:{tag}@sha256:{digit * 64}"
+def reference(role, commit, namespace="synthetic-namespace"):
+    return "docker.io/%s/cna:%s-sha-%s@sha256:%s" % (namespace, role, commit[:7], "0" * 64)
 
 
-ENV = {"CORE_OWNER": "example-owner", "CORE_REPO": "example-core", "GH_TOKEN": TOKEN}
+class FakeHistory:
+    """Ancestry as a table keyed by short commit. Anything else cannot be verified."""
 
-
-class FakeGitHub:
-    """Answers the compare API from a {short sha: (HTTP code, body)} table."""
-
-    def __init__(self, answers):
-        self.answers = answers
+    def __init__(self, relations):
+        self.relations = {commit[:7]: relation for commit, relation in relations.items()}
         self.calls = []
 
-    def __call__(self, url, headers, timeout):
-        self.calls.append((url, dict(headers)))
-        short = url.split("...", 1)[1].split("?", 1)[0]
-        answer = self.answers[short]
-        if isinstance(answer, Exception):
-            raise answer
-        code, body, *rest = answer
-        if not isinstance(body, bytes):
-            body = json.dumps(body).encode()
-        return code, body, (rest[0] if rest else {})
+    def relation(self, floor, commit):
+        self.calls.append(("relation", floor, commit))
+        if commit not in self.relations:
+            raise floor_check.CannotVerify("GitHub answered HTTP 404 for %s" % commit)
+        return self.relations[commit]
 
 
-def status(value):
-    return (200, {"status": value})
+def history():
+    return FakeHistory(
+        {
+            FLOOR: floor_check.CONTAINS,
+            AFTER: floor_check.CONTAINS,
+            BEFORE: floor_check.PRECEDES,
+            SIDE: floor_check.DIVERGED,
+        }
+    )
 
 
-class CheckRollbackSchemaFloorTests(unittest.TestCase):
-    def run_check(self, args, answers=None, env=ENV):
-        github = FakeGitHub(answers or {})
-        out = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory) / "summary.md"
-            environ = dict(env, GITHUB_STEP_SUMMARY=str(summary))
-            code = floor_check.main(args, environ, fetch=github, out=out, sleep=lambda _: None)
-            written = summary.read_text(encoding="utf-8") if summary.exists() else ""
-        self.assertNotIn(TOKEN, out.getvalue() + written, "the token reached the output")
-        return code, out.getvalue(), written, github
+def release(commit):
+    return [reference(role, commit) for role in ("api", "web", "migrator")]
 
-    # --- passes -------------------------------------------------------------
 
-    def test_an_image_ahead_of_or_at_the_floor_passes(self):
-        code, out, summary, github = self.run_check(
-            ["api", ref("api", "a"), "web", ref("web", "b")],
-            {"aaaaaaa": status("ahead"), "bbbbbbb": status("identical")},
+class FloorDataTests(unittest.TestCase):
+    def test_the_oauth_token_column_drop_is_a_floor(self):
+        rows = {floor.commit: floor for floor in floor_check.MIGRATION_FLOORS}
+        self.assertIn(FLOOR, rows, "the CORE #166 floor (cf4d389) must stay in the list")
+        row = rows[FLOOR]
+        self.assertEqual(row.migration, "20261213000017_audit_event_and_drop_oauth_tokens")
+        self.assertIn("CORE #166", row.origin)
+        self.assertIn(CONSEQUENCE, row.consequence)
+
+    def test_the_shipped_floor_data_is_usable(self):
+        self.assertEqual(floor_check.floor_problems(floor_check.MIGRATION_FLOORS), [])
+
+    def test_an_empty_or_malformed_floor_list_refuses(self):
+        self.assertTrue(floor_check.floor_problems(()))
+        bad = floor_check.Floor(
+            commit_grouped="cf4d389", committed_at="", migration="m", origin="o", consequence="c"
         )
-        self.assertEqual(code, 0, out)
-        self.assertEqual(summary, "")
-        url, headers = github.calls[0]
+        self.assertTrue(floor_check.floor_problems((bad,)))
+        refusals, verified = floor_check.check(release(AFTER), (), history())
+        self.assertTrue(refusals)
+        self.assertEqual(verified, [])
+
+
+class CheckTests(unittest.TestCase):
+    floors = floor_check.MIGRATION_FLOORS
+
+    def test_refuses_an_image_built_before_the_floor(self):
+        refusals, verified = floor_check.check(release(BEFORE), self.floors, history())
+        self.assertEqual(len(refusals), 3, refusals)
+        self.assertEqual(verified, [])
+        for refusal in refusals:
+            self.assertIn("20261213000017_audit_event_and_drop_oauth_tokens", refusal)
+            self.assertIn(FLOOR, refusal)
+            self.assertIn(CONSEQUENCE, refusal)
+            self.assertIn("predates", refusal)
+
+    def test_refuses_an_image_on_history_that_never_included_the_floor(self):
+        refusals, verified = floor_check.check(release(SIDE), self.floors, history())
+        self.assertEqual(len(refusals), 3, refusals)
+        self.assertEqual(verified, [])
+        self.assertIn("never included", refusals[0])
+
+    def test_allows_an_image_built_after_the_floor(self):
+        refusals, verified = floor_check.check(release(AFTER), self.floors, history())
+        self.assertEqual(refusals, [])
+        self.assertEqual([role for role, _, _ in verified], ["api", "web", "migrator"])
+
+    def test_allows_an_image_built_from_the_floor_commit_itself(self):
+        refusals, _ = floor_check.check(release(FLOOR), self.floors, history())
+        self.assertEqual(refusals, [])
+
+    def test_one_old_image_among_new_ones_still_refuses(self):
+        mixed = [reference("api", AFTER), reference("web", BEFORE)]
+        refusals, verified = floor_check.check(mixed, self.floors, history())
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("web", refusals[0])
+        self.assertEqual(len(verified), 1)
+
+    def test_refuses_when_the_order_cannot_be_determined(self):
+        unknown = FakeHistory({})
+        refusals, verified = floor_check.check(release(AFTER), self.floors, unknown)
+        self.assertEqual(len(refusals), 3)
+        self.assertEqual(verified, [])
+        for refusal in refusals:
+            self.assertIn("cannot verify", refusal)
+            self.assertIn(CONSEQUENCE, refusal)
+
+    def test_the_floor_is_compared_with_the_tag_commit(self):
+        fake = history()
+        floor_check.check([reference("web", AFTER)], self.floors, fake)
+        self.assertEqual(fake.calls, [("relation", FLOOR, AFTER[:7])])
+
+    def test_refuses_missing_data(self):
+        cases = {
+            "no references": [],
+            "an empty reference": [""],
+            "no tag": ["docker.io/synthetic-namespace/cna@sha256:" + "0" * 64],
+            "a floating tag": ["docker.io/synthetic-namespace/cna:web-latest"],
+            "a registry port and no tag": ["registry:5000/synthetic-namespace/cna@sha256:" + "0" * 64],
+        }
+        for name, references in cases.items():
+            with self.subTest(case=name):
+                refusals, verified = floor_check.check(references, self.floors, history())
+                self.assertTrue(refusals, "%s was not refused" % name)
+                self.assertEqual(verified, [])
+
+    def test_each_commit_is_compared_once(self):
+        fake = history()
+        floor_check.check(release(AFTER), self.floors, fake)
+        self.assertEqual(fake.calls.count(("relation", FLOOR, AFTER[:7])), 1)
+
+    def test_the_cli_tag_is_read_too(self):
         self.assertEqual(
-            url,
-            f"https://api.github.com/repos/example-owner/example-core/compare/{FLOOR}...aaaaaaa?per_page=1",
+            floor_check.core_commit_of("docker.io/ns/cna:sha-f56dad0@sha256:" + "0" * 64),
+            ("cli", "f56dad0"),
         )
-        self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
-        self.assertEqual(headers["X-GitHub-Api-Version"], "2022-11-28")
 
-    def test_the_cli_tag_has_no_role_prefix(self):
-        code, out, _, _ = self.run_check(["cli", ref("cli", "c")], {"ccccccc": status("ahead")})
-        self.assertEqual(code, 0, out)
 
-    # --- refusals that are an answer --------------------------------------------
+class Response(io.BytesIO):
+    def __enter__(self):
+        return self
 
-    def test_an_image_behind_the_floor_is_refused_with_the_consequence(self):
-        code, out, summary, _ = self.run_check(["api", ref("api", "a")], {"aaaaaaa": status("behind")})
+    def __exit__(self, *exc):
+        return False
+
+
+class TruncatedResponse(Response):
+    """A response whose body ends early, as http.client reports it."""
+
+    def read(self, *args):
+        raise http.client.IncompleteRead(b'{"status": "ah', 40)
+
+
+class GitHubCoreHistoryTests(unittest.TestCase):
+    def client(self, answers):
+        self.requests = []
+
+        def opener(request, timeout):
+            self.requests.append(request)
+            for fragment, answer in answers.items():
+                if fragment in request.full_url:
+                    if isinstance(answer, Exception):
+                        raise answer
+                    if isinstance(answer, Response):
+                        return answer
+                    return Response(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+            raise urllib.error.URLError("no fake answer for %s" % request.full_url)
+
+        return floor_check.GitHubCoreHistory("acme", "core", "synthetic-token", opener=opener)
+
+    def test_compare_statuses_map_to_relations(self):
+        for status, expected in (
+            ("ahead", floor_check.CONTAINS),
+            ("identical", floor_check.CONTAINS),
+            ("behind", floor_check.PRECEDES),
+            ("diverged", floor_check.DIVERGED),
+        ):
+            with self.subTest(status=status):
+                client = self.client({"/compare/": {"status": status, "merge_base_commit": {"sha": FLOOR}}})
+                self.assertEqual(client.relation(FLOOR, AFTER), expected)
+
+    def test_a_pass_requires_the_merge_base_to_be_the_floor(self):
+        # `ahead`/`identical` mean "contains the floor" only when the merge
+        # base is the floor commit itself; any other merge base is a body that
+        # does not answer the question asked, and is refused.
+        bad_bodies = {
+            "no merge base": {},
+            "merge base not an object": {"merge_base_commit": FLOOR},
+            "merge base without sha": {"merge_base_commit": {}},
+            "merge base sha not a string": {"merge_base_commit": {"sha": 7}},
+            "another commit": {"merge_base_commit": {"sha": AFTER}},
+            "short floor sha": {"merge_base_commit": {"sha": FLOOR[:7]}},
+        }
+        for status in ("ahead", "identical"):
+            for name, extra in bad_bodies.items():
+                with self.subTest(status=status, case=name):
+                    client = self.client({"/compare/": dict({"status": status}, **extra)})
+                    with self.assertRaises(floor_check.CannotVerify):
+                        client.relation(FLOOR, AFTER)
+
+    def test_the_merge_base_comparison_ignores_case(self):
+        client = self.client({"/compare/": {"status": "ahead", "merge_base_commit": {"sha": FLOOR.upper()}}})
+        self.assertEqual(client.relation(FLOOR, AFTER), floor_check.CONTAINS)
+
+    def test_the_token_travels_in_a_header_and_never_in_the_url(self):
+        client = self.client({"/compare/": {"status": "ahead", "merge_base_commit": {"sha": FLOOR}}})
+        self.assertEqual(client.relation(FLOOR, AFTER[:7]), floor_check.CONTAINS)
+        request = self.requests[0]
+        self.assertNotIn("synthetic-token", request.full_url)
+        self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-token")
+        self.assertEqual(
+            request.full_url.split("?", 1)[0],
+            "https://api.github.com/repos/acme/core/compare/%s...%s" % (FLOOR, AFTER[:7]),
+        )
+
+    def test_every_failure_is_cannot_verify(self):
+        cases = {
+            "unknown status": {"/compare/": {"status": "weird"}},
+            "no status": {"/compare/": {}},
+            "not an object": {"/compare/": []},
+            "not json": {"/compare/": b"<html>"},
+            "not found": {
+                "/compare/": urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+            },
+            "ambiguous": {
+                "/compare/": urllib.error.HTTPError("u", 422, "Unprocessable", {}, None)
+            },
+            "network error": {"/compare/": urllib.error.URLError("down")},
+            "truncated body": {"/compare/": TruncatedResponse()},
+            "protocol error": {"/compare/": http.client.BadStatusLine("garbage")},
+            "not utf-8": {"/compare/": b"\xff\xfe\x00"},
+            "top level a string": {"/compare/": "ahead"},
+            "top level null": {"/compare/": None},
+            "status a list": {"/compare/": {"status": []}},
+            "status an object": {"/compare/": {"status": {"ahead": True}}},
+            "status a number": {"/compare/": {"status": 1}},
+            "status a boolean": {"/compare/": {"status": True}},
+        }
+        for name, answers in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(floor_check.CannotVerify):
+                    self.client(answers).relation(FLOOR, AFTER)
+
+    def test_missing_or_invalid_configuration_is_cannot_verify(self):
+        for owner, repo, token in (
+            ("", "core", "t"),
+            ("acme", "", "t"),
+            ("acme", "..", "t"),
+            ("acme", "core", ""),
+            ("acme/evil", "core", "t"),
+        ):
+            with self.subTest(owner=owner, repo=repo, token=bool(token)):
+                with self.assertRaises(floor_check.CannotVerify):
+                    floor_check.GitHubCoreHistory(owner, repo, token)
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, argv, environ, fake=None, factory=None, floors=floor_check.MIGRATION_FLOORS):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        summary_path = Path(directory) / "summary.md"
+        environ = {**environ, "GITHUB_STEP_SUMMARY": str(summary_path)}
+
+        def default_factory(owner, repo, token):
+            # Build the real client first so its configuration checks run.
+            floor_check.GitHubCoreHistory(owner, repo, token)
+            return fake or history()
+
+        chosen = factory or default_factory
+
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        real_err, real_out = sys.stderr, sys.stdout
+        sys.stderr, sys.stdout = stderr, stdout
+        try:
+            code = floor_check.main(argv, environ, history_factory=chosen, floors=floors)
+        finally:
+            sys.stderr, sys.stdout = real_err, real_out
+        text = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+        return code, stderr.getvalue(), text
+
+    good_env = {"CORE_OWNER": "acme", "CORE_REPO": "core", "GH_TOKEN": "synthetic-token"}
+
+    def test_a_pre_floor_rollback_target_exits_1_with_an_error_annotation(self):
+        code, stderr, summary_text = self.run_main(release(BEFORE), self.good_env)
         self.assertEqual(code, 1)
-        floor = floor_check.SCHEMA_FLOORS[0]
-        self.assertIn("::error::", out)
-        for expected in ("api", "aaaaaaa", floor.migration, "stops all sign-in"):
-            self.assertIn(expected, out)
-        self.assertIn("Deploy refused: schema floor", summary)
+        self.assertIn("::error::Deploy refused", stderr)
+        self.assertIn(CONSEQUENCE, stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
 
-    def test_an_image_on_a_line_that_never_merged_the_floor_is_refused(self):
-        code, out, _, _ = self.run_check(["web", ref("web", "b")], {"bbbbbbb": status("diverged")})
+    def test_a_post_floor_target_exits_0(self):
+        code, stderr, summary_text = self.run_main(release(AFTER), self.good_env)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Migration floor", summary_text)
+
+    def test_no_references_exits_1(self):
+        code, stderr, _ = self.run_main([], self.good_env)
         self.assertEqual(code, 1)
-        self.assertIn("diverged", out)
+        self.assertIn("::error::", stderr)
 
-    def test_one_failing_reference_fails_the_whole_set(self):
-        code, out, _, _ = self.run_check(
-            ["api", ref("api", "a"), "web", ref("web", "a"), "migrator", ref("migrator", "b")],
-            {"aaaaaaa": status("ahead"), "bbbbbbb": status("behind")},
+    def test_missing_token_or_core_repository_exits_1(self):
+        for missing in ("GH_TOKEN", "CORE_OWNER", "CORE_REPO"):
+            with self.subTest(missing=missing):
+                environ = {key: value for key, value in self.good_env.items() if key != missing}
+                code, stderr, _ = self.run_main(release(AFTER), environ)
+                self.assertEqual(code, 1)
+                self.assertIn("cannot verify", stderr)
+
+    def test_a_truncated_github_body_is_the_migration_refusal_not_a_traceback(self):
+        def opener(request, timeout):
+            return TruncatedResponse()
+
+        def factory(owner, repo, token):
+            return floor_check.GitHubCoreHistory(owner, repo, token, opener=opener)
+
+        code, stderr, summary_text = self.run_main(
+            release(AFTER), self.good_env, factory=factory
         )
         self.assertEqual(code, 1)
-        self.assertEqual(out.count("::error::"), 1, out)
-        self.assertIn("migrator", out)
+        self.assertIn("IncompleteRead", stderr)
+        self.assertIn("20261213000017_audit_event_and_drop_oauth_tokens", stderr)
+        self.assertIn(CONSEQUENCE, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
 
-    # --- refusals because no answer could be had (fail closed) ----------------
+    def test_any_unexpected_error_is_still_an_annotated_refusal(self):
+        class Exploding:
+            def relation(self, floor, commit):
+                raise TypeError("unhashable type: 'list'")
 
-    def test_an_http_error_refuses(self):
-        # 404/422 is what GitHub answers for an unknown or ambiguous short sha.
-        code, out, _, github = self.run_check(["api", ref("api", "a")], {"aaaaaaa": (404, b"{}")})
+        code, stderr, summary_text = self.run_main(release(AFTER), self.good_env, fake=Exploding())
         self.assertEqual(code, 1)
-        self.assertIn("could not be checked", out)
-        self.assertEqual(len(github.calls), 1, "a 4xx is an answer, not a transient failure")
+        self.assertIn("::error::Deploy refused", stderr)
+        self.assertIn("TypeError", stderr)
+        self.assertIn(CONSEQUENCE, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
 
-    def test_a_persistent_transport_failure_refuses_after_bounded_retries(self):
-        code, out, _, github = self.run_check(["api", ref("api", "a")], {"aaaaaaa": OSError("unreachable")})
+    def test_an_unexpected_error_with_broken_floor_data_still_refuses(self):
+        def factory(owner, repo, token):
+            raise RuntimeError("boom")
+
+        code, stderr, _ = self.run_main(
+            release(AFTER), self.good_env, factory=factory, floors=[object()]
+        )
         self.assertEqual(code, 1)
-        self.assertIn("could not be checked", out)
-        self.assertEqual(len(github.calls), floor_check.ATTEMPTS)
+        self.assertIn("::error::Deploy refused", stderr)
+        self.assertIn("RuntimeError", stderr)
 
-    def test_a_rate_limited_403_is_retried_and_a_plain_403_names_rate_limiting(self):
-        for headers in ({"X-RateLimit-Remaining": "0"}, {"Retry-After": "60"}):
-            with self.subTest(headers=headers):
-                code, out, _, github = self.run_check(
-                    ["api", ref("api", "a")], {"aaaaaaa": (403, b"{}", headers)}
-                )
-                self.assertEqual(code, 1)
-                self.assertIn("rate limited", out)
-                self.assertEqual(len(github.calls), floor_check.ATTEMPTS)
-        code, out, _, github = self.run_check(["api", ref("api", "a")], {"aaaaaaa": (403, b"{}")})
+    def test_a_line_break_in_a_reference_cannot_start_another_command(self):
+        code, stderr, _ = self.run_main(
+            [reference("web", BEFORE) + "\n::set-env name=X::y"], self.good_env
+        )
         self.assertEqual(code, 1)
-        self.assertIn("rate limiting", out)
-        self.assertEqual(len(github.calls), 1, "a 403 without rate-limit headers is not retried")
-
-    def test_a_reply_without_a_known_status_refuses(self):
-        for body in (b"not json", {"status": "sideways"}, {"message": "no status"}, [1]):
-            with self.subTest(body=body):
-                code, out, _, _ = self.run_check(["api", ref("api", "a")], {"aaaaaaa": (200, body)})
-                self.assertEqual(code, 1)
-                self.assertIn("could not be checked", out)
-
-    def test_a_reference_without_a_parseable_commit_refuses_without_asking_github(self):
-        cases = (
-            ("api", "docker.io/example/cna:api-latest"),
-            ("api", "docker.io/example/cna:api-sha-aaaaaaa"),
-            ("api", ref("web", "a")),
-            ("cli", ref("api", "a")),
-            ("api", ref("api", "a") + "\n::stop-commands::x"),
-            ("worker", ref("api", "a")),
-        )
-        for role, reference in cases:
-            with self.subTest(role=role, reference=reference):
-                code, out, _, github = self.run_check([role, reference])
-                self.assertEqual(code, 1)
-                self.assertEqual(github.calls, [])
-                self.assertNotIn("\n::stop-commands::", out, "an untrusted value injected a workflow command")
-
-    def test_missing_configuration_refuses_without_asking_github(self):
-        for name in ("CORE_OWNER", "CORE_REPO", "GH_TOKEN"):
-            with self.subTest(missing=name):
-                env = {key: value for key, value in ENV.items() if key != name}
-                code, out, _, github = self.run_check(["api", ref("api", "a")], env=env)
-                self.assertEqual(code, 1)
-                self.assertIn(name, out)
-                self.assertEqual(github.calls, [])
-
-    def test_an_illegal_core_owner_or_repo_never_reaches_a_url(self):
-        cases = (
-            {"CORE_REPO": ".."},
-            {"CORE_REPO": "core/../../x"},
-            {"CORE_REPO": "core\n"},
-            {"CORE_OWNER": "-owner"},
-            {"CORE_OWNER": "own/er"},
-            {"GITHUB_API_URL": "http://api.github.com"},
-        )
-        for override in cases:
-            with self.subTest(override=override):
-                code, _, _, github = self.run_check(["api", ref("api", "a")], env=dict(ENV, **override))
-                self.assertEqual(code, 1)
-                self.assertEqual(github.calls, [])
-
-    # --- the script as the workflows run it -----------------------------------
-
-    def test_the_command_line_refuses_when_unconfigured(self):
-        env = {key: value for key, value in os.environ.items() if key not in ENV}
-        env.pop("GITHUB_STEP_SUMMARY", None)
-        result = subprocess.run(
-            [sys.executable, str(CHECKER), "api", ref("api", "a")],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("::error::", result.stdout)
-
-    # --- the table itself -------------------------------------------------------
-
-    def test_the_recorded_floor_is_core_pr_258(self):
-        floor = floor_check.SCHEMA_FLOORS[0]
-        self.assertEqual(floor.migration, "20261213000017_audit_event_and_drop_oauth_tokens")
-        self.assertTrue(FLOOR.startswith("cf4d389"))
-        for entry in floor_check.SCHEMA_FLOORS:
-            self.assertRegex(floor_check.floor_commit(entry), r"^[0-9a-f]{40}$")
-
-    def test_the_owner_and_repo_patterns_match_the_shared_guard(self):
-        source = CORE_GUARD.read_text(encoding="utf-8")
-        declared = dict(re.findall(r"^(RE_CORE_\w+)='([^']*)'$", source, re.MULTILINE))
-        self.assertEqual(declared["RE_CORE_REPO"], floor_check.RE_CORE_REPO)
-        self.assertEqual(declared["RE_CORE_OWNER"], floor_check.RE_CORE_OWNER)
+        for line in stderr.splitlines():
+            self.assertTrue(line.startswith("::error::"), line)
 
 
 if __name__ == "__main__":

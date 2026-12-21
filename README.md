@@ -735,7 +735,8 @@ An environment that has never been deployed is never touched by `230`.
   `Account` columns, so any older image stops every sign-in), so
   `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
   mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
-  including when GitHub cannot be asked. Choose a release built at or after the floor instead. Once
+  including when GitHub cannot be asked. A pass also requires GitHub's merge base to be the full
+  floor commit, not just an `ahead` or `identical` status. Choose a release built at or after the floor instead. Once
   the release the catalog would roll back to is itself below a floor, a rollback with no references
   is refused; name a post-floor release explicitly with `previous_api_image` and
   `previous_web_image`. The check trusts the commit the image *tag* names, which the signature

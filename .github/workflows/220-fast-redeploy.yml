@@ -203,8 +203,8 @@ jobs:
         run: |
           set -euo pipefail
           ARGS=()
-          [ -n "$INPUT_API_IMAGE" ] && ARGS+=(api "$INPUT_API_IMAGE")
-          [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=(web "$INPUT_WEB_IMAGE")
+          [ -n "$INPUT_API_IMAGE" ] && ARGS+=("$INPUT_API_IMAGE")
+          [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=("$INPUT_WEB_IMAGE")
           python3 scripts/ci/check_rollback_schema_floor.py "${ARGS[@]}"
 
       - name: Azure login with OIDC
