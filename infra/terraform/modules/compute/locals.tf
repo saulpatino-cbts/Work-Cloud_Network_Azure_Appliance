@@ -11,6 +11,12 @@ locals {
   kv_secrets_list = [
     for name, uri in var.container_app_kv_secrets : { name = name, uri = uri }
   ]
+  # cna-api attaches every reference except the names the caller excludes for it
+  # (issue #140: no credential keyring on api in saas mode). Web and the jobs
+  # attach the full list.
+  api_kv_secrets_list = [
+    for s in local.kv_secrets_list : s if !contains(var.api_excluded_kv_secret_names, s.name)
+  ]
   container_apps_infra_resource_group_name = coalesce(
     var.container_app_environment_infrastructure_resource_group_name,
     "rg-${var.name_prefix}-cae-managed"

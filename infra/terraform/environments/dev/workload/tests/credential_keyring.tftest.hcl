@@ -167,11 +167,17 @@ run "current_key_in_previous_keys_is_rejected" {
   expect_failures = [var.credential_encryption_keys_previous]
 }
 
-# The workload variable compares against the GitHub copy of the current key;
-# Terraform ignores the Key Vault value after creation, so module.runtime also
-# compares against the value it reads from the vault.
+# The workload variable refuses a list holding the current key; module.runtime
+# repeats that at the module boundary.
 run "runtime_refuses_previous_keys_holding_the_vault_current_key" {
   command = plan
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
   module {
     source = "../../../modules/runtime"
   }
@@ -191,6 +197,13 @@ run "runtime_refuses_previous_keys_holding_the_vault_current_key" {
 
 run "runtime_creates_the_previous_keys_secret_only_when_configured" {
   command = plan
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
   module {
     source = "../../../modules/runtime"
   }
@@ -254,5 +267,264 @@ run "reencrypt_jobs_run_the_web_image_with_the_web_environment" {
       && length(job.manual_trigger_config) == 1 && job.replica_retry_limit == 0
     ])
     error_message = "Each re-encryption job must be manual, never retried, and run the web image with exactly the web app's environment and secrets."
+  }
+}
+
+# ── Current-key guards (module.runtime) ──────────────────────────────────────
+# The current key is managed from the GitHub secret, so these runs prove
+# Terraform will not overwrite a key data may be encrypted under. Overrides
+# stand in for the vault's live value: fixture_retired_a's literal is
+# ...MDE=, fixture_retired_b's ...MDI=.
+
+# First deploy, no previous keys: nothing is read from the vault, and the
+# fingerprint of the key being written is recorded.
+run "runtime_first_apply_reads_no_live_key" {
+  command = plan
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name           = "rg-cna-dev-weu"
+    storage_account_id            = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+    database_url                  = var.fixture_value
+    nextauth_secret               = var.fixture_value
+    entra_client_secret           = var.fixture_value
+    api_token                     = var.fixture_value
+  }
+  assert {
+    condition     = length(data.azurerm_key_vault_secret.credential_encryption_key_live) == 0
+    error_message = "Without previous keys the live key must not be read (count must be known on a first deploy)."
+  }
+  assert {
+    condition     = nonsensitive(terraform_data.credential_encryption_key_fingerprint.input == sha256(var.credential_encryption_key))
+    error_message = "The fingerprint must record the key being applied."
+  }
+}
+
+# Rotation step 2: the vault still holds the old key, which is now retired.
+run "runtime_rotation_keeps_the_outgoing_key_as_retired" {
+  command = plan
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  assert {
+    condition     = nonsensitive(azurerm_key_vault_secret.credential_encryption_key.value == var.credential_encryption_key)
+    error_message = "With the outgoing key retired, the GitHub copy becomes the vault's current key."
+  }
+}
+
+# The vault's live key is neither the GitHub copy nor a retired key: a GitHub
+# secret out of sync with the vault, or a rotation that dropped the old key.
+run "runtime_refuses_overwriting_an_unretained_live_key" {
+  command = plan
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDI="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  expect_failures = [azurerm_key_vault_secret.credential_encryption_key]
+}
+
+# A key change writes a version that keeps the live expiry; an expired one is refused.
+run "runtime_refuses_a_key_change_onto_an_expired_version" {
+  command = plan
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE="
+      expiration_date = "2000-01-01T00:00:00Z"
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  expect_failures = [azurerm_key_vault_secret.credential_encryption_key]
+}
+
+# Steady state: apply once, then change only CNA_CREDENTIAL_ENCRYPTION_KEY.
+run "runtime_steady_state_apply" {
+  command   = apply
+  state_key = "runtime_steady_state"
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name           = "rg-cna-dev-weu"
+    storage_account_id            = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+    database_url                  = var.fixture_value
+    nextauth_secret               = var.fixture_value
+    entra_client_secret           = var.fixture_value
+    api_token                     = var.fixture_value
+  }
+}
+
+run "runtime_steady_state_keeps_an_unchanged_key" {
+  command   = plan
+  state_key = "runtime_steady_state"
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name           = "rg-cna-dev-weu"
+    storage_account_id            = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+    database_url                  = var.fixture_value
+    nextauth_secret               = var.fixture_value
+    entra_client_secret           = var.fixture_value
+    api_token                     = var.fixture_value
+  }
+  assert {
+    condition     = nonsensitive(azurerm_key_vault_secret.credential_encryption_key.value == var.credential_encryption_key)
+    error_message = "An unchanged key must plan cleanly."
+  }
+}
+
+run "runtime_refuses_changing_the_current_key_alone" {
+  command   = plan
+  state_key = "runtime_steady_state"
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name           = "rg-cna-dev-weu"
+    storage_account_id            = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+    database_url                  = var.fixture_value
+    nextauth_secret               = var.fixture_value
+    entra_client_secret           = var.fixture_value
+    api_token                     = var.fixture_value
+    credential_encryption_key     = var.fixture_retired_b
+  }
+  expect_failures = [azurerm_key_vault_secret.credential_encryption_key]
+}
+
+# Step 2 against the applied state: the vault's key version must move to the
+# GitHub copy. Fails if ignore_changes on value ever returns.
+run "runtime_rotation_from_steady_state_writes_the_new_key" {
+  command   = plan
+  state_key = "runtime_steady_state"
+  override_data {
+    target = data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_key           = var.fixture_retired_b
+    credential_encryption_keys_previous = var.fixture_current
+  }
+  assert {
+    condition     = nonsensitive(azurerm_key_vault_secret.credential_encryption_key.value == var.credential_encryption_key)
+    error_message = "A rotation must write the GitHub copy into the vault's current key."
+  }
+}
+
+# ── Where the keyring lands, per AI mode (module.compute outputs) ─────────────
+run "saas_api_carries_no_keyring" {
+  command = plan
+  variables {
+    ai_mode                             = "saas"
+    byo_ai_providers                    = []
+    ai_engine_default                   = "azure-openai"
+    foundry_location                    = "swedencentral"
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  assert {
+    condition     = !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEY") && !contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_VERSION")
+    error_message = "In saas, cna-api gets no keyring environment variable."
+  }
+  assert {
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "In saas, cna-api must not carry the retired keys' Key Vault reference."
+  }
+  assert {
+    condition     = contains(module.compute.web_env_names, "CREDENTIAL_ENCRYPTION_KEY") && contains(module.compute.web_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_VERSION")
+    error_message = "cna-web always gets the whole keyring and the keyring version."
+  }
+  assert {
+    condition     = contains(module.compute.web_secret_names, "credential-encryption-key") && contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
+    error_message = "cna-web always carries both keyring secrets."
+  }
+}
+
+run "byo_api_api_carries_the_keyring" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  assert {
+    condition     = contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEY") && contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_VERSION")
+    error_message = "In byo-api, cna-api gets the whole keyring and the keyring version."
+  }
+  assert {
+    condition     = contains(module.compute.api_secret_names, "credential-encryption-key") && contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "In byo-api, cna-api carries both keyring secrets."
+  }
+  assert {
+    condition     = contains(module.compute.web_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_VERSION") && contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
+    error_message = "cna-web always gets the whole keyring and the keyring version."
   }
 }

@@ -296,6 +296,18 @@ variable "container_app_kv_secrets" {
   nullable    = false
 }
 
+variable "api_excluded_kv_secret_names" {
+  description = "Names from container_app_kv_secrets that cna-api must NOT attach (web and the re-encrypt jobs still attach every entry). Used to keep the retired credential keys off api in saas mode (issue #140)."
+  type        = set(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = length(setsubtract(var.api_excluded_kv_secret_names, keys(var.container_app_kv_secrets))) == 0
+    error_message = "api_excluded_kv_secret_names may only name entries of container_app_kv_secrets."
+  }
+}
+
 # ─── credential re-encryption jobs (issue #140) ─────────────────────────────
 variable "credential_reencrypt_command" {
   description = "Command the credential re-encryption jobs run in the web image, relative to the image's working directory. The dry-run job adds no arguments; the apply job adds --apply. Published by the core repository (CORE #165)."

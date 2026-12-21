@@ -211,6 +211,7 @@ module "compute" {
     nonsensitive(var.local_admin_password != null) ? { "local-admin-password" = "${module.identity.key_vault_uri}secrets/cna-local-admin-password" } : {}
   )
   key_vault_reference_identity_id = module.identity.managed_identity_id
+  api_excluded_kv_secret_names    = local.api_excluded_kv_secret_names
 
   # depends_on ensures KV secrets (created by module.runtime) exist before
   # Container Apps reference them. Without this, a fresh deploy would race.

@@ -20,7 +20,11 @@ read. So this guard pins four facts:
     both apps to the new keyring together.
   * The re-encrypt jobs run the web image with the web app's environment and
     secrets, are manual-trigger only, and only the apply job passes `--apply`.
-
+  * Terraform owns the current key's Key Vault value (no `ignore_changes` on
+    `value`) and guards every change with preconditions, a fingerprint and a
+    postcondition, so key changes go only through the GitHub secrets.
+  * In `saas` the api app carries neither the retired-keys env var nor the
+    retired-keys Container App secret.
 The behaviour behind these lines (variable validation, the empty-list case,
 the runtime precondition, the job template) is exercised by
 `tests/credential_keyring.tftest.hcl` in each workload root, which
@@ -181,6 +185,31 @@ class WorkloadRootTests(unittest.TestCase):
                 self.assertIn("var.credential_encryption_key", text)
 
 
+    def test_saas_api_gets_no_retired_keys_secret(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                text = squash(root_code(root))
+                self.assertIn(
+                    'api_excluded_kv_secret_names = local.ai_saas ? ["credential-encryption-keys-previous"] : []',
+                    text,
+                )
+                compute = squash(module_block(root_code(root), "compute"))
+                self.assertIn(
+                    "api_excluded_kv_secret_names = local.api_excluded_kv_secret_names", compute
+                )
+        api = block_body(
+            compute_code(), r'^\s*resource\s+"azurerm_container_app"\s+"api"\s*\{'
+        )
+        self.assertIsNotNone(api)
+        self.assertIn(
+            "for_each = local.api_kv_secrets_list",
+            squash(api),
+            "the api app must attach only the filtered Key Vault secrets",
+        )
+        self.assertIn(
+            "if !contains(var.api_excluded_kv_secret_names, s.name)", squash(compute_code())
+        )
+
 class RuntimeModuleTests(unittest.TestCase):
     def test_secret_exists_only_when_configured(self):
         lines = []
@@ -198,6 +227,35 @@ class RuntimeModuleTests(unittest.TestCase):
         )
         self.assertIn("precondition {", text)
 
+
+    def test_current_key_value_is_managed_and_guarded(self):
+        lines = []
+        for path in terraform_files():
+            if Path(path).parent == RUNTIME:
+                lines.extend(code_lines(path))
+        body = block_body(
+            lines,
+            r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_key"\s*\{',
+        )
+        self.assertIsNotNone(body)
+        text = squash(body)
+        lifecycle = re.search(r"ignore_changes = \[([^\]]*)\]", text)
+        self.assertIsNotNone(lifecycle, "expected ignore_changes on expiration_date")
+        self.assertNotIn(
+            "value",
+            lifecycle.group(1),
+            "Terraform must own the current key's value; ignoring it lets the vault drift from the GitHub secret",
+        )
+        self.assertGreaterEqual(text.count("precondition {"), 3)
+        self.assertIn(
+            "contains(local.credential_keys_previous, local.credential_key_live)", text
+        )
+        self.assertIn("terraform_data.credential_encryption_key_fingerprint.output", text)
+        self.assertIn("postcondition {", text)
+        self.assertIn("nonsensitive(self.value == var.credential_encryption_key)", text)
+        whole = squash(lines)
+        self.assertIn('resource "terraform_data" "credential_encryption_key_fingerprint"', whole)
+        self.assertIn('data "azurerm_key_vault_secret" "credential_encryption_key_live"', whole)
 
 class ReencryptJobTests(unittest.TestCase):
     def job(self):

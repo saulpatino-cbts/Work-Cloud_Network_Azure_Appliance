@@ -62,7 +62,7 @@ resource "azurerm_container_app" "api" {
   }
 
   dynamic "secret" {
-    for_each = local.kv_secrets_list
+    for_each = local.api_kv_secrets_list
     content {
       name                = secret.value.name
       key_vault_secret_id = secret.value.uri

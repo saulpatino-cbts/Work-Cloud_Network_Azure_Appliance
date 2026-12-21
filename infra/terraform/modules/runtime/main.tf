@@ -67,6 +67,73 @@ resource "azurerm_key_vault_secret" "entra_client_secret" {
   }
 }
 
+# ── Current credential key (issue #140) ───────────────────────────────────────
+# The GitHub secret CNA_CREDENTIAL_ENCRYPTION_KEY is the ONLY source of the
+# current key: `value` is managed, so a rotation is a GitHub secret edit plus a
+# 210 deploy, never an out-of-band Key Vault write. Until #140 this resource
+# ignored `value`, which made the GitHub secret inert after creation and left
+# nothing to check that it matched the vault.
+#
+# Managing `value` means Terraform would overwrite whatever key the vault holds,
+# and data encrypted under an overwritten key is unreadable unless that key is
+# kept as a retired one. Two guards stop that before anything is written:
+#
+#  * Rotation guard (previous keys configured). The key that is current in the
+#    vault right now is read before this apply and must be either the GitHub
+#    copy or one of the retired keys. Read only while previous keys are
+#    configured: `count` must be known at plan, and on a first deploy the vault
+#    does not exist yet, so the read cannot depend on whether the secret exists.
+#    A first deploy therefore must leave CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS
+#    unset (there is nothing to rotate); with it set, the read is deferred to the
+#    apply and fails if it runs before the secret is created.
+#  * Steady-state guard (no change to the previous-keys list). Terraform keeps a
+#    SHA-256 fingerprint of the key it last applied (terraform_data below, kept
+#    in state, shown in plans as a sensitive value). While the previous-keys
+#    list is unchanged, the current key may not change unless the vault's live
+#    key is kept as a retired key, which the rotation guard checks. This catches
+#    the likeliest mistake: editing CNA_CREDENTIAL_ENCRYPTION_KEY alone.
+#
+# What neither guard covers (README runbook): the first deploy of #140 on an
+# existing environment with previous keys unset (no fingerprint exists yet), and
+# a single deploy that both empties the previous-keys list and changes the
+# current key. In both, an out-of-sync GitHub secret overwrites the vault key.
+# Key Vault keeps the overwritten version, so the old key stays recoverable and
+# can be restored as a retired key.
+#
+# expiration_date stays ignored for the reason the other secrets give (a
+# metadata-only expiry update fails the vault policy). A key change creates a
+# new version that keeps the live version's expiry, hence the expiry guard.
+data "azurerm_key_vault_secret" "credential_encryption_key_live" {
+  count        = local.credential_keys_previous_configured ? 1 : 0
+  name         = "cna-credential-encryption-key"
+  key_vault_id = var.key_vault_id
+}
+
+locals {
+  credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")
+  credential_keys_previous            = local.credential_keys_previous_configured ? split(",", var.credential_encryption_keys_previous) : []
+  # The vault's live current key; "" when not read (no previous keys configured).
+  credential_key_live = try(data.azurerm_key_vault_secret.credential_encryption_key_live[0].value, "")
+  # The live version's expiry, which a new version would inherit.
+  credential_key_live_expiry = try(data.azurerm_key_vault_secret.credential_encryption_key_live[0].expiration_date, "")
+  # True when this apply would write a different current key than the vault holds.
+  credential_key_changing = nonsensitive(local.credential_key_live != "" && local.credential_key_live != var.credential_encryption_key)
+}
+
+# Fingerprint of the current key as of the last apply. `input` is ignored after
+# creation, so while the previous-keys list is unchanged `output` is the
+# fingerprint Terraform last recorded, known at plan. Any edit of the
+# previous-keys list (every rotation step) re-records it, because the rotation
+# guard is in force for those deploys.
+resource "terraform_data" "credential_encryption_key_fingerprint" {
+  input            = sha256(var.credential_encryption_key)
+  triggers_replace = sha256(var.credential_encryption_keys_previous)
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 resource "azurerm_key_vault_secret" "credential_encryption_key" {
   name            = "cna-credential-encryption-key"
   value           = var.credential_encryption_key
@@ -75,7 +142,37 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
   expiration_date = var.secret_expiration_date
 
   lifecycle {
-    ignore_changes = [value, expiration_date]
+    ignore_changes = [expiration_date]
+
+    # Rotation guard: the vault's live current key is the GitHub copy or is
+    # kept as a retired key. Vacuous when previous keys are not configured.
+    precondition {
+      condition     = !local.credential_key_changing || nonsensitive(contains(local.credential_keys_previous, local.credential_key_live))
+      error_message = "The current credential key in Key Vault (cna-credential-encryption-key) differs from CNA_CREDENTIAL_ENCRYPTION_KEY and is not listed in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Applying would make data encrypted under it unreadable. Either the GitHub secret is out of sync with the vault, or a rotation skipped keeping the old key; see the README credential-key rotation runbook."
+    }
+
+    # Steady-state guard: with the previous-keys list unchanged, the current
+    # key may only change when the rotation guard has vouched for it.
+    precondition {
+      condition     = nonsensitive(terraform_data.credential_encryption_key_fingerprint.output == sha256(var.credential_encryption_key)) || local.credential_key_changing
+      error_message = "CNA_CREDENTIAL_ENCRYPTION_KEY changed without keeping the outgoing key in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Changing the current key alone makes stored credentials unreadable; follow the README credential-key rotation runbook."
+    }
+
+    # A key change writes a new version that inherits the live version's
+    # expiry; refuse one that would expire within 7 days of this plan.
+    precondition {
+      condition     = !local.credential_key_changing || local.credential_key_live_expiry == "" || try(timecmp(local.credential_key_live_expiry, timeadd(plantimestamp(), "168h")) > 0, false)
+      error_message = "cna-credential-encryption-key expires within 7 days, and a key change keeps that expiry. Renew the secret's expiry under the vault policy first; see the README credential-key rotation runbook."
+    }
+
+    # After the apply the vault's current key IS var.credential_encryption_key.
+    # True by construction while `value` is managed; it fails the plan if
+    # `value` is ever ignored again while the vault and the GitHub secret
+    # differ, which is the silent drift #140 removes.
+    postcondition {
+      condition     = nonsensitive(self.value == var.credential_encryption_key)
+      error_message = "cna-credential-encryption-key in Key Vault does not hold CNA_CREDENTIAL_ENCRYPTION_KEY after this apply. The current key must be managed by Terraform from the GitHub secret; do not ignore its value."
+    }
   }
 }
 
@@ -85,7 +182,7 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
 # the secret exists only while the list is non-empty, exactly like the
 # break-glass hash above, and the workload root injects the variable only then.
 #
-# Unlike the current key, `value` is NOT ignored: this list is what a rotation
+# Like the current key, `value` is managed: this list is what a rotation
 # changes, and the GitHub secret CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS is its
 # source, so a 210 deploy must carry an edit through. Each change is a new Key
 # Vault version, and the workload root pins the Container Apps to that version
@@ -108,12 +205,10 @@ resource "azurerm_key_vault_secret" "credential_encryption_keys_previous" {
   lifecycle {
     ignore_changes = [expiration_date]
 
-    # The workload variable already refuses a list holding the GitHub copy of
-    # the current key. The current key's Key Vault value ignores Terraform
-    # (`ignore_changes = [value]` above), so the copy that matters at runtime is
-    # the one in the vault — which is what this reads after refresh. A list
-    # holding the LIVE current key would make the app fail closed on a
-    # duplicate, so refuse it before anything is written.
+    # The workload variable already refuses a list holding the current key;
+    # this repeats it at the module boundary against the value the vault will
+    # hold after this apply. A list holding the current key would make the app
+    # fail closed on a duplicate, so refuse it before anything is written.
     precondition {
       condition     = !contains(split(",", var.credential_encryption_keys_previous), azurerm_key_vault_secret.credential_encryption_key.value)
       error_message = "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains the key currently stored in Key Vault as cna-credential-encryption-key. A previous-keys list must hold only retired keys; see the README credential-key rotation runbook."

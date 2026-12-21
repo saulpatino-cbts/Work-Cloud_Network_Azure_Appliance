@@ -48,6 +48,11 @@ locals {
     { "credential-encryption-key" = module.runtime.credential_encryption_key_secret_id },
     local.credential_keys_previous_configured ? { "credential-encryption-keys-previous" = module.runtime.credential_encryption_keys_previous_secret_id } : {},
   )
+  # Container App secrets are attached per app, not just mapped to env vars: in
+  # saas mode cna-api gets no keyring env var, so it must not carry the retired
+  # keys' Key Vault reference either. The current key's reference stays on api
+  # in every mode, as it did before #140 (unused there in saas).
+  api_excluded_kv_secret_names = local.ai_saas ? ["credential-encryption-keys-previous"] : []
 
   # ── AI mode ─────────────────────────────────────────────────────────────────
   ai_saas               = var.ai_mode == "saas"

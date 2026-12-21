@@ -51,3 +51,25 @@ output "credential_reencrypt_apply_job_name" {
   description = "Container Apps job that applies credential re-encryption (issue #140)"
   value       = azurerm_container_app_job.credential_reencrypt["apply"].name
 }
+
+# Names only, never values: what each app and job is configured with, so the
+# workload-root tests can assert where the credential keyring lands (issue #140).
+output "api_env_names" {
+  description = "Environment variable names set on cna-api (plain and secret-backed)."
+  value       = sort(nonsensitive([for e in azurerm_container_app.api.template[0].container[0].env : e.name]))
+}
+
+output "api_secret_names" {
+  description = "Container App secret names attached to cna-api."
+  value       = sort(nonsensitive([for s in azurerm_container_app.api.secret : s.name]))
+}
+
+output "web_env_names" {
+  description = "Environment variable names set on cna-web (plain and secret-backed)."
+  value       = sort(nonsensitive([for e in azurerm_container_app.web.template[0].container[0].env : e.name]))
+}
+
+output "web_secret_names" {
+  description = "Container App secret names attached to cna-web."
+  value       = sort(nonsensitive([for s in azurerm_container_app.web.secret : s.name]))
+}
