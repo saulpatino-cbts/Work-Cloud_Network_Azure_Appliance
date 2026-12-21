@@ -152,6 +152,56 @@ jobs:
           [ -n "$INPUT_WEB_IMAGE" ] && scripts/ci/verify_image_signature.sh web "$INPUT_WEB_IMAGE"
           true
 
+      # Schema floor (AZURE #127, CORE #166). 220 rolls whatever image it is
+      # handed straight onto the live database, so an image built before an
+      # irreversible core migration breaks it exactly as a 210 rollback would
+      # (20261213000017 dropped three Account columns: every image older than
+      # core cf4d389 fails every sign-in). Same three steps as 210's policy
+      # gates: the shared core-source guard, a core-scoped contents:read
+      # token, and scripts/ci/check_rollback_schema_floor.py, which refuses
+      # (fail closed) unless every supplied image provably descends from every
+      # recorded floor. Runs for every redeploy, because the first step above
+      # already refuses a run that names no image. 220 takes no migrator, so
+      # only api and web are checked.
+      - name: Validate upstream source (schema floor)
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+        # One shared guard -- scripts/ci/validate_core_source.sh -- so that no
+        # two workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads the core's commit history (the compare API) and nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Refuse an image below a schema floor
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          [ -n "$INPUT_API_IMAGE" ] && ARGS+=(api "$INPUT_API_IMAGE")
+          [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=(web "$INPUT_WEB_IMAGE")
+          python3 scripts/ci/check_rollback_schema_floor.py "${ARGS[@]}"
+
       - name: Azure login with OIDC
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:

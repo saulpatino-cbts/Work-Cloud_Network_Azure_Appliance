@@ -70,6 +70,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must still exercise the link end to end (#125). The token in the URL path
   reaches Front Door access logs; the redaction / retention / acceptance
   decision is recorded on #125 for a human.
+- **A rollback below a schema floor is refused
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127),
+  from [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166);
+  AWS mirror [AWS #168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168)).**
+  Core PR #258 (`cf4d389`) added migration
+  `20261213000017_audit_event_and_drop_oauth_tokens`, which drops three
+  `Account` columns. Every image built before it selects those columns on
+  sign-in, so rolling back to one leaves existing sessions working and stops
+  every new sign-in, and the migration cannot be undone. Nothing in the
+  rollback path knew: the catalog, the tag and the signature are all valid for
+  an old image. New `scripts/ci/check_rollback_schema_floor.py` holds a table
+  of schema floors (core commit, migration, consequence) and asks the core's
+  compare API whether each target image's commit descends from every floor;
+  `behind` or `diverged` is refused, and so is any outcome it cannot read
+  (missing token, HTTP or network error, unknown short sha, unparseable
+  reference) — fail closed, no override flag. `210` runs it in the
+  `policy-gates` job for every rollback (catalog-resolved and explicit
+  `previous_*` references alike), before the plan; `220` runs it for every
+  image it is handed, before `az containerapp update`. Both first run
+  `validate_core_source.sh` and mint a core-scoped `contents: read` App
+  token, as `230` does, so both jobs join the list
+  `test_every_workflow_that_trusts_the_core_variables_runs_the_guard` pins.
+  `test_check_rollback_schema_floor.py` (gated in `300-validate`) covers the
+  script offline, and `RollbackSchemaFloorWiringTests` pins the wiring. The
+  script is cloud-neutral and meant to be copied byte-identically to the AWS
+  appliance (AWS #168); it is **not** yet a `sibling_shared_files.py` row,
+  because that manifest records a file only once both copies exist and agree,
+  so the shared count stays eleven. Releases are not checked; doing so is a
+  separate decision.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**

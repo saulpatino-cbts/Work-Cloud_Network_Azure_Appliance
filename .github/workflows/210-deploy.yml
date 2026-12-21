@@ -393,6 +393,68 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Schema floor (AZURE #127, CORE #166). A rollback swaps the images and
+      # leaves the database alone, and some core migrations cannot be run
+      # backwards: 20261213000017 dropped three Account columns, so every image
+      # built before core cf4d389 fails every sign-in. Nothing above can see
+      # that -- the catalog, the tag and the signature are all valid for an old
+      # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
+      # history whether each target commit descends from every recorded floor,
+      # and refuses (fail closed) when it cannot get an answer. It covers both
+      # rollback routes, the catalog-resolved one and explicit previous_*
+      # references, because it reads EFFECTIVE_* after the step above settled
+      # them. A release is not checked: its references come from 230, the
+      # core's latest-build.json or the update-available issue, i.e. the
+      # newest build. A hand-pasted old reference in a release would hit the
+      # same hazard; extending the check to releases is a separate decision
+      # (a follow-up to AZURE #127), not part of this rollback guard.
+      #
+      # Checked once, here, before any plan. The plan job does not repeat it:
+      # it re-resolves from the same inputs and the same committed catalog at
+      # the same github.sha (the conditions are asserted equal by
+      # test_workflow_regressions.py), so it cannot arrive at different
+      # references, and this job failing stops the run before the plan job
+      # starts. The apply jobs deploy the plan job's outputs, nothing else.
+      #
+      # The guard and the token below follow 230's pattern: validate the core
+      # variables with the one shared guard, then mint a token scoped to the
+      # core repository with contents:read and nothing more.
+      - name: Validate upstream source (rollback schema floor)
+        if: inputs.deploy_mode == 'rollback'
+        working-directory: .
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+        # One shared guard -- scripts/ci/validate_core_source.sh -- so that no
+        # two workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads the core's commit history (the compare API) and nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        if: inputs.deploy_mode == 'rollback'
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse a rollback below a schema floor
+        if: inputs.deploy_mode == 'rollback'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          python3 scripts/ci/check_rollback_schema_floor.py \
+            api "$EFFECTIVE_API_IMAGE" \
+            web "$EFFECTIVE_WEB_IMAGE" \
+            migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+
       - name: Set up Terraform
         # The Terraform CLI version is pinned once, in the composite action.
         uses: ./.github/actions/setup-terraform

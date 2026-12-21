@@ -995,12 +995,15 @@ class WorkflowRegressionTests(unittest.TestCase):
             sorted(checked),
             [
                 "100-validate-prereqs.yml:validate",
+                "210-deploy.yml:policy-gates",
+                "220-fast-redeploy.yml:refresh",
                 "230-image-update.yml:detect",
             ],
-            "exactly these two jobs trust the core variables today. 320-publish-portal "
+            "exactly these four jobs trust the core variables today; 210 and 220 "
+            "joined for the rollback schema floor (AZURE #127). 320-publish-portal "
             "has no upstream-source guard at all (the separate ARCH-11 gap); when it "
             "gets one it must call the shared script and join this list, not grow a "
-            "third inline copy",
+            "another inline copy",
         )
 
     def test_the_shared_guard_rejects_every_illegal_core_repo(self):
@@ -5854,6 +5857,72 @@ class PlanFingerprintVectorTests(unittest.TestCase):
                         ),
                         "%s is noticed only by crashing: %s" % (label, caught),
                     )
+
+
+# ---------------------------------------------------------------------------
+# Rollback schema floor (AZURE #127, CORE #166). Core migration 20261213000017
+# dropped three Account columns, so every image built before core cf4d389
+# fails every sign-in. scripts/ci/check_rollback_schema_floor.py refuses such
+# an image; these tests pin that both image-rolling-back routes still run it,
+# before anything is deployed, with a token that can only read the core.
+# The script's own behaviour is tested by test_check_rollback_schema_floor.py.
+# ---------------------------------------------------------------------------
+SCHEMA_FLOOR_SCRIPT = "scripts/ci/check_rollback_schema_floor.py"
+
+
+def _step_index(steps, predicate, what):
+    for index, step in enumerate(steps):
+        if predicate(step):
+            return index
+    raise AssertionError(f"no step {what}")
+
+
+class RollbackSchemaFloorWiringTests(unittest.TestCase):
+    def load(self, name):
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    def assert_floor_checked(self, steps, before, condition):
+        """The check runs, under `condition`, with a core-scoped read-only token, before step `before`."""
+        check = _step_index(steps, lambda s: SCHEMA_FLOOR_SCRIPT in str(s.get("run", "")), "running the floor check")
+        self.assertEqual(steps[check].get("if"), condition)
+        self.assertNotIn("continue-on-error", steps[check], "a guard that may fail open is not a guard")
+        token_ref = str(steps[check].get("env", {}).get("GH_TOKEN", ""))
+        match = re.fullmatch(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.token\s*\}\}", token_ref)
+        self.assertIsNotNone(match, f"GH_TOKEN must come from an App token step, not {token_ref!r}")
+        token = _step_index(steps, lambda s: s.get("id") == match.group(1), f"with id {match.group(1)}")
+        self.assertLess(token, check)
+        self.assertTrue(str(steps[token].get("uses", "")).startswith(APP_TOKEN_ACTION))
+        self.assertEqual(steps[token].get("if"), condition)
+        granted = {k: str(v) for k, v in steps[token]["with"].items() if k.startswith("permission-")}
+        self.assertEqual(granted, {"permission-contents": "read"})
+        self.assertEqual(steps[token]["with"]["owner"], "${{ vars.CORE_OWNER }}")
+        self.assertEqual(steps[token]["with"]["repositories"], "${{ vars.CORE_REPO }}")
+        self.assertLess(check, before, "the floor check must run before anything is deployed")
+        return steps[check]
+
+    def test_210_refuses_a_rollback_below_a_floor_before_the_plan(self):
+        workflow = self.load(DEPLOY_WORKFLOW)
+        steps = workflow["jobs"]["policy-gates"]["steps"]
+        resolved = _step_index(
+            steps, lambda s: s.get("name") == RollbackDecisionPathTests.POLICY_STEP, "resolving the images"
+        )
+        # The policy-gates job has no plan; the plan job `needs` it, so a
+        # refusal here means no plan runs. Before its own `terraform init` too.
+        self.assertEqual(workflow["jobs"]["plan"]["needs"], "policy-gates")
+        init = _step_index(steps, lambda s: s.get("name") == "Terraform init", "named Terraform init")
+        check = self.assert_floor_checked(steps, init, "inputs.deploy_mode == 'rollback'")
+        self.assertLess(resolved, steps.index(check), "the check must read the settled EFFECTIVE_* references")
+        for role in ("api", "web", "migrator"):
+            self.assertIn(f'{role} "$EFFECTIVE_{role.upper()}_IMAGE"', check["run"])
+
+    def test_220_refuses_an_image_below_a_floor_before_redeploying(self):
+        steps = self.load("220-fast-redeploy.yml")["jobs"]["refresh"]["steps"]
+        first_update = _step_index(
+            steps, lambda s: "az containerapp update" in str(s.get("run", "")), "updating a Container App"
+        )
+        check = self.assert_floor_checked(steps, first_update, None)
+        for role in ("api", "web"):
+            self.assertIn(f'ARGS+=({role} "$INPUT_{role.upper()}_IMAGE")', check["run"])
 
 
 if __name__ == "__main__":
