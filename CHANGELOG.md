@@ -31,6 +31,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself), so the only effect is a slightly longer pull on `210` and `220`.
   `CNA_DRAWIO_MCP_URL` is a separate, free-text setting (the setup script
   points it at the appliance's own `/api/drawio-mcp`) and is not covered here.
+- **The dev Foundry `-aif2` workaround cannot come back as code
+  ([#28](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/28),
+  AZURE T-106).** The Terraform half of T-106 was already done: since the client
+  deployment hardening, both workload roots derive the greenfield account name
+  as `<prefix>-aif` and take an existing installation's name, historical suffix
+  included, from the `FOUNDRY_ACCOUNT_NAME` repository variable, and
+  `azure_openai_endpoint` follows that name. The last two Terraform mentions of
+  `-aif2` were comments in `environments/dev/workload/main.tf` and
+  `modules/ai/main.tf`; they now describe the history without naming live state.
+  `test_workload_root_parity.py` asserts that both roots keep the `-aif` default
+  and that no `.tf` file pins an `-aif<digit>` name. Reverting dev itself is a
+  live step on #28 — purge the soft-deleted `cna-dev-eus2-aif`, then set the dev
+  `FOUNDRY_ACCOUNT_NAME` — and is not done here.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
