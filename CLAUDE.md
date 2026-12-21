@@ -221,7 +221,7 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   draft PR;
   humans merge. Shared files are edited once and copied byte-identically; the
   delivery step diffs the sibling's hunks.
-  `scripts/ci/sibling_shared_files.py` names the eleven such files and the
+  `scripts/ci/sibling_shared_files.py` names the thirteen such files and the
   digest each must hash to, and `300-validate` gates it (AZURE #124) — so
   editing one without knowing it was shared is a red check rather than
   nothing. That guard is offline and proves only that **this** copy is
