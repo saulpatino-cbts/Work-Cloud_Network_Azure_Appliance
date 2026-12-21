@@ -86,6 +86,7 @@ the two copies agree.
 """
 
 from dataclasses import dataclass
+import http.client
 import json
 import os
 import re
@@ -263,8 +264,14 @@ class GitHubCoreHistory:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             raise CannotVerify("GitHub answered HTTP %s for %s" % (error.code, path)) from None
-        except (urllib.error.URLError, OSError, ValueError) as error:
-            raise CannotVerify("could not read %s from GitHub: %s" % (path, error)) from None
+        # http.client.HTTPException covers a body cut short (IncompleteRead)
+        # and a malformed response, neither of which is an OSError; ValueError
+        # covers bytes that are not UTF-8 (UnicodeDecodeError) and text that is
+        # not JSON. Each is an answer that cannot be read, so it is refused.
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
+            raise CannotVerify(
+                "could not read %s from GitHub: %s: %s" % (path, type(error).__name__, error)
+            ) from None
         if not isinstance(body, dict):
             raise CannotVerify("GitHub returned something other than an object for %s" % path)
         return body
@@ -276,7 +283,9 @@ class GitHubCoreHistory:
             % (urllib.parse.quote(floor_commit, safe=""), urllib.parse.quote(commit, safe=""))
         )
         status = body.get("status")
-        if status not in COMPARE_STATUS:
+        # Type first: a non-string status (a list, an object) is unhashable or
+        # simply not an answer, and must refuse rather than raise TypeError.
+        if not isinstance(status, str) or status not in COMPARE_STATUS:
             raise CannotVerify(
                 "GitHub's comparison of %s with %s returned status %r" % (floor_commit[:7], commit[:7], status)
             )
@@ -375,21 +384,41 @@ def summary(lines, environ):
         handle.write("\n".join(lines) + "\n")
 
 
+def unexpected_refusals(references, floors, error):
+    """Refusals for an error nobody anticipated; never raises itself."""
+    reason = "the check failed unexpectedly (%s: %s)" % (type(error).__name__, error)
+    try:
+        refusals = [
+            cannot_verify_message(reference, floor, reason) for reference in references for floor in floors
+        ]
+    except Exception:  # the floor data itself may be what is broken
+        refusals = []
+    return refusals or [
+        "Deploy refused: cannot verify any image against the irreversible migration floors: %s. "
+        "An order that cannot be verified is refused, not passed." % reason
+    ]
+
+
 def main(argv=None, environ=None, history_factory=GitHubCoreHistory, floors=MIGRATION_FLOORS):
     argv = sys.argv[1:] if argv is None else argv
     environ = os.environ if environ is None else environ
     try:
-        history = history_factory(
-            environ.get("CORE_OWNER", ""),
-            environ.get("CORE_REPO", ""),
-            environ.get("GH_TOKEN", ""),
-        )
-    except CannotVerify as reason:
-        refusals = [cannot_verify_message(reference, floor, reason) for reference in argv for floor in floors]
-        refusals = refusals or ["cannot verify any image: %s" % reason]
-        verified = []
-    else:
-        refusals, verified = check(list(argv), floors, history)
+        try:
+            history = history_factory(
+                environ.get("CORE_OWNER", ""),
+                environ.get("CORE_REPO", ""),
+                environ.get("GH_TOKEN", ""),
+            )
+        except CannotVerify as reason:
+            refusals = [cannot_verify_message(reference, floor, reason) for reference in argv for floor in floors]
+            refusals = refusals or ["cannot verify any image: %s" % reason]
+            verified = []
+        else:
+            refusals, verified = check(list(argv), floors, history)
+    except Exception as error:
+        # A traceback must never be the only signal: anything unanticipated
+        # becomes the same annotated, summarised refusal as a known failure.
+        refusals, verified = unexpected_refusals(list(argv), floors, error), []
 
     if refusals:
         for refusal in refusals:

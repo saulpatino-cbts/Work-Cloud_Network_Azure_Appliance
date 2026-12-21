@@ -7,6 +7,7 @@ Cloud-neutral, like the script it tests, and meant to be the same bytes in the
 sibling appliance (AWS #168 / AZURE #127).
 """
 
+import http.client
 import io
 import json
 from pathlib import Path
@@ -169,6 +170,13 @@ class Response(io.BytesIO):
         return False
 
 
+class TruncatedResponse(Response):
+    """A response whose body ends early, as http.client reports it."""
+
+    def read(self, *args):
+        raise http.client.IncompleteRead(b'{"status": "ah', 40)
+
+
 class GitHubCoreHistoryTests(unittest.TestCase):
     def client(self, answers):
         self.requests = []
@@ -179,6 +187,8 @@ class GitHubCoreHistoryTests(unittest.TestCase):
                 if fragment in request.full_url:
                     if isinstance(answer, Exception):
                         raise answer
+                    if isinstance(answer, Response):
+                        return answer
                     return Response(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
             raise urllib.error.URLError("no fake answer for %s" % request.full_url)
 
@@ -242,6 +252,15 @@ class GitHubCoreHistoryTests(unittest.TestCase):
                 "/compare/": urllib.error.HTTPError("u", 422, "Unprocessable", {}, None)
             },
             "network error": {"/compare/": urllib.error.URLError("down")},
+            "truncated body": {"/compare/": TruncatedResponse()},
+            "protocol error": {"/compare/": http.client.BadStatusLine("garbage")},
+            "not utf-8": {"/compare/": b"\xff\xfe\x00"},
+            "top level a string": {"/compare/": "ahead"},
+            "top level null": {"/compare/": None},
+            "status a list": {"/compare/": {"status": []}},
+            "status an object": {"/compare/": {"status": {"ahead": True}}},
+            "status a number": {"/compare/": {"status": 1}},
+            "status a boolean": {"/compare/": {"status": True}},
         }
         for name, answers in cases.items():
             with self.subTest(case=name):
@@ -262,23 +281,25 @@ class GitHubCoreHistoryTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, argv, environ, fake=None):
+    def run_main(self, argv, environ, fake=None, factory=None, floors=floor_check.MIGRATION_FLOORS):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
         summary_path = Path(directory) / "summary.md"
         environ = {**environ, "GITHUB_STEP_SUMMARY": str(summary_path)}
 
-        def factory(owner, repo, token):
+        def default_factory(owner, repo, token):
             # Build the real client first so its configuration checks run.
             floor_check.GitHubCoreHistory(owner, repo, token)
             return fake or history()
+
+        chosen = factory or default_factory
 
         stderr = io.StringIO()
         stdout = io.StringIO()
         real_err, real_out = sys.stderr, sys.stdout
         sys.stderr, sys.stdout = stderr, stdout
         try:
-            code = floor_check.main(argv, environ, history_factory=factory)
+            code = floor_check.main(argv, environ, history_factory=chosen, floors=floors)
         finally:
             sys.stderr, sys.stdout = real_err, real_out
         text = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
@@ -310,6 +331,47 @@ class MainTests(unittest.TestCase):
                 code, stderr, _ = self.run_main(release(AFTER), environ)
                 self.assertEqual(code, 1)
                 self.assertIn("cannot verify", stderr)
+
+    def test_a_truncated_github_body_is_the_migration_refusal_not_a_traceback(self):
+        def opener(request, timeout):
+            return TruncatedResponse()
+
+        def factory(owner, repo, token):
+            return floor_check.GitHubCoreHistory(owner, repo, token, opener=opener)
+
+        code, stderr, summary_text = self.run_main(
+            release(AFTER), self.good_env, factory=factory
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("IncompleteRead", stderr)
+        self.assertIn("20261213000017_audit_event_and_drop_oauth_tokens", stderr)
+        self.assertIn(CONSEQUENCE, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
+
+    def test_any_unexpected_error_is_still_an_annotated_refusal(self):
+        class Exploding:
+            def relation(self, floor, commit):
+                raise TypeError("unhashable type: 'list'")
+
+        code, stderr, summary_text = self.run_main(release(AFTER), self.good_env, fake=Exploding())
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Deploy refused", stderr)
+        self.assertIn("TypeError", stderr)
+        self.assertIn(CONSEQUENCE, stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
+
+    def test_an_unexpected_error_with_broken_floor_data_still_refuses(self):
+        def factory(owner, repo, token):
+            raise RuntimeError("boom")
+
+        code, stderr, _ = self.run_main(
+            release(AFTER), self.good_env, factory=factory, floors=[object()]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("::error::Deploy refused", stderr)
+        self.assertIn("RuntimeError", stderr)
 
     def test_a_line_break_in_a_reference_cannot_start_another_command(self):
         code, stderr, _ = self.run_main(
