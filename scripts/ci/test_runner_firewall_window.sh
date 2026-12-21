@@ -13,7 +13,7 @@ case "$*" in
   "keyvault list"*) cat "$MOCK_DIR/vaults" ;;
   "storage account list"*) cat "$MOCK_DIR/storage" ;;
   "cognitiveservices account list"*) cat "$MOCK_DIR/accounts" ;;
-  "cognitiveservices account show"*) printf '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-cna-dev-eus2/providers/Microsoft.CognitiveServices/accounts/cna-dev-eus2-aif2' ;;
+  "cognitiveservices account show"*) printf '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-cna-dev-eus2/providers/Microsoft.CognitiveServices/accounts/cna-dev-eus2-aif' ;;
   "rest --method get"*) cat "$MOCK_DIR/projects" ;;
   "keyvault network-rule remove"*|"storage account network-rule remove"*)
     n=$(cat "$MOCK_DIR/attempts"); echo "$((n+1))" > "$MOCK_DIR/attempts"
@@ -35,7 +35,7 @@ reset() {
   printf '[{"id":"/storage","name":"clientstorage","tags":{"CnaRunnerIp":"192.0.2.10","ManagedBy":"terraform"}}]' > "$TMP/storage"
   printf '["192.0.2.10","198.51.100.8"]' > "$TMP/rules"
   printf '[]' > "$TMP/accounts"
-  printf '{"value":[{"name":"client-existing-project","id":"/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-cna-dev-eus2/providers/Microsoft.CognitiveServices/accounts/cna-dev-eus2-aif2/projects/client-existing-project"}]}' > "$TMP/projects"
+  printf '{"value":[{"name":"client-existing-project","id":"/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-cna-dev-eus2/providers/Microsoft.CognitiveServices/accounts/cna-dev-eus2-aif/projects/client-existing-project"}]}' > "$TMP/projects"
   echo 0 > "$TMP/attempts"
   : > "$TMP/calls"
   : > "$TMP/env"
@@ -72,16 +72,16 @@ grep -Fxq 'TF_VAR_deploy_runner_ip=192.0.2.10' "$TMP/env"
 [[ "$(grep -c 'operation Delete' "$TMP/calls")" == 2 ]]
 [[ "$(grep -c 'operation Merge' "$TMP/calls")" == 2 ]]
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
 reject bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 absent 'operation Merge' "$TMP/calls"
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
-TF_VAR_foundry_account_name=cna-dev-eus2-aif2 TF_VAR_foundry_project_name=client-existing-project \
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
+TF_VAR_foundry_account_name=cna-dev-eus2-aif TF_VAR_foundry_project_name=client-existing-project \
   bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
-reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif TF_VAR_foundry_project_name=client-existing-project \
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
+reject env TF_VAR_foundry_account_name=cna-dev-eus2-missing TF_VAR_foundry_project_name=client-existing-project \
   bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 reset
 printf '[{"id":"/vault","name":"cna-dev-eus2-kv","tags":{}}]' > "$TMP/vaults"
@@ -100,18 +100,18 @@ printf '[]' > "$TMP/storage"
 reject bash "$ROOT/scripts/ci/runner_firewall_window.sh" cleanup
 absent 'network-rule remove' "$TMP/calls"
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
-reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif2 TF_VAR_foundry_project_name=wrong-project \
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
+reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif TF_VAR_foundry_project_name=wrong-project \
   bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
 printf '{"value":[]}' > "$TMP/projects"
-reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif2 TF_VAR_foundry_project_name=client-existing-project \
+reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif TF_VAR_foundry_project_name=client-existing-project \
   bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 reset
-printf '["cna-dev-eus2-aif2"]' > "$TMP/accounts"
+printf '["cna-dev-eus2-aif"]' > "$TMP/accounts"
 printf '{"value":[{"name":"client-existing-project","id":"/wrong-parent/projects/client-existing-project"}]}' > "$TMP/projects"
-reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif2 TF_VAR_foundry_project_name=client-existing-project \
+reject env TF_VAR_foundry_account_name=cna-dev-eus2-aif TF_VAR_foundry_project_name=client-existing-project \
   bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare
 reset
 RUNNER_STORAGE_ACCOUNT=clientstorage bash "$ROOT/scripts/ci/runner_firewall_window.sh" prepare

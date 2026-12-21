@@ -1,5 +1,6 @@
 """Offline tests of the workflow shell bodies and their safety assertions."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -775,7 +776,13 @@ class WorkflowRegressionTests(unittest.TestCase):
         body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
         function = "check_secret() {" + body + "\n}\n"
         with tempfile.TemporaryDirectory() as directory:
-            for value, expected in (("synthetic<test>only", 0), ("PLACEHOLDER", 1), ("", 1)):
+            for value, expected in (
+                ("synthetic<test>only", 0),
+                ("PLACEHOLDER", 1),
+                ("", 1),
+                ("Change_Me-later", 1),
+                ("your-secret", 1),
+            ):
                 with self.subTest(value=value):
                     result = subprocess.run(
                         [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
@@ -785,6 +792,49 @@ class WorkflowRegressionTests(unittest.TestCase):
                         env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
+            # Issue #147: an optional secret may be unset, but never a placeholder.
+            for value, expected in (("", 0), ("replace-me", 1)):
+                with self.subTest(optional=value):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE" "optional use"; exit "$FAILED"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_preflight_runtime_secrets_use_the_shared_rules(self):
+        # Issue #147: 100 must judge the three runtime secrets by the same
+        # helper validate_client_config.sh (210) uses, not a private copy.
+        require_bash(self)
+        workflow = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
+        function = "check_secret() {" + body + "\n}\n"
+        self.assertIn("source scripts/ci/runtime_secret_rules.sh", workflow)
+        helper = ROOT / "scripts" / "ci" / "runtime_secret_rules.sh"
+        good_key = "A" * 43 + "="
+        with tempfile.TemporaryDirectory() as directory:
+            for name, value, expected in (
+                ("CNA_NEXTAUTH_SECRET", "s" * 31, 1),
+                ("CNA_NEXTAUTH_SECRET", "s" * 32, 0),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "short1A", 1),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "alllowercaseletters", 1),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "Aa1" + "x" * 10, 0),
+                ("CNA_CREDENTIAL_ENCRYPTION_KEY", "A" * 44, 1),
+                ("CNA_CREDENTIAL_ENCRYPTION_KEY", good_key, 0),
+            ):
+                with self.subTest(name=name, value=value):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", f'source "{helper.as_posix()}"; ' + function
+                         + f'FAILED=0; V_{name}="$FIXTURE"; check_secret {name} "$FIXTURE"; exit "$FAILED"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertNotIn(value, result.stdout + result.stderr)
 
     def test_workflow_files_have_no_duplicate_keys(self):
         # GitHub rejects a workflow whose mapping repeats a key: the whole file is
@@ -994,12 +1044,15 @@ class WorkflowRegressionTests(unittest.TestCase):
             sorted(checked),
             [
                 "100-validate-prereqs.yml:validate",
+                "210-deploy.yml:policy-gates",
+                "220-fast-redeploy.yml:refresh",
                 "230-image-update.yml:detect",
             ],
-            "exactly these two jobs trust the core variables today. 320-publish-portal "
+            "exactly these four jobs trust the core variables today; 210 and 220 "
+            "joined for the rollback schema floor (AZURE #127). 320-publish-portal "
             "has no upstream-source guard at all (the separate ARCH-11 gap); when it "
             "gets one it must call the shared script and join this list, not grow a "
-            "third inline copy",
+            "another inline copy",
         )
 
     def test_the_shared_guard_rejects_every_illegal_core_repo(self):
@@ -1989,6 +2042,27 @@ class CosignPinInventoryTests(unittest.TestCase):
             1,
             f"this repository's workflows verify with different cosign releases: {self._pins()}",
         )
+
+    def test_the_pins_can_verify_a_signed_role_annotation(self):
+        """AZURE #86: cosign below v3.0.3 mishandles annotations in the new bundle format."""
+        for name, version in self._pins().items():
+            parts = tuple(int(part) for part in re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version).groups())
+            self.assertGreaterEqual(parts, (3, 0, 3), f"{name} pins cosign {version}, below v3.0.3")
+
+    def test_every_verification_site_reads_the_role_requirement_from_the_variable(self):
+        """AZURE #86: the signed-role requirement is the repository variable, nowhere else.
+
+        A literal `true` in one workflow would make every pre-core-#207 digest
+        undeployable there -- rollback included -- while the other sites still
+        accepted it; a literal `false` would quietly ignore the variable.
+        """
+        for name in self.PINNED_WORKFLOWS:
+            document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            self.assertEqual(
+                (document.get("env") or {}).get("REQUIRE_SIGNED_IMAGE_ROLE"),
+                "${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}",
+                f"{name} must pass REQUIRE_SIGNED_IMAGE_ROLE from the repository variable at workflow level",
+            )
 
     def test_claude_md_states_the_real_count_and_names_the_files(self):
         contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -5702,6 +5776,242 @@ exit 0
         result, _, _ = self.quiet([], fail=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("No other state-consuming run", result.stdout)
+
+
+#: AZURE #132 / AWS #171. The approval-gate digest algorithm is duplicated in
+#: the AWS appliance, and the two copies are not whole-file identical (each
+#: docstring argues from its own inputs), so `sibling_shared_files.py` cannot
+#: hold it. What both copies must agree on is behaviour, so the guard pins
+#: behaviour: a corpus of plans and the digest each must produce.
+FINGERPRINT_VECTORS = Path(__file__).resolve().parent / "plan_fingerprint_vectors.json"
+#: The revisions whose two copies were both run over the corpus and agreed.
+#: Provenance for a reviewer, not something this test can re-check offline.
+FINGERPRINT_VECTORS_AGREED_AT = {
+    "Work-Cloud_Network_Azure_Appliance": "3441e7e",
+    "Work-Cloud_Network_AWS_Appliance": "56a4f8f",
+}
+FINGERPRINT_SENTINEL = "raises:SentinelCollision"
+
+#: (description, source text, replacement). Each is a real way the algorithm
+#: could drift, and the corpus must notice every one of them; otherwise it is a
+#: corpus that agrees with anything. Each `source text` must occur exactly once
+#: in plan_fingerprint.py, so an edit there that moves one fails loudly here.
+FINGERPRINT_MUTATIONS = (
+    ("substring threshold raised", "\nMIN_NEUTRALISED_LENGTH = 7\n", "\nMIN_NEUTRALISED_LENGTH = 8\n"),
+    ("substring threshold lowered", "\nMIN_NEUTRALISED_LENGTH = 7\n", "\nMIN_NEUTRALISED_LENGTH = 6\n"),
+    ("token format changed", 'return f"<neutralised:{name}>"', 'return f"<folded:{name}>"'),
+    (
+        "deposed value no longer hashed",
+        "record = {field: entry.get(field) for field in RESOURCE_FIELDS}",
+        'record = {field: None if field == "deposed" else entry.get(field)'
+        " for field in RESOURCE_FIELDS}",
+    ),
+    ("import target no longer hashed", '    "importing",\n', ""),
+    (
+        "no-op resources hashed",
+        'if list(change.get("actions") or []) == ["no-op"]:\n            continue',
+        "pass",
+    ),
+    (
+        "no-op outputs hashed",
+        'if list(change.get("actions") or []) != ["no-op"]',
+        "",
+    ),
+    (
+        "replacement order ignored",
+        "replacements.sort(key=lambda pair: len(pair[0]), reverse=True)",
+        "replacements.sort(key=lambda pair: len(pair[0]))",
+    ),
+    (
+        "mapping keys rewritten",
+        "return {key: _substitute(item, replacements) for key, item in node.items()}",
+        "return {_substitute(key, replacements): _substitute(item, replacements)"
+        " for key, item in node.items()}",
+    ),
+    (
+        "sentinel keys not checked",
+        "_contains_token(key, tokens) or _contains_token(item, tokens)",
+        "_contains_token(item, tokens)",
+    ),
+    (
+        "sentinel refusal removed",
+        "    if _contains_token(change_set, tokens):\n        raise",
+        "    if False:\n        raise",
+    ),
+    ("non-ASCII escaped", "ensure_ascii=False", "ensure_ascii=True"),
+    ("variables not hashed", '"variables": plan.get("variables") or {},', '"variables": {},'),
+    ("graph order hashed", "resources.sort(key=", "sorted(resources, key="),
+)
+
+
+def _fingerprint_vectors():
+    return json.loads(FINGERPRINT_VECTORS.read_text(encoding="utf-8"))["vectors"]
+
+
+def _fingerprint_outcome(module, vector, any_error=False):
+    try:
+        return module.fingerprint(vector["plan"], vector["names"]).replace("-", "")
+    except module.SentinelCollision:
+        return FINGERPRINT_SENTINEL
+    except Exception as error:
+        # Only a mutant may crash: a crash is a different outcome, so drift.
+        if not any_error:
+            raise
+        return "raises:%s" % type(error).__name__
+
+
+class PlanFingerprintVectorTests(unittest.TestCase):
+    """The approval-gate digest still computes the agreed values (AZURE #132).
+
+    Proves: this repository's `plan_fingerprint.fingerprint` produces, for
+    every plan in `plan_fingerprint_vectors.json`, the digest both appliances'
+    copies produced when the corpus was recorded -- and that the corpus is
+    sharp enough to notice each drift in `FINGERPRINT_MUTATIONS`.
+
+    Does NOT prove: that the AWS copy still agrees today (nothing offline can
+    read it; that copy needs the same file and test), agreement on plans
+    outside the corpus, or anything about `main()`, the summary table or the
+    docstrings, which differ between the appliances by design.
+    """
+
+    def test_every_vector_produces_its_recorded_outcome(self):
+        module = _plan_fingerprint_module()
+        for vector in _fingerprint_vectors():
+            with self.subTest(vector=vector["id"]):
+                self.assertEqual(
+                    _fingerprint_outcome(module, vector),
+                    vector["expect"].replace("-", ""),
+                    "the approval-gate digest changed for %r. That is a change "
+                    "to an algorithm the AWS appliance duplicates: change both "
+                    "copies and both vector files together, never re-record "
+                    "one side (AZURE #132)." % vector["id"],
+                )
+
+    def test_the_corpus_states_its_equivalences_and_nothing_else_collides(self):
+        vectors = {vector["id"]: vector for vector in _fingerprint_vectors()}
+        self.assertEqual(len(vectors), len(_fingerprint_vectors()), "duplicate vector id")
+        outcomes = {}
+        for vector_id, vector in vectors.items():
+            if "same_as" in vector:
+                self.assertEqual(vector["expect"], vectors[vector["same_as"]]["expect"])
+            elif vector["expect"] != FINGERPRINT_SENTINEL:
+                self.assertNotIn(vector["expect"], outcomes, (vector_id, outcomes))
+                outcomes[vector["expect"]] = vector_id
+        self.assertTrue(any(v["expect"] == FINGERPRINT_SENTINEL for v in vectors.values()))
+        self.assertTrue(any(v["names"] for v in vectors.values()))
+
+    def test_the_corpus_notices_every_listed_drift(self):
+        source = (ROOT / BINDING_FINGERPRINT_SCRIPT).read_text(encoding="utf-8")
+        source = source.replace("\r\n", "\n")
+        vectors = _fingerprint_vectors()
+        with tempfile.TemporaryDirectory() as scratch:
+            for index, (label, original, replacement) in enumerate(FINGERPRINT_MUTATIONS):
+                with self.subTest(mutation=label):
+                    self.assertEqual(source.count(original), 1, original)
+                    mutant = Path(scratch) / ("plan_fingerprint_mutant_%d.py" % index)
+                    mutant.write_text(source.replace(original, replacement), encoding="utf-8")
+                    spec = importlib.util.spec_from_file_location(mutant.stem, mutant)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    caught = {}
+                    for vector in vectors:
+                        outcome = _fingerprint_outcome(module, vector, any_error=True)
+                        if outcome != vector["expect"].replace("-", ""):
+                            caught[vector["id"]] = outcome
+                    self.assertTrue(caught, "no vector notices: %s" % label)
+                    # A mutant that only crashes proves the crash, not the corpus.
+                    self.assertTrue(
+                        any(
+                            outcome.startswith("sha256:") or outcome == FINGERPRINT_SENTINEL
+                            for outcome in caught.values()
+                        ),
+                        "%s is noticed only by crashing: %s" % (label, caught),
+                    )
+
+
+# ---------------------------------------------------------------------------
+# Rollback schema floor (AZURE #127, CORE #166). Core migration 20261213000017
+# dropped three Account columns, so every image built before core cf4d389
+# fails every sign-in. scripts/ci/check_rollback_schema_floor.py refuses such
+# an image; these tests pin that every image-deploying route (210 in both
+# modes, 220) still runs it,
+# before anything is deployed, with a token that can only read the core.
+# The script's own behaviour is tested by test_check_rollback_schema_floor.py.
+# ---------------------------------------------------------------------------
+SCHEMA_FLOOR_SCRIPT = "scripts/ci/check_rollback_schema_floor.py"
+
+
+def _step_index(steps, predicate, what):
+    for index, step in enumerate(steps):
+        if predicate(step):
+            return index
+    raise AssertionError(f"no step {what}")
+
+
+class RollbackSchemaFloorWiringTests(unittest.TestCase):
+    def load(self, name):
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    def assert_floor_checked(self, steps, before, condition):
+        """The check runs, under `condition`, with a core-scoped read-only token, before step `before`."""
+        check = _step_index(steps, lambda s: SCHEMA_FLOOR_SCRIPT in str(s.get("run", "")), "running the floor check")
+        self.assertEqual(steps[check].get("if"), condition)
+        self.assertNotIn("continue-on-error", steps[check], "a guard that may fail open is not a guard")
+        token_ref = str(steps[check].get("env", {}).get("GH_TOKEN", ""))
+        match = re.fullmatch(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.token\s*\}\}", token_ref)
+        self.assertIsNotNone(match, f"GH_TOKEN must come from an App token step, not {token_ref!r}")
+        token = _step_index(steps, lambda s: s.get("id") == match.group(1), f"with id {match.group(1)}")
+        self.assertLess(token, check)
+        self.assertTrue(str(steps[token].get("uses", "")).startswith(APP_TOKEN_ACTION))
+        self.assertEqual(steps[token].get("if"), condition)
+        granted = {k: str(v) for k, v in steps[token]["with"].items() if k.startswith("permission-")}
+        self.assertEqual(granted, {"permission-contents": "read"})
+        self.assertEqual(steps[token]["with"]["owner"], "${{ vars.CORE_OWNER }}")
+        self.assertEqual(steps[token]["with"]["repositories"], "${{ vars.CORE_REPO }}")
+        self.assertLess(check, before, "the floor check must run before anything is deployed")
+        return steps[check]
+
+    def test_210_refuses_an_image_below_a_floor_in_every_mode_before_the_plan(self):
+        workflow = self.load(DEPLOY_WORKFLOW)
+        steps = workflow["jobs"]["policy-gates"]["steps"]
+        resolved = _step_index(
+            steps, lambda s: s.get("name") == RollbackDecisionPathTests.POLICY_STEP, "resolving the images"
+        )
+        # The policy-gates job has no plan; the plan job `needs` it, so a
+        # refusal here means no plan runs. Before its own `terraform init` too.
+        self.assertEqual(workflow["jobs"]["plan"]["needs"], "policy-gates")
+        init = _step_index(steps, lambda s: s.get("name") == "Terraform init", "named Terraform init")
+        # No condition at all: a release with a hand-typed pre-floor reference
+        # breaks sign-in exactly as a rollback does (review of AZURE #127).
+        check = self.assert_floor_checked(steps, init, None)
+        self.assertLess(resolved, steps.index(check), "the check must read the settled EFFECTIVE_* references")
+        # The script takes bare references and reads each role from the tag
+        # (AWS #168 contract, shared bytes); a leading role word would be read
+        # as a reference and refuse every deploy.
+        for role in ("api", "web", "migrator"):
+            self.assertIn(f'"$EFFECTIVE_{role.upper()}_IMAGE"', check["run"])
+            self.assertNotRegex(check["run"], rf'\b{role}\s+"\$EFFECTIVE_')
+        # Everything the check depends on must run in every mode as well.
+        python = _step_index(
+            steps, lambda s: str(s.get("uses", "")).startswith("actions/setup-python@"), "setting up Python"
+        )
+        guard = _step_index(
+            steps,
+            lambda s: "validate_core_source.sh" in str(s.get("run", "")) and steps.index(s) < steps.index(check),
+            "running the core source guard before the check",
+        )
+        for index in (python, guard):
+            self.assertLess(index, steps.index(check))
+            self.assertNotIn("deploy_mode", str(steps[index].get("if", "")), steps[index].get("name"))
+
+    def test_220_refuses_an_image_below_a_floor_before_redeploying(self):
+        steps = self.load("220-fast-redeploy.yml")["jobs"]["refresh"]["steps"]
+        first_update = _step_index(
+            steps, lambda s: "az containerapp update" in str(s.get("run", "")), "updating a Container App"
+        )
+        check = self.assert_floor_checked(steps, first_update, None)
+        for role in ("api", "web"):
+            self.assertIn(f'ARGS+=("$INPUT_{role.upper()}_IMAGE")', check["run"])
 
 
 if __name__ == "__main__":

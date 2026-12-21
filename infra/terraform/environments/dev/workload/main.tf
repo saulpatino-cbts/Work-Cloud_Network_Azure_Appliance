@@ -229,9 +229,12 @@ module "ai" {
   foundry_account_name = local.foundry_account_name
   foundry_project_name = local.foundry_project_name
 
-  # The gpt-chat-latest deployment was portal-created on the old -aif account
-  # and vanished with the -aif2 name bump, leaving the account with zero model
+  # The gpt-chat-latest deployment was once portal-created only, and vanished
+  # when dev's account had to be recreated under a new name while the old one
+  # sat soft-deleted (AZURE #28), leaving the account with zero model
   # deployments (every AI call 404s/503s). Declared here so redeploys keep it.
+  # An existing account's name comes from FOUNDRY_ACCOUNT_NAME; empty derives
+  # <prefix>-aif for a greenfield install. Never a literal here.
   chat_deployment_enabled  = true
   chat_deployment_name     = var.azure_openai_deployment
   chat_deployment_sku_name = var.foundry_chat_deployment_sku

@@ -105,12 +105,14 @@ REQUIRED_GUARDS = (
     "test_prereq_role_checks.py",
     "test_least_privilege_rbac.py",
     "test_workload_root_parity.py",
+    "test_runtime_secret_parity.py",
     "test_workflow_regressions.py",
     "test_sibling_shared_files.py",
     "test_terraform_toolchain_pin_mutations.py",
     "test_verify_image_signature.sh",
     "test_validate_client_config.sh",
     "test_runner_firewall_window.sh",
+    "test_bootstrap_preflight.sh",
 )
 
 #: Each phrase is one fact the "How the appliance is reached" section has to

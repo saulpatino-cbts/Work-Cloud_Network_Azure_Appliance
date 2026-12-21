@@ -519,6 +519,15 @@ resource "azurerm_cdn_frontdoor_rule" "strip_viewer_client_ip_headers" {
 }
 
 resource "azurerm_cdn_frontdoor_route" "web" {
+  # AZURE #125 / core #260: the 30-day delivery portal link is
+  # `/api/portal/<token>` on the web tier, which answers 302 to a 300-second
+  # storage SAS with `Cache-Control: private, no-store`. It reaches the web
+  # origin through this "/*" route; do not add a narrower route, a `cache`
+  # block, a caching override or a Cache-Control rewrite -- a cached 302 hands
+  # one client another client's credential and outlives revocation.
+  # scripts/ci/test_frontdoor_portal_route_no_cache.py enforces this. The
+  # token is in the URL path, so Front Door access logs (FrontDoorAccessLog,
+  # requestUri) record it; see #125 for that residual risk.
   name                          = local.frontdoor_route_name
   cdn_frontdoor_endpoint_id     = azurerm_cdn_frontdoor_endpoint.platform.id
   cdn_frontdoor_origin_group_id = azurerm_cdn_frontdoor_origin_group.web.id

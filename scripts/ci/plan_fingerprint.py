@@ -91,9 +91,13 @@ below refuses; that refusal is ported back here by AZURE #130. The two files
 are still NOT byte-identical -- each docstring argues from its own appliance's
 inputs -- so neither repository should pretend they are, and neither lists this
 file in `scripts/ci/sibling_shared_files.py`, which works on whole files and
-deliberately holds eleven. A security-critical algorithm therefore lives in two
-repositories with no drift detection: changing it in one is a cross-repo
-notification, not a local edit.
+deliberately holds eleven. Changing the algorithm in one is a cross-repo
+notification, not a local edit. What detects drift is behavioural rather than
+textual (AZURE #132): `PlanFingerprintVectorTests` in
+`test_workflow_regressions.py` requires the digests recorded in
+`plan_fingerprint_vectors.json`, which both copies produced when they were
+recorded. It proves this copy still agrees with them; only the same file and
+test in the sibling can prove that copy does.
 
 Usage:
   terraform show -json tfplan | python3 plan_fingerprint.py

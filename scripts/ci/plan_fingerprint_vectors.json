@@ -1,0 +1,920 @@
+{
+  "about": [
+    "Golden vectors for scripts/ci/plan_fingerprint.py (AZURE #132, mirroring AWS #171).",
+    "Each vector is a plan document, the PLAN_NEUTRALISED_VARIABLES names, and the digest the approval gate must compute, or raises:SentinelCollision.",
+    "Digests are written in dash-separated groups of four for the same reason as scripts/ci/sibling_shared_files.py: an unbroken 64-character hex string is a detect-secrets finding.",
+    "Values are synthetic and cloud-neutral (terraform_data, job_value) so the identical file can serve both appliances.",
+    "Every expect value was produced by this repository's copy and by the AWS appliance's copy at the revisions named in the test, and the two agreed.",
+    "Changing an expect value is changing the approval-gate algorithm: it is a cross-repo change, never a local refresh."
+  ],
+  "vectors": [
+    {
+      "id": "create-one",
+      "why": "a single create, nothing folded out",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:1cf1-7bf5-e397-c72f-3f4d-c27a-55d9-fb48-1a44-9eaf-1bdb-741e-8b87-7716-0672-b0d1"
+    },
+    {
+      "id": "create-two-reordered",
+      "why": "the same two creates listed in the other order; must equal create-two",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.b",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "b",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.b"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          },
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:102f-f29f-7720-ad5c-823e-fada-0071-68cc-7182-d200-294b-de63-1029-493e-4d2a-bf80",
+      "same_as": "create-two"
+    },
+    {
+      "id": "create-two",
+      "why": "two creates in address order",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          },
+          {
+            "address": "terraform_data.b",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "b",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.b"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:102f-f29f-7720-ad5c-823e-fada-0071-68cc-7182-d200-294b-de63-1029-493e-4d2a-bf80"
+    },
+    {
+      "id": "noop-resource-and-output",
+      "why": "create-one plus a no-op resource and a no-op output; no-ops are excluded, so this must equal create-one",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          },
+          {
+            "address": "terraform_data.z",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "z",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "no-op"
+              ],
+              "before": null,
+              "after": {
+                "input": "unchanged"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {
+          "unchanged": {
+            "actions": [
+              "no-op"
+            ],
+            "before": "x",
+            "after": "x",
+            "after_unknown": false,
+            "before_sensitive": false,
+            "after_sensitive": false
+          }
+        }
+      },
+      "expect": "sha256:1cf1-7bf5-e397-c72f-3f4d-c27a-55d9-fb48-1a44-9eaf-1bdb-741e-8b87-7716-0672-b0d1",
+      "same_as": "create-one"
+    },
+    {
+      "id": "output-update",
+      "why": "a real output change is hashed",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {
+          "endpoint": {
+            "actions": [
+              "update"
+            ],
+            "before": "old",
+            "after": "new",
+            "after_unknown": false,
+            "before_sensitive": false,
+            "after_sensitive": false
+          }
+        }
+      },
+      "expect": "sha256:e501-1af4-57b0-aa41-9f07-25af-e9a5-4288-38e9-3a5b-9026-509f-f249-b968-6e57-c7f0"
+    },
+    {
+      "id": "deposed",
+      "why": "a replace leaves a deposed object at the same address; deposed is hashed and orders the pair",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "delete"
+              ],
+              "before": null,
+              "after": {},
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            },
+            "deposed": "00000001"
+          },
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:2ca9-abc0-27bd-21b9-6370-cbd9-eb4b-6a95-9ff8-70e9-8ec2-1a1e-cb9d-d1b8-63d4-536b"
+    },
+    {
+      "id": "importing",
+      "why": "an import target is part of the change",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "update"
+              ],
+              "before": {
+                "input": "x"
+              },
+              "after": {
+                "input": "y"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {},
+              "importing": {
+                "id": "existing-id"
+              }
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:ea99-94a9-f071-0c77-43aa-5c91-7037-87cf-ad3b-944a-dc44-1139-4f37-16a0-20b6-ecf3"
+    },
+    {
+      "id": "variable-value",
+      "why": "variable values are hashed (create-one with a different environment)",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "prod"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:dc6c-a364-64a7-8b73-6ea3-2e66-806e-539e-b8b4-317f-a213-417c-45cd-5f65-48b5-5b2f"
+    },
+    {
+      "id": "unicode",
+      "why": "non-ASCII is hashed as UTF-8, not escaped",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "café — über"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:2684-21ea-7459-1a45-0f6d-ed78-4008-5c4c-ca99-90a2-5a7d-8477-bdd9-694d-16f0-59cc"
+    },
+    {
+      "id": "fold-long-value",
+      "why": "a folded value of at least MIN_NEUTRALISED_LENGTH is replaced in its own entry and inside attribute strings",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0001"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "prefix/vector-only-job-value-0001/suffix"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:92e2-0c89-e478-0bf4-8800-502a-eb26-cba0-c88d-a8b3-33ac-2ae6-c369-d07c-c0fe-8430"
+    },
+    {
+      "id": "fold-long-value-other",
+      "why": "fold-long-value with a different folded value; must equal fold-long-value",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0002"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "prefix/vector-only-job-value-0002/suffix"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:92e2-0c89-e478-0bf4-8800-502a-eb26-cba0-c88d-a8b3-33ac-2ae6-c369-d07c-c0fe-8430",
+      "same_as": "fold-long-value"
+    },
+    {
+      "id": "fold-seven",
+      "why": "a folded value of exactly seven characters is substituted inside attributes",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "1.2.3.4"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "at 1.2.3.4 now"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:0c4a-1aaa-de0b-e156-ed81-cd46-0f63-bd20-f964-c5bb-35bf-d457-fc78-0b4d-ec87-ac11"
+    },
+    {
+      "id": "fold-six",
+      "why": "a folded value of six characters replaces only its own entry, never attribute strings",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "abcdef"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "at abcdef now"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:bcbe-cd34-14f4-feaf-f18a-cb03-7283-755d-58aa-c40d-db48-eb8e-39ad-a974-95ce-7949"
+    },
+    {
+      "id": "fold-absent-name",
+      "why": "a name the plan does not carry is still written as a token",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:1597-d261-c258-0cbf-ac40-b933-d258-9def-3e8d-19cb-9026-2b4a-9c60-a20f-32a2-8574"
+    },
+    {
+      "id": "fold-non-string",
+      "why": "a non-string value is folded in its own entry and sibling keys are discarded; must equal fold-absent-name, because folding is blind to presence, type and value",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": [
+              "x",
+              1
+            ],
+            "extra": true
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:1597-d261-c258-0cbf-ac40-b933-d258-9def-3e8d-19cb-9026-2b4a-9c60-a20f-32a2-8574",
+      "same_as": "fold-absent-name"
+    },
+    {
+      "id": "fold-nested-longest-first",
+      "why": "one folded value contains another; the longer is substituted first whatever the name order",
+      "names": [
+        "short_value",
+        "long_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "short_value": {
+            "value": "abcdefgh"
+          },
+          "long_value": {
+            "value": "abcdefgh-ijklmnop"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "abcdefgh-ijklmnop",
+                "list": [
+                  "abcdefgh"
+                ]
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:b5c3-719a-152e-0e0f-9747-d9fc-d901-bb8c-c437-09ad-45c7-401e-445e-5807-2e65-e6cc"
+    },
+    {
+      "id": "fold-key-untouched",
+      "why": "a folded value appearing as a mapping key is not rewritten",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0001"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "tags": {
+                  "vector-only-job-value-0001": "present"
+                }
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:85b7-1222-fd2f-98cd-9575-40ee-c9bb-f267-31af-ec67-24c1-3f9c-8933-2a2b-1270-50c7"
+    },
+    {
+      "id": "sentinel-in-value",
+      "why": "a planned value already carrying a token is refused",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0001"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "<neutralised:job_value>"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "raises:SentinelCollision"
+    },
+    {
+      "id": "sentinel-in-key",
+      "why": "a mapping key already carrying a token is refused",
+      "names": [
+        "job_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0001"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "tags": {
+                  "<neutralised:job_value>": "x"
+                }
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "raises:SentinelCollision"
+    },
+    {
+      "id": "sentinel-unfolded",
+      "why": "a token for a name that is not folded out is just a string",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "<neutralised:job_value>"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:e4c6-aace-63ec-3387-3054-26c0-21bc-c1c3-ddd6-ff8a-318e-7d3a-e20f-4a20-5b6d-f9ae"
+    }
+  ]
+}

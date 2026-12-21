@@ -12,7 +12,10 @@ export DOCKERHUB_NAMESPACE=upstream DOCKERHUB_TOKEN=synthetic-test-only
 export IMAGE_SIGNING_IDENTITY=https://github.com/upstream/core/.github/workflows/200-build-images.yml@refs/heads/main
 export CNA_ENTRA_CLIENT_ID=44444444-4444-4444-8444-444444444444
 export CNA_NEXTAUTH_URL=https://assessment.client.test
-export CNA_POSTGRES_ADMIN_PASSWORD=synthetic-test-only CNA_ENTRA_CLIENT_SECRET=synthetic-test-only CNA_NEXTAUTH_SECRET=synthetic-test-only
+# Issue #147: the password meets Azure PostgreSQL's three-of-four classes and the
+# Auth.js secret is at least 32 characters; both still carry the leak marker below.
+export CNA_POSTGRES_ADMIN_PASSWORD=Pg1-synthetic-test-only CNA_ENTRA_CLIENT_SECRET=synthetic-test-only
+export CNA_NEXTAUTH_SECRET=synthetic-test-only-synthetic-test-only
 export CNA_CREDENTIAL_ENCRYPTION_KEY
 CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%032d' 0 | base64 | tr -d '\r\n')"
 export GH_APP_ID=123 GH_APP_PRIVATE_KEY=synthetic-test-only AI_MODE=saas FOUNDRY_LOCATION=westeurope
@@ -43,6 +46,37 @@ expect_failure "placeholder domain" env CNA_NEXTAUTH_URL=https://cna.example.com
 expect_failure "cross-environment backend" env TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" deploy
 expect_failure "plaintext break glass" env LOCAL_ADMIN_PASSWORD=not-a-hash bash "$GUARD" deploy
 expect_failure "bad encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY=invalid bash "$GUARD" deploy
+# Issue #147 (AWS #183): runtime-secret placeholders, floors and shapes.
+# Values sit in neutral names first so detect-secrets' keyword scan does not
+# take the synthetic fixtures for real credentials.
+short_db='Pg1-abc' two_class_db='synthetic-test-only' marker_db='Change_Me-2024' short_auth='synthetic-test-only'
+marker_auth='replace-me-with-openssl-rand-base64-32' named_auth='your-secret'
+expect_failure "short database password" env CNA_POSTGRES_ADMIN_PASSWORD="$short_db" bash "$GUARD" deploy
+expect_failure "over-long database password" env CNA_POSTGRES_ADMIN_PASSWORD="Pg1-$(printf 'a%.0s' {1..125})" bash "$GUARD" deploy
+expect_failure "two-class database password" env CNA_POSTGRES_ADMIN_PASSWORD="$two_class_db" bash "$GUARD" deploy
+expect_failure "placeholder database password" env CNA_POSTGRES_ADMIN_PASSWORD="$marker_db" bash "$GUARD" deploy
+expect_failure "short Auth.js secret" env CNA_NEXTAUTH_SECRET="$short_auth" bash "$GUARD" deploy
+expect_failure "placeholder Auth.js secret" env CNA_NEXTAUTH_SECRET="$marker_auth" bash "$GUARD" deploy
+expect_failure "named placeholder Auth.js secret" env CNA_NEXTAUTH_SECRET="$named_auth" bash "$GUARD" deploy
+expect_failure "unpadded encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%032d' 0 | base64 | tr -d '\r\n=')" bash "$GUARD" deploy
+expect_failure "URL-safe encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%043d' 0 | tr 0 _)=" bash "$GUARD" deploy
+expect_failure "24-byte encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%024d' 0 | base64 | tr -d '\r\n')" bash "$GUARD" deploy
+expect_failure "placeholder encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="PLACEHOLDER$(printf '%032d' 0)=" bash "$GUARD" deploy
+# Printable ASCII only, so bash's byte count equals Terraform's character count.
+# A key saved with base64's trailing newline decodes to 32 bytes and used to pass.
+newline_key="$(printf '%032d' 0 | base64 | tr -d '\r\n')"$'\n'
+expect_failure "encryption key with a trailing newline" env CNA_CREDENTIAL_ENCRYPTION_KEY="$newline_key" bash "$GUARD" deploy
+message="$(env CNA_CREDENTIAL_ENCRYPTION_KEY="$newline_key" bash "$GUARD" deploy 2>&1 || true)"
+[[ "$message" == *"CNA_CREDENTIAL_ENCRYPTION_KEY must be printable ASCII"*"trailing newline"* ]] || { echo "FAIL: trailing-newline key not named as such: $message" >&2; exit 1; }
+spaced_db="Pg1$(printf ' ')abcdef"
+expect_failure "non-ASCII Auth.js secret" env CNA_NEXTAUTH_SECRET="$(printf '\303\251%.0s' {1..17})" bash "$GUARD" deploy
+expect_failure "database password with a space" env CNA_POSTGRES_ADMIN_PASSWORD="$spaced_db" bash "$GUARD" deploy
+env CNA_POSTGRES_ADMIN_PASSWORD="Pg1-$(printf 'a%.0s' {1..124})" bash "$GUARD" deploy > /dev/null
+message="$(env CNA_POSTGRES_ADMIN_PASSWORD="$short_db" bash "$GUARD" deploy 2>&1 || true)"
+if [[ "$message" != *"CNA_POSTGRES_ADMIN_PASSWORD must be 8-128 characters"* || "$message" == *"$short_db"* ]]; then
+  echo "FAIL: the runtime-secret rejection must name the rule and never echo the value" >&2
+  exit 1
+fi
 expect_failure "invalid blob container" env TFSTATE_CONTAINER=a bash "$GUARD" deploy
 expect_failure "single-label domain" env CNA_NEXTAUTH_URL=https://internal bash "$GUARD" deploy
 expect_failure "signing identity on another branch" env IMAGE_SIGNING_IDENTITY=https://github.com/upstream/core/.github/workflows/200-build-images.yml@refs/heads/dev bash "$GUARD" refresh
@@ -82,7 +116,7 @@ grep -Fxq 'AI_MODE=saas' "$ENV_FILE"
 printf '{"ai_mode":"unknown"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 expect_failure "invalid recorded drift mode" env GITHUB_WORKSPACE="$CATALOG_DIR" bash "$GUARD" drift
 printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
-env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif2 FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
+env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
 GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_location=westeurope' "$ENV_FILE"
 grep -Fxq 'TF_VAR_region_short=weu' "$ENV_FILE"

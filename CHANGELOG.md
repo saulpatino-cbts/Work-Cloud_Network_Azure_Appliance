@@ -12,6 +12,222 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The rollback schema-floor guard is now a shared-file manifest row
+  (AZURE #127 / AWS #168 follow-up).** `check_rollback_schema_floor.py` and
+  its test joined `SHARED_WITH_SIBLING` once AWS #193 (`fdaf52f`) and AZURE
+  #151 (`3797127`) had both merged with the same bytes, so the manifest now
+  names thirteen files instead of eleven. The count is updated in the four
+  places `test_sibling_shared_files.py` checks, and the same edit lands in
+  both appliances: `sibling_shared_files.py --sibling` reports 13 of 13
+  matching in each direction once both merge.
+- **The schema-floor check now proves containment, in the AWS sibling's bytes
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127)
+  follow-up, from
+  [AWS #168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168) /
+  AWS PRs #187 and #193).** `check_rollback_schema_floor.py` used to accept GitHub's
+  `ahead` or `identical` comparison status on its own. It now also requires the
+  response's `merge_base_commit.sha` to equal the full floor commit, which is
+  what "contains the floor" means. A truncated or broken HTTP response
+  (`HTTPException`, `IncompleteRead`) and a comparison status that is not a
+  string are now refused as cannot-verify instead of escaping as errors (AWS #193).
+  - The script and its test are now byte-identical to AWS `main` at `fdaf52f`
+    (sha256 `f01966fc…` and `d0d8bff3…`). The rows in `sibling_shared_files.py`
+    are added only once both appliances have merged.
+  - The script takes bare image references and reads each image's role from its
+    tag. `210` and `220` now pass references instead of `role reference` pairs,
+    and `RollbackSchemaFloorWiringTests` refuses a leading role word.
+  - AWS #187's other hardening, running the check in both `210` modes, was
+    already in place here: neither the token step nor the check step has an
+    `if:`.
+- **Upgrade note for keyless AWS discovery
+  ([#146](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/146),
+  from [CORE #193](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/193);
+  AWS sibling [AWS #182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**
+  The core's keyless AWS discovery mode applies only to AWS-hosted appliances. On this
+  appliance, AWS targets still use the stored access key, and nothing here changes. README's
+  client checklist now says what the stricter role ARN and ExternalId check means for existing
+  `ACCESS_KEY` credentials: re-save any credential that makes discovery return 422.
+  Documentation only.
+- **Runtime-secret value rules and a read-only bootstrap preflight
+  ([#147](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/147),
+  mirror of
+  [AWS PR #183](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/183)).**
+  `scripts/ci/runtime_secret_rules.sh` holds one set of rules for
+  `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET` and
+  `CNA_CREDENTIAL_ENCRYPTION_KEY`, used by `100`'s `check_secret` and by
+  `validate_client_config.sh` (so `210`): AWS's placeholder list (`placeholder`,
+  `change-me`/`change_me`, `replace-me`/`replace_me`, exact `your-secret`, plus
+  `changeme`, `none`, `null`, `todo`) is refused, all three must be printable
+  ASCII with no spaces or line breaks (so the byte count bash takes and the
+  character count Terraform takes agree, guarded by
+  `test_runtime_secret_parity.py` in `300`), the Postgres password must be
+  8-128 characters with 3 of 4 character classes (Azure PostgreSQL flexible
+  server's own rule, stricter than AWS's 8-character minimum), the Auth.js
+  secret at least 32 characters, and the key standard Base64 of exactly 32
+  bytes. `100` now also refuses a placeholder in an *optional* secret. The
+  dev and prod workload roots carry the same rules as `validation` blocks, so
+  `350`/`360` and any local plan refuse them too. No error echoes a value.
+  `scripts/ci/bootstrap_preflight.sh` lists every gap `000`/`100`/`210` would
+  hit (environments, `hub` reviewers, secret and variable names per scope,
+  environment-scoped `AZURE_CLIENT_ID`, the AI variables for `--ai-mode`
+  (`FOUNDRY_LOCATION` for `saas`, the default; the existing Foundry names when
+  the catalog records `saas`), and with `--client-id` the OIDC
+  federated credential, telling "missing" from "access denied") and exits 1
+  with all of them; its required names are parsed from `100` (a line it
+  cannot parse is itself reported as a gap), every `gh`/`az` call passes a
+  read-only allow-list that also refuses `gh` write flags (`-f`, `-F`, `-X`,
+  `--method`, `--input`, `--field`, `--raw-field`), and it needs bash 4.4 or
+  later. `test_bootstrap_preflight.sh`
+  exercises it offline with mocked `gh`/`az` in `300`. `210` itself is not
+  changed for OIDC: `azure/login` already fails closed, and without a token
+  no step can ask Entra whether the federated credential exists, so the
+  missing/denied distinction lives in the preflight. Which runtime secrets
+  are generated in Terraform rather than supplied (the first item of AWS #183)
+  remains an owner decision on
+  [#33](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/33) /
+  [#40](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/40);
+  this change does not alter which secrets are required. **Existing
+  environments whose secrets break the new rules will fail `100`/`210`; fix
+  each secret differently.** `CNA_CREDENTIAL_ENCRYPTION_KEY` must never be
+  replaced with a new key: that makes every stored credential unreadable. A
+  non-conforming key is re-saved with the *same* bytes, normalised (a key
+  stored with base64's trailing newline, which used to be accepted and now is
+  not, is re-saved with the newline trimmed); a genuinely new key needs the
+  re-encrypt procedure of
+  [#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/140)
+  first. `CNA_NEXTAUTH_SECRET` may be rotated, but doing so signs every user
+  out. `CNA_POSTGRES_ADMIN_PASSWORD` may be rotated, but the new password must
+  also be applied to the flexible server itself.
+- **No public draw.io egress, kept that way
+  ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
+  core #183 / core PR #252, mirror
+  [AWS #154](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/154)).**
+  The core now ships the diagram editor as a static bundle inside the web image,
+  served at `/drawio`, so the appliance never needs `*.diagrams.net`. Checked:
+  no egress rule, firewall allowlist or README prerequisite in this repository
+  ever named it, so there is nothing to remove, and no README statement says
+  diagram content goes to a third-party editor. A `no_public_drawio_egress` run
+  in both platform roots' `client_egress.tftest.hcl` (run by `300`'s
+  `terraform test`) now fails if any firewall application or network rule
+  names `diagrams.net`, `draw.io` or `jgraph`, or allows a bare or
+  top-level-domain wildcard (`*`, `*.net`), at the widest egress the root can
+  produce. The web image grows by about 45 MiB uncompressed (18.6 MiB
+  compressed) from the first build carrying core #183; nothing here sizes for
+  the image (`210` only inspects manifests, and Container Apps pulls the image
+  itself), so the only effect is a slightly longer pull on `210` and `220`.
+  `CNA_DRAWIO_MCP_URL` is a separate, free-text setting (the setup script
+  points it at the appliance's own `/api/drawio-mcp`) and is not covered here.
+- **Dev's Foundry account name is back to `cna-dev-eus2-aif` in code
+  ([#28](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/28),
+  AZURE T-106).** Both workload roots derive the account name as
+  `<prefix>-aif` (dev: `cna-dev-eus2-aif`), and `azure_openai_endpoint` follows
+  it. No `FOUNDRY_ACCOUNT_NAME` is set at repository, `dev` or `hub` level, so
+  nothing selects `-aif2`. The last `-aif2` references are gone:
+  - two Terraform comments, in `environments/dev/workload/main.tf` and
+    `modules/ai/main.tf`;
+  - the CI fixtures `test_runner_firewall_window.sh` and
+    `test_validate_client_config.sh`, which modelled dev's account as
+    `cna-dev-eus2-aif2` and now model `cna-dev-eus2-aif`.
+
+  The mismatch case in the first fixture now uses a name that is not an `-aif`
+  variant. The `gpt-chat-latest` deployment stays declared in Terraform: it is
+  how the model survives a teardown, not a workaround.
+
+  `test_workload_root_parity.py` checks two things. Both roots must keep the
+  `-aif` default. No `.tf` file, and no script or workflow under `scripts/` or
+  `.github/`, may carry an `-aif<digit>` name.
+
+  One step is left, and it is live. Purge the soft-deleted `cna-dev-eus2-aif`
+  account, or let its retention lapse, before the next dev `210`. That run then
+  creates the account under its own name. Steps are on #28.
+- **The 30-day delivery portal link is guarded at the edge
+  ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/125),
+  core #260 / core PR #263).** The core now serves the portal link as
+  `/api/portal/<token>` on the web tier, redirecting to a 300-second SAS with
+  `Cache-Control: private, no-store`; no Terraform change was needed, because
+  the only Front Door route already matches `/*` and declares no `cache` block.
+  `scripts/ci/test_frontdoor_portal_route_no_cache.py` (wired into `300`) now
+  keeps it that way: every route must match exactly `["/*"]`, no route may
+  declare a `cache` block (static or `dynamic`), every caching override must
+  say `cache_behavior = "Disabled"` and override no origin group, no rule may
+  rewrite or redirect the URL, and no response header action may rewrite
+  `Cache-Control` or `Referrer-Policy`; a value it cannot read as a literal is
+  a finding. Offline only; the first deploy carrying the core change
+  must still exercise the link end to end (#125). The token in the URL path
+  reaches Front Door access logs; the redaction / retention / acceptance
+  decision is recorded on #125 for a human.
+- **An image below a schema floor is refused
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127),
+  from [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166);
+  AWS mirror [AWS #168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168)).**
+  Core PR #258 (`cf4d389`) added migration
+  `20261213000017_audit_event_and_drop_oauth_tokens`, which drops three
+  `Account` columns. Every image built before it selects those columns on
+  sign-in, so deploying one (by rollback or otherwise) leaves existing sessions
+  working and stops every new sign-in, and the migration cannot be undone.
+  Nothing in the deploy path knew: the catalog, the tag and the signature are
+  all valid for an old image. New `scripts/ci/check_rollback_schema_floor.py`
+  holds a table of schema floors (core commit, migration, consequence) and asks
+  the core's compare API whether the commit each image's tag names descends
+  from every floor; `behind` or `diverged` is refused, and so is any outcome it
+  cannot read (missing token, HTTP or network error, unknown short sha,
+  unparseable reference); rate limiting (429, or 403 with
+  `x-ratelimit-remaining: 0` or `retry-after`) is retried, then refused — fail
+  closed, no override flag. `210` runs it in the `policy-gates` job in every
+  deploy mode — release, catalog-resolved rollback and explicit `previous_*`
+  rollback alike — on the settled references, before the plan; `220` runs it
+  for every image it is handed, before `az containerapp update`. Both first
+  run `validate_core_source.sh` and mint a core-scoped `contents: read` App
+  token, as `230` does, so both jobs join the list
+  `test_every_workflow_that_trusts_the_core_variables_runs_the_guard` pins.
+  `test_check_rollback_schema_floor.py` (gated in `300-validate`) covers the
+  script offline, and `RollbackSchemaFloorWiringTests` pins the wiring. Once
+  the catalog's previous release is below a floor, a no-argument rollback is
+  refused and the operator names a post-floor release explicitly. Residual
+  risk: the check trusts the commit named by the image tag, which the
+  signature does not cover, so a hand-spliced tag@digest could pass it;
+  binding the commit to the signature is a follow-up. The script is
+  cloud-neutral and meant to be copied byte-identically to the AWS appliance
+  (AWS #168); it is **not** yet a `sibling_shared_files.py` row, because that
+  manifest records a file only once both copies exist and agree, so the shared
+  count stays eleven.
+- **Opt-in signed image role (`REQUIRE_SIGNED_IMAGE_ROLE`)
+  ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86),
+  core #207, mirror [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)).**
+  The core signs every digest with `cosign sign -a role=<role>` since core PR #222
+  (merged 2026-12-12). With the new repository variable set to `true`,
+  `scripts/ci/verify_image_signature.sh` adds `-a role=<role>` to `cosign verify`
+  (never to `verify-attestation`: `cosign attest` cannot carry it), so the role is
+  proven by the signed payload instead of only by the tag; the tag check stays
+  unconditional. A failure now says either "no signature from the expected
+  identity" or "signed, but not as role `<role>`" instead of blaming both
+  timestamp policies. Unset or `false` leaves the cosign invocation exactly as
+  before (only the final error line on a failure is new, and it names no cause
+  it has not shown); any other value is refused. The variable is read at
+  workflow level, so it is one switch for the whole repository, dev and prod
+  alike. `210`, `220` and `320` read it from the
+  variable at workflow level, and `test_workflow_regressions.py` asserts that and
+  that every cosign pin is at least v3.0.3. **Do not set it** until the oldest
+  rollback-reachable digest carries the annotation. `verify_image_signature.sh`
+  and `test_verify_image_signature.sh` are byte-identical shared files: their
+  `sibling_shared_files.py` digests move here and the AWS appliance must take the
+  same bytes and rows.
+- **The approval-gate fingerprint is pinned by golden vectors
+  ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
+  mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
+  `scripts/ci/plan_fingerprint.py` duplicates an algorithm the AWS appliance
+  also carries, and the two files cannot be whole-file identical, so
+  `sibling_shared_files.py` could not hold them. `PlanFingerprintVectorTests`
+  in `test_workflow_regressions.py` now runs twenty synthetic, cloud-neutral
+  plans from `scripts/ci/plan_fingerprint_vectors.json` and requires the
+  recorded digest (or the `SentinelCollision` refusal) for each. Both
+  appliances' copies, at Azure `3441e7e` and AWS `56a4f8f`, produced every
+  recorded value. A second test applies fourteen source mutations to a copy of
+  the script and fails unless the corpus notices each one. Offline only: it
+  proves this copy still computes the agreed values, not that the AWS copy
+  does. That needs the identical vector file and test there; until then the
+  file is not a `sibling_shared_files.py` row and the shared count stays
+  eleven. No behaviour change.
 - **The files shared byte-identically with the AWS appliance are named, and
   guarded
   ([#124](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/124),

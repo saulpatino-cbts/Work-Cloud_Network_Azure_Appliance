@@ -202,3 +202,41 @@ run "runtime_reads_while_deployer_writes_secrets" {
     error_message = "New vaults need the tracked bootstrap runner rule while retaining default-deny."
   }
 }
+
+# AZURE #116 / core #183: the diagram editor is a static bundle inside the web
+# image, served at /drawio, so the appliance needs no egress to the public
+# draw.io / diagrams.net service -- including from a private subnet with no
+# NAT path. Nothing here ever allowed it; this keeps it that way, with the
+# widest egress this root can produce (both BYO providers approved).
+run "no_public_drawio_egress" {
+  command = plan
+  variables {
+    ai_mode          = "byo-api"
+    byo_ai_providers = ["anthropic", "openai"]
+  }
+  assert {
+    condition = length(flatten([
+      for collection in azurerm_firewall_policy_rule_collection_group.egress.application_rule_collection : [
+        for rule in collection.rule : rule.destination_fqdns
+      ]
+    ])) > 0
+    error_message = "The egress firewall must declare application rules, or this check reads nothing."
+  }
+  assert {
+    condition = length([
+      for fqdn in flatten([
+        [
+          for collection in azurerm_firewall_policy_rule_collection_group.egress.application_rule_collection : [
+            for rule in collection.rule : rule.destination_fqdns == null ? [] : rule.destination_fqdns
+          ]
+        ],
+        [
+          for collection in azurerm_firewall_policy_rule_collection_group.egress.network_rule_collection : [
+            for rule in collection.rule : rule.destination_fqdns == null ? [] : rule.destination_fqdns
+          ]
+        ],
+      ]) : fqdn if length(regexall("diagrams\\.net|draw\\.io|jgraph|^\\*(\\.[a-z]+)?$", lower(fqdn))) > 0
+    ]) == 0
+    error_message = "The draw.io editor is self-hosted in the web image (core #183); no application or network rule may name diagrams.net, draw.io or jgraph, or allow a bare or top-level-domain wildcard that would reach them."
+  }
+}
