@@ -170,6 +170,26 @@ class WorkloadRootParityTests(unittest.TestCase):
         ]
         self.assertEqual(pinned, [], "a Foundry account name suffix is pinned in code: %s" % pinned)
 
+    def test_scripts_and_workflows_model_dev_foundry_as_aif(self):
+        """AZURE #28: dev's account name is reverted to `<prefix>-aif` outside Terraform too.
+
+        The CI fixtures and workflows once modelled dev as `cna-dev-eus2-aif2`, so a
+        test passed only against the workaround name. Nothing outside this guard may
+        carry a `-aif<digit>` suffix again.
+        """
+        root = Path(__file__).resolve().parents[2]
+        this = Path(__file__).resolve()
+        pinned = [
+            str(path.relative_to(root))
+            for base in (root / "scripts", root / ".github")
+            for path in sorted(base.rglob("*"))
+            if path.is_file()
+            and path.suffix in {".sh", ".py", ".yml", ".yaml", ".json"}
+            and path.resolve() != this
+            and re.search(r"-aif\d", path.read_text(encoding="utf-8", errors="replace"))
+        ]
+        self.assertEqual(pinned, [], "a Foundry account name suffix is pinned in: %s" % pinned)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,19 +31,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself), so the only effect is a slightly longer pull on `210` and `220`.
   `CNA_DRAWIO_MCP_URL` is a separate, free-text setting (the setup script
   points it at the appliance's own `/api/drawio-mcp`) and is not covered here.
-- **The dev Foundry `-aif2` workaround cannot come back as code
+- **Dev's Foundry account name is back to `cna-dev-eus2-aif` in code
   ([#28](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/28),
-  AZURE T-106).** The Terraform half of T-106 was already done: since the client
-  deployment hardening, both workload roots derive the greenfield account name
-  as `<prefix>-aif` and take an existing installation's name, historical suffix
-  included, from the `FOUNDRY_ACCOUNT_NAME` repository variable, and
-  `azure_openai_endpoint` follows that name. The last two Terraform mentions of
-  `-aif2` were comments in `environments/dev/workload/main.tf` and
-  `modules/ai/main.tf`; they now describe the history without naming live state.
-  `test_workload_root_parity.py` asserts that both roots keep the `-aif` default
-  and that no `.tf` file pins an `-aif<digit>` name. Reverting dev itself is a
-  live step on #28 — purge the soft-deleted `cna-dev-eus2-aif`, then set the dev
-  `FOUNDRY_ACCOUNT_NAME` — and is not done here.
+  AZURE T-106).** Both workload roots derive the account name as
+  `<prefix>-aif` (dev: `cna-dev-eus2-aif`), and `azure_openai_endpoint` follows
+  it. No `FOUNDRY_ACCOUNT_NAME` is set at repository, `dev` or `hub` level, so
+  nothing selects `-aif2`. The last `-aif2` references are gone:
+  - two Terraform comments, in `environments/dev/workload/main.tf` and
+    `modules/ai/main.tf`;
+  - the CI fixtures `test_runner_firewall_window.sh` and
+    `test_validate_client_config.sh`, which modelled dev's account as
+    `cna-dev-eus2-aif2` and now model `cna-dev-eus2-aif`.
+
+  The mismatch case in the first fixture now uses a name that is not an `-aif`
+  variant. The `gpt-chat-latest` deployment stays declared in Terraform: it is
+  how the model survives a teardown, not a workaround.
+
+  `test_workload_root_parity.py` checks two things. Both roots must keep the
+  `-aif` default. No `.tf` file, and no script or workflow under `scripts/` or
+  `.github/`, may carry an `-aif<digit>` name.
+
+  One step is left, and it is live. Purge the soft-deleted `cna-dev-eus2-aif`
+  account, or let its retention lapse, before the next dev `210`. That run then
+  creates the account under its own name. Steps are on #28.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
