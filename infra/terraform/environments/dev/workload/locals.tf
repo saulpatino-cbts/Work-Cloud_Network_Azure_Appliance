@@ -22,6 +22,33 @@ locals {
     CNA_APPLIANCE_REPO          = "${var.github_owner}/${var.github_repository}"
   }
 
+  # ── Credential keyring (issue #140) ─────────────────────────────────────────
+  # The current key and the retired, decrypt-only keys travel together: every
+  # container that gets CREDENTIAL_ENCRYPTION_KEY gets
+  # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS too (web always, api in byo-api), and
+  # the retired list only while it is non-empty, so with none configured the
+  # app sees it unset. Key Vault cannot hold an empty secret, which is why
+  # module.runtime creates it only then.
+  credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")
+  credential_keyring_secret_env_vars = merge(
+    { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key" },
+    local.credential_keys_previous_configured ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" } : {},
+  )
+  # Container App secrets are app-level configuration: changing which Key Vault
+  # version one points at does not start a revision. This plain, non-secret
+  # value names the two pinned versions, so a keyring change is a template
+  # change and web and api restart onto the new keyring in the same apply.
+  credential_keyring_env_vars = {
+    CNA_CREDENTIAL_KEYRING_VERSION = "${module.runtime.credential_encryption_key_secret_version}+${coalesce(module.runtime.credential_encryption_keys_previous_secret_version, "none")}"
+  }
+  # Versioned, not versionless (see module.runtime outputs): with versionless
+  # references Container Apps refresh each secret on its own schedule, so a
+  # rotation's swap of current and previous could be seen half-done.
+  credential_keyring_kv_secrets = merge(
+    { "credential-encryption-key" = module.runtime.credential_encryption_key_secret_id },
+    local.credential_keys_previous_configured ? { "credential-encryption-keys-previous" = module.runtime.credential_encryption_keys_previous_secret_id } : {},
+  )
+
   # ── AI mode ─────────────────────────────────────────────────────────────────
   ai_saas               = var.ai_mode == "saas"
   foundry_account_name  = var.foundry_account_name != "" ? var.foundry_account_name : "${local.name_prefix}-aif"

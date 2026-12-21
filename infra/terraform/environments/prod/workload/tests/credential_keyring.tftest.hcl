@@ -1,0 +1,258 @@
+# Credential keyring (issue #140, CORE #165). Offline: every provider is mocked,
+# nothing here reaches Azure or GitHub, and a mocked plan says nothing about
+# what Azure will accept. What it does prove: the variable rules that make the
+# app fail closed are enforced before anything is written, the retired keys go
+# exactly where the current key goes (web always, api only in byo-api), and the
+# re-encryption jobs carry the web app's environment.
+mock_provider "azurerm" {
+  # Provider schema validation still runs against mocked values, so every ID a
+  # resource argument parses must be well formed.
+  mock_data "azurerm_virtual_network" {
+    defaults = {
+      id = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Network/virtualNetworks/vnet"
+    }
+  }
+  mock_data "azurerm_log_analytics_workspace" {
+    defaults = {
+      id = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.OperationalInsights/workspaces/law"
+    }
+  }
+  mock_data "azurerm_subnet" {
+    defaults = {
+      id               = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Network/virtualNetworks/vnet/subnets/snet"
+      address_prefixes = ["10.0.0.0/24"]
+    }
+  }
+  mock_data "azurerm_client_config" {
+    defaults = {
+      tenant_id       = "11111111-1111-4111-8111-111111111111"
+      subscription_id = "22222222-2222-4222-8222-222222222222"
+      client_id       = "33333333-3333-4333-8333-333333333333"
+      object_id       = "44444444-4444-4444-8444-444444444444"
+    }
+  }
+}
+# Modules this test has nothing to say about. Their resources take IDs that
+# only exist after an apply, which a mocked plan cannot produce.
+override_module {
+  target = module.observability
+}
+override_module {
+  target = module.security
+  outputs = {
+    postgres_private_dns_zone_id = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com"
+    frontdoor_profile_id         = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Cdn/profiles/afd"
+  }
+}
+override_module {
+  target = module.database
+  outputs = {
+    connection_string = "synthetic-test-only"
+    server_id         = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.DBforPostgreSQL/flexibleServers/psql"
+    server_name       = "psql"
+    server_fqdn       = "psql.postgres.database.azure.com"
+    server_port       = 5432
+  }
+}
+mock_provider "azapi" {}
+mock_provider "github" {}
+mock_provider "random" {}
+mock_provider "time" {}
+
+# Synthetic keys: base64 of 32 ASCII digits, so each decodes to exactly 32
+# bytes and none is key material. fixture_current is current; fixture_retired_a/b are retired.
+variables {
+  fixture_value               = "synthetic-test-only"
+  fixture_expiration          = "2030-01-01T00:00:00Z"
+  api_image                   = "docker.io/upstream/cna:api-sha-0000000@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  web_image                   = "docker.io/upstream/cna:web-sha-0000000@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  tenant_id                   = "11111111-1111-4111-8111-111111111111"
+  region_short                = "weu"
+  postgres_admin_password     = var.fixture_value
+  entra_client_id             = "55555555-5555-4555-8555-555555555555"
+  entra_client_secret         = var.fixture_value
+  container_registry_password = var.fixture_value
+  nextauth_secret             = var.fixture_value
+  nextauth_url                = "https://assessment.client.test"
+  github_owner                = "client"
+  github_repository           = "appliance"
+  github_token                = var.fixture_value
+  secret_expiration_date      = var.fixture_expiration
+  fixture_current             = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+  fixture_retired_a           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE="
+  fixture_retired_b           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDI="
+  credential_encryption_key   = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+  # byo-api: the mode in which cna-api holds the keyring as well as cna-web.
+  ai_mode           = "byo-api"
+  byo_ai_providers  = ["openai"]
+  ai_engine_default = "openai"
+}
+
+run "no_previous_keys_leaves_the_variable_unset" {
+  command = plan
+  assert {
+    condition     = join(",", keys(local.credential_keyring_secret_env_vars)) == "CREDENTIAL_ENCRYPTION_KEY"
+    error_message = "With no retired keys, only CREDENTIAL_ENCRYPTION_KEY may be injected; the app must see CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS unset."
+  }
+  assert {
+    condition     = join(",", keys(local.credential_keyring_kv_secrets)) == "credential-encryption-key"
+    error_message = "With no retired keys there is no Key Vault secret to reference."
+  }
+  assert {
+    condition     = module.runtime.credential_encryption_keys_previous_secret_id == null
+    error_message = "With no retired keys module.runtime must create no Key Vault secret."
+  }
+}
+
+run "previous_keys_travel_with_the_current_key" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_retired_b}"
+  }
+  assert {
+    condition     = local.credential_keyring_secret_env_vars == { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key", CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" }
+    error_message = "Retired keys must be injected beside the current key, by Container App secret name."
+  }
+  assert {
+    condition     = join(",", sort(keys(local.credential_keyring_kv_secrets))) == "credential-encryption-key,credential-encryption-keys-previous"
+    error_message = "Both keyring secrets must be Key Vault references."
+  }
+}
+
+run "malformed_previous_key_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "not-a-key"
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+run "short_previous_key_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "MDAwMDAwMDAwMDAwMDAwMA=="
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+run "empty_previous_key_entry_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${var.fixture_retired_a},"
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+run "spaced_previous_keys_are_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${var.fixture_retired_a}, ${var.fixture_retired_b}"
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+run "duplicate_previous_key_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_retired_a}"
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+run "current_key_in_previous_keys_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_current}"
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
+# The workload variable compares against the GitHub copy of the current key;
+# Terraform ignores the Key Vault value after creation, so module.runtime also
+# compares against the value it reads from the vault.
+run "runtime_refuses_previous_keys_holding_the_vault_current_key" {
+  command = plan
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = "${var.fixture_retired_a},${var.fixture_current}"
+  }
+  expect_failures = [azurerm_key_vault_secret.credential_encryption_keys_previous]
+}
+
+run "runtime_creates_the_previous_keys_secret_only_when_configured" {
+  command = plan
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name                 = "rg-cna-dev-weu"
+    storage_account_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id       = "44444444-4444-4444-8444-444444444444"
+    database_url                        = var.fixture_value
+    nextauth_secret                     = var.fixture_value
+    entra_client_secret                 = var.fixture_value
+    api_token                           = var.fixture_value
+    credential_encryption_keys_previous = var.fixture_retired_a
+  }
+  assert {
+    condition     = length(azurerm_key_vault_secret.credential_encryption_keys_previous) == 1 && azurerm_key_vault_secret.credential_encryption_keys_previous[0].name == "cna-credential-encryption-keys-previous"
+    error_message = "A configured retired-key list must be stored in Key Vault."
+  }
+}
+
+run "reencrypt_jobs_run_the_web_image_with_the_web_environment" {
+  command = plan
+  module {
+    source = "../../../modules/compute"
+  }
+  variables {
+    resource_group_name             = "rg-cna-dev-weu"
+    location                        = "westeurope"
+    name_prefix                     = "cna-dev-weu"
+    container_registry_server       = "docker.io"
+    container_registry_username     = "upstream"
+    log_analytics_workspace_id      = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.OperationalInsights/workspaces/law"
+    infrastructure_subnet_id        = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Network/virtualNetworks/vnet/subnets/cae"
+    key_vault_reference_identity_id = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uai"
+    container_app_environment_workload_profiles = [{
+      name                  = "Consumption"
+      workload_profile_type = "Consumption"
+    }]
+    web_env_vars        = { CNA_CREDENTIAL_KEYRING_VERSION = "a+b" }
+    web_secret_env_vars = { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key", CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" }
+    container_app_kv_secrets = {
+      "credential-encryption-key"           = "https://clienttestvault.vault.azure.net/secrets/cna-credential-encryption-key/0"
+      "credential-encryption-keys-previous" = "https://clienttestvault.vault.azure.net/secrets/cna-credential-encryption-keys-previous/1"
+    }
+  }
+  assert {
+    condition     = azurerm_container_app_job.credential_reencrypt["dry_run"].name == "cna-dev-weu-reenc-dry" && azurerm_container_app_job.credential_reencrypt["apply"].name == "cna-dev-weu-reenc-apply"
+    error_message = "One job per mode, named from name_prefix."
+  }
+  assert {
+    condition     = length(azurerm_container_app_job.credential_reencrypt["dry_run"].template[0].container[0].args) == 0 && join(" ", azurerm_container_app_job.credential_reencrypt["apply"].template[0].container[0].args) == "--apply"
+    error_message = "The dry-run job must pass no arguments; only the apply job passes --apply."
+  }
+  assert {
+    condition = alltrue([
+      for job in azurerm_container_app_job.credential_reencrypt :
+      job.template[0].container[0].image == azurerm_container_app.web.template[0].container[0].image
+      && join(" ", job.template[0].container[0].command) == "node credential-tools/scripts/reencrypt-credentials.mjs"
+      && join(",", sort([for e in job.template[0].container[0].env : e.name])) == join(",", sort([for e in azurerm_container_app.web.template[0].container[0].env : e.name]))
+      && nonsensitive(join(",", sort([for s in job.secret : s.name])) == join(",", sort([for s in azurerm_container_app.web.secret : s.name])))
+      && length(job.manual_trigger_config) == 1 && job.replica_retry_limit == 0
+    ])
+    error_message = "Each re-encryption job must be manual, never retried, and run the web image with exactly the web app's environment and secrets."
+  }
+}

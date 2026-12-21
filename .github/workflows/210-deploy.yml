@@ -235,6 +235,7 @@ jobs:
           CNA_ENTRA_CLIENT_SECRET: ${{ secrets.CNA_ENTRA_CLIENT_SECRET }}
           CNA_NEXTAUTH_SECRET: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CNA_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           LOCAL_ADMIN_PASSWORD: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           GH_APP_ID: ${{ secrets.GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -1040,6 +1041,7 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |
@@ -1520,6 +1522,7 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |
@@ -1911,6 +1914,7 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |

@@ -1,0 +1,276 @@
+"""Offline guard: the credential keyring reaches every container that decrypts (issue #140).
+
+CORE #165 made `CREDENTIAL_ENCRYPTION_KEY` rotatable by adding an optional
+`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`: retired, decrypt-only keys. The two
+variables are one keyring. A container that gets the current key without the
+retired ones cannot read anything written before the switch, and a container
+running a different keyring from its peer writes ciphertext the peer cannot
+read. So this guard pins four facts:
+
+  * Each workload root maps the whole keyring (both names, through one local)
+    to the web app always and to the api app exactly when it gets the current
+    key today: every mode except `saas`.
+  * The retired keys travel GitHub secret -> `TF_VAR_*` env -> Key Vault ->
+    Container Apps secret. Every workflow step that binds
+    `TF_VAR_credential_encryption_key` binds the retired keys beside it, from
+    the one GitHub secret, and the secret never appears in a `run:` script,
+    a `with:` input, a `-var` or a dispatch input.
+  * Both keyring secrets are pinned to a Key Vault secret VERSION, and a plain
+    env var naming those versions is set on web and api, so one apply rolls
+    both apps to the new keyring together.
+  * The re-encrypt jobs run the web image with the web app's environment and
+    secrets, are manual-trigger only, and only the apply job passes `--apply`.
+
+The behaviour behind these lines (variable validation, the empty-list case,
+the runtime precondition, the job template) is exercised by
+`tests/credential_keyring.tftest.hcl` in each workload root, which
+`300-validate` runs with `terraform test`. This guard is the cheap, always-on
+tripwire for the wiring; it is not proof of what Azure does.
+
+Standard library only: CI runs this with a bare `python3`.
+"""
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# Same tree, same HCL dialect: reuse the shared readers instead of a second
+# parser. A rename there fails here loudly at import, which is the point.
+from test_container_apps_private_origin import (  # noqa: E402
+    block_body,
+    workload_roots,
+)
+from tf_source import code_lines, read, terraform_files  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+COMPUTE = ROOT / "infra" / "terraform" / "modules" / "compute"
+RUNTIME = ROOT / "infra" / "terraform" / "modules" / "runtime"
+
+CURRENT_BINDING = "TF_VAR_credential_encryption_key:"
+PREVIOUS_BINDING = (
+    "TF_VAR_credential_encryption_keys_previous: "
+    "${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}"
+)
+PREVIOUS_GITHUB_NAME = "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
+
+
+def root_code(root):
+    """Every code line of every Terraform file directly in `root`."""
+    lines = []
+    for path in terraform_files():
+        if Path(path).parent == Path(root):
+            lines.extend(code_lines(path))
+    return lines
+
+
+def squash(lines):
+    """`lines` as one string with runs of whitespace collapsed."""
+    return re.sub(r"\s+", " ", " ".join(lines))
+
+
+def module_block(lines, name):
+    body = block_body(lines, r"^\s*module\s+\"%s\"\s*\{" % re.escape(name))
+    if body is None:
+        raise AssertionError("module %r is not declared" % name)
+    return body
+
+
+def compute_code():
+    lines = []
+    for path in terraform_files():
+        if Path(path).parent == COMPUTE:
+            lines.extend(code_lines(path))
+    return lines
+
+
+class WorkloadRootTests(unittest.TestCase):
+    def test_roots_are_discovered(self):
+        self.assertGreaterEqual(len(workload_roots()), 2, "expected dev and prod workload roots")
+
+    def test_keyring_local_carries_both_names(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                text = squash(root_code(root))
+                self.assertIn(
+                    'CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key"', text
+                )
+                self.assertRegex(
+                    text,
+                    r"local\.credential_keys_previous_configured \? \{ "
+                    r'CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" \} : \{\}',
+                    "the retired keys must be injected exactly when configured",
+                )
+                self.assertIn(
+                    'credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")',
+                    text,
+                )
+
+    def test_web_gets_keyring_always_and_api_unless_saas(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                compute = squash(module_block(root_code(root), "compute"))
+                self.assertRegex(
+                    compute,
+                    r"web_secret_env_vars = merge\([^)]*local\.credential_keyring_secret_env_vars,",
+                    "web must always receive the credential keyring",
+                )
+                self.assertRegex(
+                    compute,
+                    r"api_secret_env_vars = merge\([^)]*local\.ai_saas \? \{\} : "
+                    r"local\.credential_keyring_secret_env_vars,",
+                    "api must receive the keyring in every mode except saas",
+                )
+                self.assertRegex(
+                    compute,
+                    r"web_env_vars = merge\([^)]*local\.credential_keyring_env_vars,",
+                )
+                self.assertRegex(
+                    compute,
+                    r"api_env_vars = merge\([^)]*local\.ai_saas \? \{\} : local\.credential_keyring_env_vars,",
+                )
+
+    def test_no_container_maps_half_a_keyring(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                compute = squash(module_block(root_code(root), "compute"))
+                self.assertNotIn(
+                    "CREDENTIAL_ENCRYPTION_KEY",
+                    compute,
+                    "map the keyring through local.credential_keyring_secret_env_vars, "
+                    "never one key name directly",
+                )
+
+    def test_keyring_is_pinned_to_versions(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                text = squash(root_code(root))
+                self.assertIn("local.credential_keyring_kv_secrets", text)
+                self.assertIn("module.runtime.credential_encryption_key_secret_id", text)
+                self.assertIn("module.runtime.credential_encryption_keys_previous_secret_id", text)
+                self.assertIn("CNA_CREDENTIAL_KEYRING_VERSION =", text)
+                self.assertNotIn(
+                    "module.runtime.credential_encryption_key_versionless_id",
+                    text,
+                    "a versionless keyring reference lets web and api pick up a new key at different times",
+                )
+
+    def test_runtime_receives_the_retired_keys(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                runtime = squash(module_block(root_code(root), "runtime"))
+                self.assertIn(
+                    "credential_encryption_keys_previous = var.credential_encryption_keys_previous",
+                    runtime,
+                )
+
+    def test_variable_is_sensitive_optional_and_validated(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                body = block_body(
+                    root_code(root), r'^\s*variable\s+"credential_encryption_keys_previous"\s*\{'
+                )
+                self.assertIsNotNone(body, "variable credential_encryption_keys_previous missing")
+                text = squash(body)
+                self.assertIn("sensitive = true", text)
+                self.assertIn('default = ""', text)
+                self.assertGreaterEqual(text.count("validation {"), 3)
+                self.assertIn("var.credential_encryption_key", text)
+
+
+class RuntimeModuleTests(unittest.TestCase):
+    def test_secret_exists_only_when_configured(self):
+        lines = []
+        for path in terraform_files():
+            if Path(path).parent == RUNTIME:
+                lines.extend(code_lines(path))
+        body = block_body(
+            lines,
+            r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_keys_previous"\s*\{',
+        )
+        self.assertIsNotNone(body)
+        text = squash(body)
+        self.assertIn(
+            'count = nonsensitive(var.credential_encryption_keys_previous != "") ? 1 : 0', text
+        )
+        self.assertIn("precondition {", text)
+
+
+class ReencryptJobTests(unittest.TestCase):
+    def job(self):
+        body = block_body(
+            compute_code(),
+            r'^\s*resource\s+"azurerm_container_app_job"\s+"credential_reencrypt"\s*\{',
+        )
+        self.assertIsNotNone(body, "the re-encrypt jobs are missing from the compute module")
+        return squash(body)
+
+    def test_job_runs_the_web_image_with_the_web_environment(self):
+        text = self.job()
+        self.assertIn("image = var.web_image", text)
+        self.assertIn("for_each = local.web_plain_env_vars", text)
+        self.assertIn("for_each = local.web_secret_env_vars", text)
+        self.assertIn("for_each = local.kv_secrets_list", text)
+        self.assertIn("identity = var.key_vault_reference_identity_id", text)
+        self.assertIn("command = var.credential_reencrypt_command", text)
+        self.assertIn("args = each.value.args", text)
+
+    def test_job_is_manual_only(self):
+        text = self.job()
+        self.assertIn("manual_trigger_config {", text)
+        self.assertNotIn("schedule_trigger_config", text)
+        self.assertNotIn("event_trigger_config", text)
+        self.assertIn("replica_retry_limit = 0", text)
+
+    def test_only_the_apply_job_passes_apply(self):
+        text = squash(compute_code())
+        self.assertRegex(text, r'dry_run = \{ name = "[^"]+-reenc-dry" args = \[\] \}')
+        self.assertRegex(text, r'apply = \{ name = "[^"]+-reenc-apply" args = \["--apply"\] \}')
+        self.assertIn('"credential-tools/scripts/reencrypt-credentials.mjs"', text)
+
+
+class WorkflowTests(unittest.TestCase):
+    def workflows(self):
+        paths = sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))
+        self.assertTrue(paths)
+        return paths
+
+    def test_every_current_key_binding_has_the_retired_keys_beside_it(self):
+        bound = 0
+        for path in self.workflows():
+            lines = read(path).splitlines()
+            for index, line in enumerate(lines):
+                if line.strip().startswith(CURRENT_BINDING):
+                    bound += 1
+                    with self.subTest(workflow=path.name, line=index + 1):
+                        following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+                        self.assertEqual(following, PREVIOUS_BINDING)
+                        indent = len(line) - len(line.lstrip())
+                        self.assertEqual(
+                            len(lines[index + 1]) - len(lines[index + 1].lstrip()), indent
+                        )
+        self.assertGreaterEqual(bound, 5, "expected 210 x3, 350 and 360 to bind the current key")
+
+    def test_retired_keys_only_ever_appear_as_env_values(self):
+        allowed = re.compile(
+            r"^\s*(TF_VAR_credential_encryption_keys_previous|%s): "
+            r"\$\{\{ secrets\.%s \}\}\s*$" % (PREVIOUS_GITHUB_NAME, PREVIOUS_GITHUB_NAME)
+        )
+        for path in self.workflows():
+            for number, line in enumerate(read(path).splitlines(), start=1):
+                if PREVIOUS_GITHUB_NAME in line or "credential_encryption_keys_previous" in line:
+                    if line.lstrip().startswith("#"):
+                        continue
+                    with self.subTest(workflow=path.name, line=number):
+                        self.assertRegex(
+                            line,
+                            allowed,
+                            "the retired keys may only be bound as a step env value",
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()

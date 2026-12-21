@@ -169,6 +169,12 @@ jobs:
         # that go red to EQUAL the set it names. This is the slowest step in
         # the job; see the timeout note above.
         run: python3 scripts/ci/test_terraform_guard_mutations.py
+      - name: Credential keyring wiring guard (issue #140)
+        # The current and retired credential keys reach web always and api
+        # unless saas, pinned to Key Vault versions, bound only as step env,
+        # and the re-encrypt jobs run the web image with the web environment.
+        # The behaviour is exercised by each workload root's terraform test.
+        run: python3 scripts/ci/test_credential_keyring_wiring.py
       - name: Secrets-on-a-command-line guard (issue #62)
         # Its own step, so a failure names this guard rather than the
         # workflow suite above. It needs the same PyYAML the step before

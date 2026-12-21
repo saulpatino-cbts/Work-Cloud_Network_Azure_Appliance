@@ -41,3 +41,13 @@ output "api_principal_id" {
   description = "System-assigned managed identity principal ID of the CNA API Container App — used for RBAC assignments (e.g. Cognitive Services User, Storage Blob Data Contributor)."
   value       = azurerm_container_app.api.identity[0].principal_id
 }
+
+output "credential_reencrypt_dry_run_job_name" {
+  description = "Container Apps job that dry-runs credential re-encryption (issue #140)"
+  value       = azurerm_container_app_job.credential_reencrypt["dry_run"].name
+}
+
+output "credential_reencrypt_apply_job_name" {
+  description = "Container Apps job that applies credential re-encryption (issue #140)"
+  value       = azurerm_container_app_job.credential_reencrypt["apply"].name
+}

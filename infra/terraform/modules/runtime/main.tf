@@ -79,6 +79,48 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
   }
 }
 
+# Retired, decrypt-only credential keys (issue #140, CORE #165). The app reads
+# CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS as a comma-separated list of base64 32-byte
+# keys; unset means "no previous keys". Key Vault cannot hold an empty value, so
+# the secret exists only while the list is non-empty, exactly like the
+# break-glass hash above, and the workload root injects the variable only then.
+#
+# Unlike the current key, `value` is NOT ignored: this list is what a rotation
+# changes, and the GitHub secret CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS is its
+# source, so a 210 deploy must carry an edit through. Each change is a new Key
+# Vault version, and the workload root pins the Container Apps to that version
+# (not the versionless URI) so web and api switch keyrings in one apply rather
+# than on Key Vault's independent 30-minute refresh.
+#
+# expiration_date stays ignored for the reason the other secrets give: a
+# metadata-only expiry update fails the vault policy. A new version therefore
+# keeps the expiry the secret was created with, exactly as every other runtime
+# secret here does; the vault-policy rotation the README describes for them
+# applies to this one too.
+resource "azurerm_key_vault_secret" "credential_encryption_keys_previous" {
+  count           = nonsensitive(var.credential_encryption_keys_previous != "") ? 1 : 0
+  name            = "cna-credential-encryption-keys-previous"
+  value           = var.credential_encryption_keys_previous
+  key_vault_id    = var.key_vault_id
+  content_type    = "Comma-separated retired AES-256 credential keys (decrypt-only)"
+  expiration_date = var.secret_expiration_date
+
+  lifecycle {
+    ignore_changes = [expiration_date]
+
+    # The workload variable already refuses a list holding the GitHub copy of
+    # the current key. The current key's Key Vault value ignores Terraform
+    # (`ignore_changes = [value]` above), so the copy that matters at runtime is
+    # the one in the vault — which is what this reads after refresh. A list
+    # holding the LIVE current key would make the app fail closed on a
+    # duplicate, so refuse it before anything is written.
+    precondition {
+      condition     = !contains(split(",", var.credential_encryption_keys_previous), azurerm_key_vault_secret.credential_encryption_key.value)
+      error_message = "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains the key currently stored in Key Vault as cna-credential-encryption-key. A previous-keys list must hold only retired keys; see the README credential-key rotation runbook."
+    }
+  }
+}
+
 # Bearer token cna-web sends to the internal cna-api on every request. Both
 # containers read it from this same secret as CNA_API_TOKEN, so the values match
 # without either being passed on a command line or a workflow input. The value

@@ -295,3 +295,28 @@ variable "container_app_kv_secrets" {
   default     = {}
   nullable    = false
 }
+
+# ─── credential re-encryption jobs (issue #140) ─────────────────────────────
+variable "credential_reencrypt_command" {
+  description = "Command the credential re-encryption jobs run in the web image, relative to the image's working directory. The dry-run job adds no arguments; the apply job adds --apply. Published by the core repository (CORE #165)."
+  type        = list(string)
+  default     = ["node", "credential-tools/scripts/reencrypt-credentials.mjs"]
+  nullable    = false
+
+  validation {
+    condition     = length(var.credential_reencrypt_command) > 0
+    error_message = "credential_reencrypt_command must name a program to run."
+  }
+}
+
+variable "credential_reencrypt_replica_timeout_seconds" {
+  description = "Maximum run time of one credential re-encryption execution, in seconds. Re-encryption walks every stored credential, so this is generous; the job is never retried automatically."
+  type        = number
+  default     = 1800
+  nullable    = false
+
+  validation {
+    condition     = var.credential_reencrypt_replica_timeout_seconds >= 60 && var.credential_reencrypt_replica_timeout_seconds <= 86400
+    error_message = "credential_reencrypt_replica_timeout_seconds must be between 60 and 86400."
+  }
+}
