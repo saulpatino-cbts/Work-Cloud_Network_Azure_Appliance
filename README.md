@@ -730,12 +730,16 @@ An environment that has never been deployed is never touched by `230`.
   references and their origin appear in the run summary in the policy-gates job, in time for the
   apply gate, naming the release that was excluded; on prod that job itself sits behind the `hub`
   reviewer, so it is the apply approval the summary informs.
-  **A rollback below a schema floor is refused** (AZURE #127): a migration the
+  **An image below a schema floor is refused** (AZURE #127): a migration the
   database already has cannot be undone by older images (core `cf4d389` dropped
   `Account` columns, so any older image stops every sign-in), so
-  `scripts/ci/check_rollback_schema_floor.py` refuses any target, in `210` and in `220`, whose
-  core commit does not provably descend from every recorded floor — including when GitHub cannot
-  be asked. Choose a release built at or after the floor instead.
+  `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
+  mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
+  including when GitHub cannot be asked. Choose a release built at or after the floor instead. Once
+  the release the catalog would roll back to is itself below a floor, a rollback with no references
+  is refused; name a post-floor release explicitly with `previous_api_image` and
+  `previous_web_image`. The check trusts the commit the image *tag* names, which the signature
+  does not cover, so a hand-spliced tag@digest can defeat it.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
   real `210` release.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and

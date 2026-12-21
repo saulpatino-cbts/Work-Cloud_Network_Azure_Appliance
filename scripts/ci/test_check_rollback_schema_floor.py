@@ -42,10 +42,10 @@ class FakeGitHub:
         answer = self.answers[short]
         if isinstance(answer, Exception):
             raise answer
-        code, body = answer
+        code, body, *rest = answer
         if not isinstance(body, bytes):
             body = json.dumps(body).encode()
-        return code, body
+        return code, body, (rest[0] if rest else {})
 
 
 def status(value):
@@ -94,7 +94,7 @@ class CheckRollbackSchemaFloorTests(unittest.TestCase):
         self.assertIn("::error::", out)
         for expected in ("api", "aaaaaaa", floor.migration, "stops all sign-in"):
             self.assertIn(expected, out)
-        self.assertIn("Rollback refused: schema floor", summary)
+        self.assertIn("Deploy refused: schema floor", summary)
 
     def test_an_image_on_a_line_that_never_merged_the_floor_is_refused(self):
         code, out, _, _ = self.run_check(["web", ref("web", "b")], {"bbbbbbb": status("diverged")})
@@ -124,6 +124,20 @@ class CheckRollbackSchemaFloorTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("could not be checked", out)
         self.assertEqual(len(github.calls), floor_check.ATTEMPTS)
+
+    def test_a_rate_limited_403_is_retried_and_a_plain_403_names_rate_limiting(self):
+        for headers in ({"X-RateLimit-Remaining": "0"}, {"Retry-After": "60"}):
+            with self.subTest(headers=headers):
+                code, out, _, github = self.run_check(
+                    ["api", ref("api", "a")], {"aaaaaaa": (403, b"{}", headers)}
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("rate limited", out)
+                self.assertEqual(len(github.calls), floor_check.ATTEMPTS)
+        code, out, _, github = self.run_check(["api", ref("api", "a")], {"aaaaaaa": (403, b"{}")})
+        self.assertEqual(code, 1)
+        self.assertIn("rate limiting", out)
+        self.assertEqual(len(github.calls), 1, "a 403 without rate-limit headers is not retried")
 
     def test_a_reply_without_a_known_status_refuses(self):
         for body in (b"not json", {"status": "sideways"}, {"message": "no status"}, [1]):

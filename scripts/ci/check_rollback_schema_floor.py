@@ -17,14 +17,15 @@ appliance deploys: `docker.io/<ns>/cna:<role>-sha-<7 hex>@sha256:<64 hex>`,
 or `docker.io/<ns>/cna:sha-<7 hex>@sha256:<64 hex>` for the cli image. The
 seven hex characters are the core commit the image was built from.
 
-Exits 0 only when every reference was proved to contain every floor's
-migration. Anything else exits 1 with one `::error::` line per problem.
+Exits 0 only when, by the commit its tag names, every reference contains
+every floor's migration. Anything else exits 1 with one `::error::` line per problem.
 
-THE HAZARD. Database migrations only move forward. A rollback replaces the
-images and leaves the database where it is, so an image older than an
+THE HAZARD. Database migrations only move forward. A rollback (or a release
+or redeploy that names an old image) replaces the images and leaves the
+database where it is, so an image older than an
 irreversible migration runs against a schema it has never seen. Core migration
 20261213000017_audit_event_and_drop_oauth_tokens (core commit cf4d389, CORE
-#166, AZURE #127) drops three `Account` columns. The NextAuth Prisma adapter's
+#166) drops three `Account` columns. The NextAuth Prisma adapter's
 getUserByAccount reads `Account` with `include: { user: true }`, which selects
 every scalar the image's Prisma schema declares, so every image built before
 cf4d389 names the dropped columns in its SELECT and every sign-in fails.
@@ -43,6 +44,17 @@ when it is an ancestor, and `diverged` when it is on another line of history
 that never merged the floor. Build times, run ids and catalog order are
 proxies for that answer and can each be wrong (a rebuild of an old commit is
 newer by every clock).
+
+WHAT IT TRUSTS. The commit comes from the image TAG, and the tag is not
+covered by the signature (the same limit verify_image_signature.sh documents
+for the role): the check trusts that the tag names the commit the digest was
+built from. For references that come from 230 or the release catalog the tag
+and digest were written together by the build and are consistent. A reference
+spliced by hand from one image's tag and another image's digest could name a
+post-floor commit on a pre-floor image and pass this check. Binding the commit
+to the signature (for instance cosign verify with
+--certificate-github-workflow-sha and the full commit) is a follow-up, not
+something this script does.
 
 WHY FAIL CLOSED. The question this script answers is "can anyone sign in
 after this deploy?". When it cannot get an answer -- the token is missing,
@@ -82,9 +94,10 @@ is only refusing to build a URL out of a value that is not a path segment.
 test_check_rollback_schema_floor.py fails if the two copies of the patterns
 drift apart.
 
-Cloud-neutral and shared surface: the AWS appliance carries the same hazard
-(saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#168) and is meant to receive
-this file and its test unchanged. It is not yet a sibling_shared_files.py row:
+Cloud-neutral and shared surface: the Azure appliance (AZURE #127) and the AWS
+appliance (saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#168) are the mirror
+pair for this hazard, and the AWS appliance is meant to receive this file and
+its test unchanged. It is not yet a sibling_shared_files.py row:
 that manifest records a file only once both copies exist and agree.
 """
 
@@ -109,16 +122,16 @@ SCHEMA_FLOORS = (
         commit="cf4d-389b-f85a-c3ee-0485-3e5d-353a-bd08-2026-4624",
         migration="20261213000017_audit_event_and_drop_oauth_tokens",
         consequence=(
-            "rolling back past it stops all sign-in (Account columns dropped; "
-            "CORE #166, AZURE #127)"
+            "deploying an image older than it stops all sign-in (Account columns dropped; "
+            "CORE #166, core commit cf4d389)"
         ),
     ),
 )
 
 DEFAULT_API_URL = "https://api.github.com"
 TIMEOUT_SECONDS = 30
-#: Transient failures (network, 5xx, 429) are retried this many times in
-#: total before the check gives up and refuses.
+#: Transient failures (network, 5xx, rate limiting as 429 or 403) are retried
+#: this many times in total before the check gives up and refuses.
 ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 5
 
@@ -150,17 +163,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def urllib_fetch(url, headers, timeout):
-    """(url, headers, timeout) -> (HTTP status, body); OSError on transport failure.
+    """(url, headers, timeout) -> (HTTP status, body, response headers); OSError on transport failure.
 
-    main() takes any callable of this shape as `fetch`.
+    The response headers come back as a dict with lower-cased names. main()
+    takes any callable of this shape as `fetch`.
     """
     request = urllib.request.Request(url, headers=dict(headers), method="GET")
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read()
+            return response.status, response.read(), lower_headers(response.headers)
     except urllib.error.HTTPError as error:
-        return error.code, error.read() or b""
+        return error.code, error.read() or b"", lower_headers(error.headers)
+
+
+def lower_headers(headers):
+    return {str(name).lower(): str(value) for name, value in (headers or {}).items()}
+
+
+def rate_limited(code, headers):
+    """GitHub signals a primary or secondary rate limit as 429, or as 403 with
+    x-ratelimit-remaining: 0 or a retry-after header. All are transient."""
+    if code == 429:
+        return True
+    return code == 403 and (headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers)
 
 
 def floor_commit(floor):
@@ -200,14 +226,24 @@ def compare_status(api_url, owner, repo, base, head, token, fetch, sleep):
         if attempt > 1:
             sleep(RETRY_DELAY_SECONDS * (attempt - 1))
         try:
-            code, body = fetch(url, headers, TIMEOUT_SECONDS)
+            code, body, response_headers = fetch(url, headers, TIMEOUT_SECONDS)
         except OSError as error:
             # The exception text never carries the request headers.
             last = f"network error ({type(error).__name__})"
             continue
-        if code == 429 or code >= 500:
+        response_headers = lower_headers(response_headers)
+        if rate_limited(code, response_headers):
+            last = f"GitHub answered HTTP {code} (rate limited)"
+            continue
+        if code >= 500:
             last = f"GitHub answered HTTP {code}"
             continue
+        if code == 403:
+            raise Unchecked(
+                "GitHub answered HTTP 403 (the token cannot read the core, or "
+                "GitHub is rate limiting this run without saying so in its "
+                "headers; re-run later if the token is known to be good)"
+            )
         if code != 200:
             raise Unchecked(
                 f"GitHub answered HTTP {code} (an unknown or ambiguous short "
@@ -230,7 +266,7 @@ def main(argv, environ, fetch=urllib_fetch, out=None, sleep=time.sleep):
     problems = []  # (role, reference, reason) rows for the summary
 
     def refuse(role, reference, reason):
-        print(f"::error::Rollback schema floor: {role} {escape(reference)}: {escape(reason)}", file=out)
+        print(f"::error::Schema floor: {role} {escape(reference)}: {escape(reason)}", file=out)
         problems.append((role, reference, reason))
 
     args = list(argv)
@@ -308,10 +344,11 @@ def finish(problems, environ, out):
     summary = environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         lines = [
-            "## Rollback refused: schema floor",
+            "## Deploy refused: schema floor",
             "",
             "A database migration cannot be undone by deploying older images. These "
-            "references could not be shown to contain every recorded schema floor "
+            "references, by the core commit their tags name, are below or could not be "
+            "checked against a recorded schema floor "
             "(scripts/ci/check_rollback_schema_floor.py):",
             "",
             "| Role | Reference | Reason |",

@@ -5863,7 +5863,8 @@ class PlanFingerprintVectorTests(unittest.TestCase):
 # Rollback schema floor (AZURE #127, CORE #166). Core migration 20261213000017
 # dropped three Account columns, so every image built before core cf4d389
 # fails every sign-in. scripts/ci/check_rollback_schema_floor.py refuses such
-# an image; these tests pin that both image-rolling-back routes still run it,
+# an image; these tests pin that every image-deploying route (210 in both
+# modes, 220) still runs it,
 # before anything is deployed, with a token that can only read the core.
 # The script's own behaviour is tested by test_check_rollback_schema_floor.py.
 # ---------------------------------------------------------------------------
@@ -5900,7 +5901,7 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
         self.assertLess(check, before, "the floor check must run before anything is deployed")
         return steps[check]
 
-    def test_210_refuses_a_rollback_below_a_floor_before_the_plan(self):
+    def test_210_refuses_an_image_below_a_floor_in_every_mode_before_the_plan(self):
         workflow = self.load(DEPLOY_WORKFLOW)
         steps = workflow["jobs"]["policy-gates"]["steps"]
         resolved = _step_index(
@@ -5910,10 +5911,24 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
         # refusal here means no plan runs. Before its own `terraform init` too.
         self.assertEqual(workflow["jobs"]["plan"]["needs"], "policy-gates")
         init = _step_index(steps, lambda s: s.get("name") == "Terraform init", "named Terraform init")
-        check = self.assert_floor_checked(steps, init, "inputs.deploy_mode == 'rollback'")
+        # No condition at all: a release with a hand-typed pre-floor reference
+        # breaks sign-in exactly as a rollback does (review of AZURE #127).
+        check = self.assert_floor_checked(steps, init, None)
         self.assertLess(resolved, steps.index(check), "the check must read the settled EFFECTIVE_* references")
         for role in ("api", "web", "migrator"):
             self.assertIn(f'{role} "$EFFECTIVE_{role.upper()}_IMAGE"', check["run"])
+        # Everything the check depends on must run in every mode as well.
+        python = _step_index(
+            steps, lambda s: str(s.get("uses", "")).startswith("actions/setup-python@"), "setting up Python"
+        )
+        guard = _step_index(
+            steps,
+            lambda s: "validate_core_source.sh" in str(s.get("run", "")) and steps.index(s) < steps.index(check),
+            "running the core source guard before the check",
+        )
+        for index in (python, guard):
+            self.assertLess(index, steps.index(check))
+            self.assertNotIn("deploy_mode", str(steps[index].get("if", "")), steps[index].get("name"))
 
     def test_220_refuses_an_image_below_a_floor_before_redeploying(self):
         steps = self.load("220-fast-redeploy.yml")["jobs"]["refresh"]["steps"]

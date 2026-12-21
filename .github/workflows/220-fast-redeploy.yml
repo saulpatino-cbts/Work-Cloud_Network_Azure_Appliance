@@ -159,8 +159,9 @@ jobs:
       # core cf4d389 fails every sign-in). Same three steps as 210's policy
       # gates: the shared core-source guard, a core-scoped contents:read
       # token, and scripts/ci/check_rollback_schema_floor.py, which refuses
-      # (fail closed) unless every supplied image provably descends from every
-      # recorded floor. Runs for every redeploy, because the first step above
+      # (fail closed) unless the core commit each supplied image's tag names
+      # descends from every recorded floor (the tag is not signed; see the
+      # residual-risk note in 210). Runs for every redeploy, because the first step above
       # already refuses a run that names no image. 220 takes no migrator, so
       # only api and web are checked.
       - name: Validate upstream source (schema floor)
