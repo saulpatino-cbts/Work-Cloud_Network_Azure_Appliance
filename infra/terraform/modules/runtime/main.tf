@@ -93,16 +93,32 @@ resource "azurerm_key_vault_secret" "entra_client_secret" {
 #    key is kept as a retired key, which the rotation guard checks. This catches
 #    the likeliest mistake: editing CNA_CREDENTIAL_ENCRYPTION_KEY alone.
 #
-# What neither guard covers (README runbook): the first deploy of #140 on an
-# existing environment with previous keys unset (no fingerprint exists yet), and
-# a single deploy that both empties the previous-keys list and changes the
-# current key. In both, an out-of-sync GitHub secret overwrites the vault key.
-# Key Vault keeps the overwritten version, so the old key stays recoverable and
-# can be restored as a retired key.
+# Two cases need the plan rather than the configuration, and 210 refuses them
+# with scripts/ci/refuse_credential_keyring_plan.py before every workload apply:
+# the first deploy of #140 on an existing environment with previous keys unset
+# (no fingerprint exists yet, and the live key is not read), and a single deploy
+# that both empties the previous-keys list and changes the current key. The plan
+# holds the refreshed vault value, so the script refuses any change of this
+# secret's value that does not keep the outgoing key as a retired one. A local
+# apply outside 210 does not run it; Key Vault keeps every overwritten version.
 #
-# expiration_date stays ignored for the reason the other secrets give (a
-# metadata-only expiry update fails the vault policy). A key change creates a
-# new version that keeps the live version's expiry, hence the expiry guard.
+# Expiry. A metadata-only expiry update fails the vault policy, so the expiry in
+# configuration must equal the live one whenever the value is unchanged, and a
+# key change (which writes a new version) carries a fresh expiry: the
+# secret_expiration_date 210 pins for the run. The live expiry comes from the
+# ARM listing below, which holds metadata only (never a value), works whether or
+# not the secret exists yet, and is read on every plan. No clock is read here.
+data "azapi_resource_list" "credential_key_expiry" {
+  type      = "Microsoft.KeyVault/vaults/secrets@2023-07-01"
+  parent_id = var.key_vault_id
+  # Unix-seconds expiry of each credential secret's latest version, or null
+  # when the secret does not exist (first deploy, or keyring not yet created).
+  response_export_values = {
+    current  = "value[?name=='cna-credential-encryption-key'].properties.attributes.exp | [0]"
+    previous = "value[?name=='cna-credential-encryption-keys-previous'].properties.attributes.exp | [0]"
+  }
+}
+
 data "azurerm_key_vault_secret" "credential_encryption_key_live" {
   count        = local.credential_keys_previous_configured ? 1 : 0
   name         = "cna-credential-encryption-key"
@@ -114,10 +130,22 @@ locals {
   credential_keys_previous            = local.credential_keys_previous_configured ? split(",", var.credential_encryption_keys_previous) : []
   # The vault's live current key; "" when not read (no previous keys configured).
   credential_key_live = try(data.azurerm_key_vault_secret.credential_encryption_key_live[0].value, "")
-  # The live version's expiry, which a new version would inherit.
-  credential_key_live_expiry = try(data.azurerm_key_vault_secret.credential_encryption_key_live[0].expiration_date, "")
   # True when this apply would write a different current key than the vault holds.
   credential_key_changing = nonsensitive(local.credential_key_live != "" && local.credential_key_live != var.credential_encryption_key)
+
+  # Live expiries as RFC 3339 UTC, the format the azurerm provider records, or
+  # null when the secret does not exist yet.
+  credential_key_exp_current          = try(data.azapi_resource_list.credential_key_expiry.output.current, null)
+  credential_key_exp_previous         = try(data.azapi_resource_list.credential_key_expiry.output.previous, null)
+  credential_key_live_expiry_current  = local.credential_key_exp_current == null ? null : timeadd("1970-01-01T00:00:00Z", "${local.credential_key_exp_current}s")
+  credential_key_live_expiry_previous = local.credential_key_exp_previous == null ? null : timeadd("1970-01-01T00:00:00Z", "${local.credential_key_exp_previous}s")
+
+  # A key change writes new versions of both secrets (the outgoing key joins
+  # the previous-keys list), each with the run's pinned expiry. Otherwise each
+  # keeps its live expiry, so no metadata-only update is planned; a secret that
+  # does not exist yet is created with the pinned expiry.
+  credential_key_expiry           = local.credential_key_changing || local.credential_key_live_expiry_current == null ? var.secret_expiration_date : local.credential_key_live_expiry_current
+  credential_keys_previous_expiry = local.credential_key_changing || local.credential_key_live_expiry_previous == null ? var.secret_expiration_date : local.credential_key_live_expiry_previous
 }
 
 # Fingerprint of the current key as of the last apply. `input` is ignored after
@@ -139,11 +167,9 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
   value           = var.credential_encryption_key
   key_vault_id    = var.key_vault_id
   content_type    = "AES-256 key for encrypting stored credentials"
-  expiration_date = var.secret_expiration_date
+  expiration_date = local.credential_key_expiry
 
   lifecycle {
-    ignore_changes = [expiration_date]
-
     # Rotation guard: the vault's live current key is the GitHub copy or is
     # kept as a retired key. Vacuous when previous keys are not configured.
     precondition {
@@ -156,13 +182,6 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
     precondition {
       condition     = nonsensitive(terraform_data.credential_encryption_key_fingerprint.output == sha256(var.credential_encryption_key)) || local.credential_key_changing
       error_message = "CNA_CREDENTIAL_ENCRYPTION_KEY changed without keeping the outgoing key in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Changing the current key alone makes stored credentials unreadable; follow the README credential-key rotation runbook."
-    }
-
-    # A key change writes a new version that inherits the live version's
-    # expiry; refuse one that would expire within 7 days of this plan.
-    precondition {
-      condition     = !local.credential_key_changing || local.credential_key_live_expiry == "" || try(timecmp(local.credential_key_live_expiry, timeadd(plantimestamp(), "168h")) > 0, false)
-      error_message = "cna-credential-encryption-key expires within 7 days, and a key change keeps that expiry. Renew the secret's expiry under the vault policy first; see the README credential-key rotation runbook."
     }
 
     # After the apply the vault's current key IS var.credential_encryption_key.
@@ -189,22 +208,19 @@ resource "azurerm_key_vault_secret" "credential_encryption_key" {
 # (not the versionless URI) so web and api switch keyrings in one apply rather
 # than on Key Vault's independent 30-minute refresh.
 #
-# expiration_date stays ignored for the reason the other secrets give: a
-# metadata-only expiry update fails the vault policy. A new version therefore
-# keeps the expiry the secret was created with, exactly as every other runtime
-# secret here does; the vault-policy rotation the README describes for them
-# applies to this one too.
+# Expiry follows the current key's rule above: the live expiry while the
+# current key is unchanged (an edit that only drops a retired key keeps it), and
+# the run's pinned secret_expiration_date when the secret is created or a key
+# change rewrites it.
 resource "azurerm_key_vault_secret" "credential_encryption_keys_previous" {
   count           = nonsensitive(var.credential_encryption_keys_previous != "") ? 1 : 0
   name            = "cna-credential-encryption-keys-previous"
   value           = var.credential_encryption_keys_previous
   key_vault_id    = var.key_vault_id
   content_type    = "Comma-separated retired AES-256 credential keys (decrypt-only)"
-  expiration_date = var.secret_expiration_date
+  expiration_date = local.credential_keys_previous_expiry
 
   lifecycle {
-    ignore_changes = [expiration_date]
-
     # The workload variable already refuses a list holding the current key;
     # this repeats it at the module boundary against the value the vault will
     # hold after this apply. A list holding the current key would make the app

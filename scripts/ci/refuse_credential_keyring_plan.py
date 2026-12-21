@@ -1,0 +1,179 @@
+"""
+Refuse a workload plan that would lose a credential encryption key (issue #140).
+
+210-deploy runs this on each saved workload plan right before `terraform apply`,
+beside refuse_destructive_plan.py. The current key
+(module.runtime.azurerm_key_vault_secret.credential_encryption_key) and the
+retired, decrypt-only keys
+(module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0])
+are both managed from GitHub secrets, so a wrong secret edit is a wrong Key
+Vault write. Terraform's own preconditions cover what can be checked inside the
+configuration; this check covers what can only be seen in the plan, because it
+compares the state Terraform refreshed from the vault (`before`) with what the
+apply would leave (`after`):
+
+Rule 1 - a current key is never dropped. When the plan changes or deletes the
+  current key that exists in the vault, the outgoing key must be in the
+  previous-keys list the apply leaves behind. This closes the cases the
+  Terraform guards cannot see: the first #140 deploy on an existing environment
+  (no fingerprint recorded yet) with a GitHub secret out of sync with the vault,
+  and a single deploy that empties the previous-keys list and changes the
+  current key. A first deploy, where the secret is created, is allowed.
+
+Rule 2 - a retired key is only dropped after re-encryption. When the plan
+  removes a key from the previous-keys list (or deletes the list), other than
+  the key being promoted to current, the environment variable
+  CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION must equal the keyring version
+  the apply is replacing: "<current-key version>+<previous-keys version>", which
+  is the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under. 210 reads
+  it from the GitHub variable of the deployment environment (`dev`, or `hub` for
+  prod). Key Vault versions are per vault, so a confirmation recorded for one
+  environment can never satisfy another, and a confirmation left over from an
+  earlier rotation never matches a later one.
+
+Nothing printed here contains a key: the plan JSON holds the sensitive values,
+and only their comparison results are reported. The expected version is not
+printed either, so the confirmation has to come from the re-encrypt evidence.
+
+Usage:
+  terraform show -json tfplan | python3 refuse_credential_keyring_plan.py
+  python3 refuse_credential_keyring_plan.py plan.json
+
+Environment:
+  PLAN_LABEL                                     optional name for messages.
+  CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION  optional; see rule 2.
+
+Exit status 0 when the plan keeps every key it must keep, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+CURRENT = "module.runtime.azurerm_key_vault_secret.credential_encryption_key"
+PREVIOUS = "module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0]"
+RUNBOOK = "See the README credential-key rotation runbook."
+
+
+def _find(plan: dict, address: str) -> dict | None:
+    for change in plan.get("resource_changes") or []:
+        if change.get("address") == address:
+            return change.get("change") or {}
+    return None
+
+
+def _value(side: dict | None) -> str | None:
+    if not isinstance(side, dict):
+        return None
+    value = side.get("value")
+    return value if isinstance(value, str) else None
+
+
+def _unknown(change: dict | None, attribute: str) -> bool:
+    if not change:
+        return False
+    after_unknown = change.get("after_unknown")
+    return isinstance(after_unknown, dict) and bool(after_unknown.get(attribute))
+
+
+def _keys(value: str | None) -> set[str]:
+    if not value:
+        return set()
+    return {key.strip() for key in value.split(",") if key.strip()}
+
+
+def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
+    errors: list[str] = []
+    current = _find(plan, CURRENT)
+    previous = _find(plan, PREVIOUS)
+
+    current_actions = set((current or {}).get("actions") or [])
+    previous_actions = set((previous or {}).get("actions") or [])
+
+    if current is None:
+        # The workload configuration always declares the current key; a plan
+        # without it is not a plan this check understands.
+        return [f"{label}: the plan has no {CURRENT}; refusing rather than guessing."]
+
+    current_before = _value(current.get("before"))
+    current_after = None if "delete" in current_actions and "create" not in current_actions else _value(current.get("after"))
+    current_after_unknown = _unknown(current, "value")
+
+    # The previous-keys list as it is now and as the apply leaves it.
+    if previous is None:
+        previous_before_value = None
+        previous_after_value = None
+        previous_after_unknown = False
+    else:
+        previous_before_value = _value(previous.get("before"))
+        if "delete" in previous_actions and "create" not in previous_actions:
+            previous_after_value = None
+        else:
+            previous_after_value = _value(previous.get("after"))
+        previous_after_unknown = _unknown(previous, "value")
+    previous_before = _keys(previous_before_value)
+    previous_after = _keys(previous_after_value)
+
+    if current_after_unknown or previous_after_unknown:
+        return [
+            f"{label}: a credential key value is unknown at plan time, so the plan cannot be checked "
+            f"for a lost key. Credential keys come only from GitHub secrets and are always known. {RUNBOOK}"
+        ]
+
+    # Rule 1: the outgoing current key is kept as a retired key.
+    if current_before is not None and current_before != current_after:
+        if current_before not in previous_after:
+            errors.append(
+                f"{label}: this plan replaces or removes the credential key currently stored in Key Vault "
+                "(cna-credential-encryption-key) without keeping it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. "
+                "Either CNA_CREDENTIAL_ENCRYPTION_KEY is out of sync with the vault for this environment, or the "
+                "previous-keys list was emptied in the same deploy that changes the current key. Applying would make "
+                f"stored credentials unreadable. Nothing is applied. {RUNBOOK}"
+            )
+
+    # Rule 2: a retired key leaves the list only after re-encryption.
+    dropped = previous_before - previous_after - ({current_after} if current_after else set())
+    if dropped:
+        current_version = (current.get("before") or {}).get("version") or ""
+        previous_version = ((previous or {}).get("before") or {}).get("version") or ""
+        expected = f"{current_version}+{previous_version}"
+        if not current_version or not previous_version:
+            errors.append(
+                f"{label}: this plan retires a credential key but the keyring version it replaces is not "
+                f"recorded in the plan, so the retirement cannot be confirmed. Nothing is applied. {RUNBOOK}"
+            )
+        elif confirmed_version.strip() != expected:
+            state = "is not set" if not confirmed_version.strip() else "does not match the keyring version this apply replaces"
+            errors.append(
+                f"{label}: this plan removes a retired key from CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS, but "
+                f"CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION {state}. Set that variable on this environment "
+                "to the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under, and only after a dry run in "
+                f"this environment exited 0 with stale=0 and failed=0. Nothing is applied. {RUNBOOK}"
+            )
+
+    return errors
+
+
+def main() -> int:
+    label = os.environ.get("PLAN_LABEL", "workload plan")
+    confirmed = os.environ.get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION", "")
+
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            plan = json.load(f)
+    else:
+        plan = json.load(sys.stdin)
+
+    errors = check(plan, confirmed, label)
+    if errors:
+        for error in errors:
+            print(f"::error::{error}", file=sys.stderr)
+        return 1
+    print(f"{label}: no credential encryption key is lost by this plan.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

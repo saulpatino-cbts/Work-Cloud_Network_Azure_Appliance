@@ -20,9 +20,13 @@ read. So this guard pins four facts:
     both apps to the new keyring together.
   * The re-encrypt jobs run the web image with the web app's environment and
     secrets, are manual-trigger only, and only the apply job passes `--apply`.
-  * Terraform owns the current key's Key Vault value (no `ignore_changes` on
-    `value`) and guards every change with preconditions, a fingerprint and a
-    postcondition, so key changes go only through the GitHub secrets.
+  * Terraform owns the current key's Key Vault value and expiry (no
+    `ignore_changes`) and guards every change with preconditions, a
+    fingerprint and a postcondition, so key changes go only through the GitHub
+    secrets. A key change carries the run's pinned `secret_expiration_date`,
+    no clock is read in Terraform, and 210 runs
+    `refuse_credential_keyring_plan.py` after each workload refusal step
+    (its behaviour is tested by `test_refuse_credential_keyring_plan.py`).
   * In `saas` the api app carries neither the retired-keys env var nor the
     retired-keys Container App secret.
 The behaviour behind these lines (variable validation, the empty-list case,
@@ -239,14 +243,14 @@ class RuntimeModuleTests(unittest.TestCase):
         )
         self.assertIsNotNone(body)
         text = squash(body)
-        lifecycle = re.search(r"ignore_changes = \[([^\]]*)\]", text)
-        self.assertIsNotNone(lifecycle, "expected ignore_changes on expiration_date")
         self.assertNotIn(
-            "value",
-            lifecycle.group(1),
-            "Terraform must own the current key's value; ignoring it lets the vault drift from the GitHub secret",
+            "ignore_changes",
+            text,
+            "Terraform must own the current key's value (or the vault drifts from the GitHub secret) "
+            "and its expiry (or a key change inherits a stale one)",
         )
-        self.assertGreaterEqual(text.count("precondition {"), 3)
+        self.assertIn("expiration_date = local.credential_key_expiry", text)
+        self.assertGreaterEqual(text.count("precondition {"), 2)
         self.assertIn(
             "contains(local.credential_keys_previous, local.credential_key_live)", text
         )
@@ -256,6 +260,37 @@ class RuntimeModuleTests(unittest.TestCase):
         whole = squash(lines)
         self.assertIn('resource "terraform_data" "credential_encryption_key_fingerprint"', whole)
         self.assertIn('data "azurerm_key_vault_secret" "credential_encryption_key_live"', whole)
+
+    def test_key_change_carries_the_pinned_expiry(self):
+        lines = []
+        for path in terraform_files():
+            if Path(path).parent == RUNTIME:
+                lines.extend(code_lines(path))
+        whole = squash(lines)
+        self.assertIn('data "azapi_resource_list" "credential_key_expiry"', whole)
+        for local in ("credential_key_expiry", "credential_keys_previous_expiry"):
+            with self.subTest(local=local):
+                self.assertRegex(
+                    whole,
+                    r"%s = local\.credential_key_changing \|\| local\.credential_key_live_expiry_\w+ == null "
+                    r"\? var\.secret_expiration_date : local\.credential_key_live_expiry_\w+" % local,
+                )
+        body = block_body(
+            lines,
+            r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_keys_previous"\s*\{',
+        )
+        text = squash(body)
+        self.assertNotIn("ignore_changes", text)
+        self.assertIn("expiration_date = local.credential_keys_previous_expiry", text)
+
+    def test_no_clock_is_read_in_terraform(self):
+        # The plan binding (AZURE #126) needs a plan body that does not depend
+        # on when it was made; expiries come from the pinned
+        # secret_expiration_date 210 passes in.
+        for path in terraform_files():
+            with self.subTest(path=str(path)):
+                text = "\n".join(code_lines(path))
+                self.assertNotRegex(text, r"\b(plantimestamp|timestamp)\s*\(")
 
 class ReencryptJobTests(unittest.TestCase):
     def job(self):
@@ -311,6 +346,35 @@ class WorkflowTests(unittest.TestCase):
                             len(lines[index + 1]) - len(lines[index + 1].lstrip()), indent
                         )
         self.assertGreaterEqual(bound, 5, "expected 210 x3, 350 and 360 to bind the current key")
+
+    def test_keyring_plan_check_follows_every_workload_refusal(self):
+        lines = read(WORKFLOWS / "210-deploy.yml").splitlines()
+        refusal = 'python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"'
+        check = 'run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"'
+        binding = (
+            "CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: "
+            "${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}"
+        )
+        workload_refusals = [
+            i for i, line in enumerate(lines)
+            if refusal in line and "/workload" in "\n".join(lines[max(0, i - 6):i])
+        ]
+        self.assertEqual(len(workload_refusals), 2, "expected the apply_platform and apply workload refusals")
+        for index in workload_refusals:
+            with self.subTest(line=index + 1):
+                # The next step, before anything else runs, is the keyring check.
+                following = lines[index + 1:]
+                step = next(i for i, line in enumerate(following) if line.strip().startswith("- name:"))
+                block = []
+                for line in following[step + 1:]:
+                    if line.strip().startswith("- name:"):
+                        break
+                    block.append(line.strip())
+                self.assertIn(check, block)
+                self.assertIn(binding, block)
+                self.assertNotIn("continue-on-error: true", block)
+                self.assertFalse(any(line.startswith("if:") for line in block))
+        self.assertEqual(sum(check in line for line in lines), 2)
 
     def test_retired_keys_only_ever_appear_as_env_values(self):
         allowed = re.compile(

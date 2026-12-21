@@ -25,9 +25,11 @@ output "api_token_secret_name" {
 # Versioned IDs (<vault>/secrets/<name>/<version>), not versionless: the
 # Container Apps pin the credential keyring to exactly these versions so web and
 # api change keyrings together, in the apply that changes them (issue #140).
-# Built from versionless_id + version, which a refresh reads from the latest
-# Key Vault version, so a version written outside Terraform (the current key's
-# value is ignored by Terraform) is picked up by the next plan.
+# Built from versionless_id + version. Both secrets' values are managed from
+# the GitHub secrets, so a key change is a new version written by the 210 apply
+# itself, and the Container Apps move to it in that same apply. A refresh reads
+# the latest Key Vault version, so a version written outside Terraform would be
+# picked up by the next plan, but the runbook never writes one.
 output "credential_encryption_key_secret_id" {
   description = "Versioned Key Vault secret ID of the current credential encryption key"
   value       = "${azurerm_key_vault_secret.credential_encryption_key.versionless_id}/${azurerm_key_vault_secret.credential_encryption_key.version}"
