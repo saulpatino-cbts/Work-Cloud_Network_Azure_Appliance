@@ -6264,5 +6264,72 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
             self.assertIn(f'ARGS+=("$INPUT_{role.upper()}_IMAGE")', check["run"])
 
 
+
+# ---------------------------------------------------------------------------
+# Target subscription is verified, never skipped (AZURE #29, AWS #52). Every
+# "Verify target subscription" step used to skip the ID comparison when
+# AZURE_SUBSCRIPTION_ID was empty or `none`, so a GitHub environment with the
+# secret missing ran against whatever subscription the login landed in. The
+# step now refuses that; the name check stays optional by design.
+# ---------------------------------------------------------------------------
+TARGET_SUBSCRIPTION_STEP = "Verify target subscription"
+TARGET_SUBSCRIPTION_ROUTES = {
+    "000-bootstrap-backend.yml": 1,
+    "210-deploy.yml": 2,
+    "330-teardown.yml": 2,
+}
+
+
+class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
+    LOGGED_IN = "44444444-4444-4444-8444-444444444444"
+
+    def steps(self):
+        found = []
+        for name in sorted(TARGET_SUBSCRIPTION_ROUTES):
+            workflow = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            for job_id, job in workflow["jobs"].items():
+                for step in job.get("steps", []):
+                    if step.get("name") == TARGET_SUBSCRIPTION_STEP:
+                        found.append((f"{name}:{job_id}", step))
+        return found
+
+    def test_every_route_still_verifies_the_subscription(self):
+        counts = {}
+        for label, step in self.steps():
+            counts[label.split(":")[0]] = counts.get(label.split(":")[0], 0) + 1
+            self.assertNotIn("continue-on-error", step, label)
+            self.assertNotIn("if", step, f"{label}: the check must not be conditional")
+        self.assertEqual(counts, TARGET_SUBSCRIPTION_ROUTES)
+
+    def run_step(self, step, expected):
+        body = step["run"].replace("${{ secrets.AZURE_SUBSCRIPTION_ID }}", expected)
+        self.assertNotIn("${{", body, "the step reads an expression this test does not model")
+        stub = (
+            'az() { case "$*" in *"--query id"*) echo "$STUB_SUB_ID" ;; '
+            '*"--query name"*) echo stub-subscription ;; *) return 2 ;; esac; }\n'
+        )
+        env = dict(os.environ, STUB_SUB_ID=self.LOGGED_IN, VAR_TARGET_SUBSCRIPTION_NAME="")
+        return subprocess.run(
+            [BASH, "-e", "-c", stub + body], capture_output=True, text=True, env=env, timeout=30
+        )
+
+    def test_a_missing_or_wrong_subscription_fails_closed(self):
+        require_bash(self)
+        cases = {
+            "": "is not set",
+            "none": "is not set",
+            "55555555-5555-4555-8555-555555555555": "expects",
+        }
+        for label, step in self.steps():
+            for expected, message in cases.items():
+                with self.subTest(route=label, expected=expected):
+                    result = self.run_step(step, expected)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(message, result.stdout + result.stderr)
+            with self.subTest(route=label, expected="match"):
+                result = self.run_step(step, self.LOGGED_IN)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

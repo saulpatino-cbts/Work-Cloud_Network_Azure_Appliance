@@ -842,7 +842,7 @@ Configuration comes from three places, in this order of authority:
 
 | Kind | Name | Purpose |
 |---|---|---|
-| Secret | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC identity for every workflow |
+| Secret | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC identity for every workflow. `AZURE_SUBSCRIPTION_ID` is mandatory: every "Verify target subscription" step (`000`, `210`, `330`) refuses to continue when it is empty or `none`, or differs from the subscription the login reached |
 | Secret | `FRONTDOOR_CERTIFICATE_PFX_PASSWORD` | Front Door certificate (`100` checks it, `210` verify uses it) |
 | Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230`) and to manage repository variables |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |

@@ -493,7 +493,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi
@@ -692,7 +696,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi
