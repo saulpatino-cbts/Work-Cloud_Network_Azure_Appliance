@@ -259,8 +259,9 @@ jobs:
       # the same reason (AWS #136 / Azure #96) — see the NOTE at the inputs.
       # Both jobs carry the identical condition and
       # test_workflow_regressions.py asserts that they still do.
+      # Python runs in every mode, not only rollback: the schema floor check
+      # below (AZURE #127) runs for releases too.
       - name: Set up Python
-        if: inputs.deploy_mode == 'rollback'
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
@@ -392,6 +393,72 @@ jobs:
               echo "| migrator | \`${MIGRATOR_IMAGE}\` |"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # Schema floor (AZURE #127, CORE #166). A deploy swaps the images and
+      # leaves the database alone, and some core migrations cannot be run
+      # backwards: 20261213000017 dropped three Account columns, so every image
+      # built before core cf4d389 fails every sign-in. Nothing above can see
+      # that -- the catalog, the tag and the signature are all valid for an old
+      # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
+      # history whether each image's tagged commit descends from every recorded
+      # floor, and refuses (fail closed) when it cannot get an answer.
+      #
+      # It runs in EVERY deploy mode, on the EFFECTIVE_* references the step
+      # above settled: a rollback (catalog-resolved or explicit previous_*)
+      # and a release alike. A release normally carries the newest build, but
+      # its inputs are free text, and a hand-typed pre-floor reference in a
+      # release breaks sign-in exactly as a rollback to it would.
+      #
+      # Residual risk: the commit comes from the image TAG, which the
+      # signature does not cover (the limit verify_image_signature.sh documents
+      # for the role). References from 230 and the catalog carry a tag and
+      # digest that belong together; a hand-spliced tag@digest could name a
+      # post-floor commit on a pre-floor image and pass. Binding the commit to
+      # the signature (cosign --certificate-github-workflow-sha with the full
+      # sha) is a follow-up.
+      #
+      # Checked once, here, before any plan. The plan job does not repeat it:
+      # it re-resolves from the same inputs and the same committed catalog at
+      # the same github.sha (the conditions are asserted equal by
+      # test_workflow_regressions.py), so it cannot arrive at different
+      # references, and this job failing stops the run before the plan job
+      # starts. The apply jobs deploy the plan job's outputs, nothing else.
+      #
+      # The guard and the token below follow 230's pattern: validate the core
+      # variables with the one shared guard, then mint a token scoped to the
+      # core repository with contents:read and nothing more.
+      - name: Validate upstream source (schema floor)
+        working-directory: .
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+        # One shared guard -- scripts/ci/validate_core_source.sh -- so that no
+        # two workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads the core's commit history (the compare API) and nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse an image below a schema floor
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          python3 scripts/ci/check_rollback_schema_floor.py \
+            api "$EFFECTIVE_API_IMAGE" \
+            web "$EFFECTIVE_WEB_IMAGE" \
+            migrator "$EFFECTIVE_MIGRATOR_IMAGE"
 
       - name: Set up Terraform
         # The Terraform CLI version is pinned once, in the composite action.

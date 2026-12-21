@@ -70,6 +70,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must still exercise the link end to end (#125). The token in the URL path
   reaches Front Door access logs; the redaction / retention / acceptance
   decision is recorded on #125 for a human.
+- **An image below a schema floor is refused
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127),
+  from [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166);
+  AWS mirror [AWS #168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168)).**
+  Core PR #258 (`cf4d389`) added migration
+  `20261213000017_audit_event_and_drop_oauth_tokens`, which drops three
+  `Account` columns. Every image built before it selects those columns on
+  sign-in, so deploying one (by rollback or otherwise) leaves existing sessions
+  working and stops every new sign-in, and the migration cannot be undone.
+  Nothing in the deploy path knew: the catalog, the tag and the signature are
+  all valid for an old image. New `scripts/ci/check_rollback_schema_floor.py`
+  holds a table of schema floors (core commit, migration, consequence) and asks
+  the core's compare API whether the commit each image's tag names descends
+  from every floor; `behind` or `diverged` is refused, and so is any outcome it
+  cannot read (missing token, HTTP or network error, unknown short sha,
+  unparseable reference); rate limiting (429, or 403 with
+  `x-ratelimit-remaining: 0` or `retry-after`) is retried, then refused — fail
+  closed, no override flag. `210` runs it in the `policy-gates` job in every
+  deploy mode — release, catalog-resolved rollback and explicit `previous_*`
+  rollback alike — on the settled references, before the plan; `220` runs it
+  for every image it is handed, before `az containerapp update`. Both first
+  run `validate_core_source.sh` and mint a core-scoped `contents: read` App
+  token, as `230` does, so both jobs join the list
+  `test_every_workflow_that_trusts_the_core_variables_runs_the_guard` pins.
+  `test_check_rollback_schema_floor.py` (gated in `300-validate`) covers the
+  script offline, and `RollbackSchemaFloorWiringTests` pins the wiring. Once
+  the catalog's previous release is below a floor, a no-argument rollback is
+  refused and the operator names a post-floor release explicitly. Residual
+  risk: the check trusts the commit named by the image tag, which the
+  signature does not cover, so a hand-spliced tag@digest could pass it;
+  binding the commit to the signature is a follow-up. The script is
+  cloud-neutral and meant to be copied byte-identically to the AWS appliance
+  (AWS #168); it is **not** yet a `sibling_shared_files.py` row, because that
+  manifest records a file only once both copies exist and agree, so the shared
+  count stays eleven.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**

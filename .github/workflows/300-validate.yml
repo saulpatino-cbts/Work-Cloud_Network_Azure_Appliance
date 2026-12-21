@@ -90,6 +90,8 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      - name: Rollback schema floor guard regression tests (#127)
+        run: python3 scripts/ci/test_check_rollback_schema_floor.py
       # AZURE #124, mirroring AWS #159. Eleven files here are copies of the
       # AWS appliance's, and before this step one of them said so and only
       # that one was checked -- for the sentence, not for the bytes. The
