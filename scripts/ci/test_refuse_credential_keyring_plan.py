@@ -62,7 +62,7 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
         self.assertEqual(guard.check(plan(steady()), "", "t"), [])
 
     def test_first_deploy_out_of_sync_secret_is_refused(self):
-        # #140's first deploy on an existing environment: no previous keys and
+        # The first deploy after AZURE #140 on an existing environment: no previous keys and
         # a GitHub secret that differs from the vault. Terraform has no
         # fingerprint yet, so only the plan can show it.
         errors = guard.check(plan(secret(["update"], KEY_OLD, KEY_NEW)), "", "t")
