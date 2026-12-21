@@ -831,6 +831,7 @@ for SaaS. Set `FOUNDRY_ALLOW_CROSS_REGION=true` only after reviewing the client'
 requirements and approving the different region. `FOUNDRY_CHAT_DEPLOYMENT_SKU` defaults to
 `Standard`, which limits inference processing to the resource's Azure geography, not a single
 region. Choose a supported GPT chat model and version explicitly for the region and SKU.
+The local guards accept `gpt-6-sol` and `gpt-6.1-sol` pins, but do not check live availability.
 Azure automatic version upgrades are disabled; the client owner must plan updates before
 model retirement. `DataZoneStandard` allows
 processing within a Microsoft-defined data zone; `GlobalStandard` allows processing wherever

@@ -92,7 +92,7 @@ variable "chat_deployment_sku_name" {
   validation {
     condition = !var.chat_deployment_enabled || (
       (var.chat_model_name == null && var.chat_model_version == null && var.chat_deployment_sku_name != "Standard") ||
-      (can(regex("^gpt-(4(o(-mini)?|\\.[0-9]+(-mini|-nano)?)|5(\\.[0-9]+)?(-chat|-mini|-nano)?)$", var.chat_model_name)) && can(regex("^[a-zA-Z0-9][a-zA-Z0-9.-]*$", var.chat_model_version)))
+      (can(regex("^gpt-(4(o(-mini)?|\\.[0-9]+(-mini|-nano)?)|5(\\.[0-9]+)?(-chat|-mini|-nano)?|6(\\.1)?-sol)$", var.chat_model_name)) && can(regex("^[a-zA-Z0-9][a-zA-Z0-9.-]*$", var.chat_model_version)))
     )
     error_message = "Standard requires a supported GPT chat model and version in the Foundry region. For other SKUs, supply both or neither."
   }

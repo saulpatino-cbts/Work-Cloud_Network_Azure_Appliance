@@ -55,6 +55,25 @@ run "embeddings_cannot_be_used_for_chat" {
   expect_failures = [var.chat_deployment_sku_name]
 }
 
+run "gpt_6_chat_pin_is_preserved" {
+  command = plan
+  module {
+    source = "../../../modules/ai"
+  }
+  variables {
+    chat_deployment_sku_name = "GlobalStandard"
+    chat_model_name          = "gpt-6.1-sol"
+    chat_model_version       = "2026-09-29"
+  }
+  assert {
+    condition = (
+      azurerm_cognitive_deployment.chat[0].model[0].name == "gpt-6.1-sol" &&
+      azurerm_cognitive_deployment.chat[0].model[0].version == "2026-09-29"
+    )
+    error_message = "The planned chat deployment must retain the explicitly pinned GPT-6 model and version."
+  }
+}
+
 run "broader_sku_does_not_authorize_a_different_region" {
   command = plan
   module {

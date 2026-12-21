@@ -117,6 +117,7 @@ printf '{"ai_mode":"unknown"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.js
 expect_failure "invalid recorded drift mode" env GITHUB_WORKSPACE="$CATALOG_DIR" bash "$GUARD" drift
 printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
+: > "$ENV_FILE"
 GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_location=westeurope' "$ENV_FILE"
 grep -Fxq 'TF_VAR_region_short=weu' "$ENV_FILE"
@@ -130,6 +131,12 @@ env AZURE_FIREWALL_SKU_TIER=Premium FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard F
 grep -Fxq 'TF_VAR_firewall_sku_tier=Premium' "$ENV_FILE"
 grep -Fxq 'TF_VAR_foundry_allow_cross_region=true' "$ENV_FILE"
 grep -Fxq 'TF_VAR_foundry_chat_deployment_sku=GlobalStandard' "$ENV_FILE"
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-6.1-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-09-29 bash "$GUARD" deploy
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-6.1-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-09-29 GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
+grep -Fxq 'TF_VAR_foundry_chat_model_name=gpt-6.1-sol' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_chat_model_version=2026-09-29' "$ENV_FILE"
 expect_failure "multiline model in BYO" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
     FOUNDRY_CHAT_MODEL_NAME=$'test\nTF_VAR_unrelated=true' bash "$GUARD" deploy
 env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
