@@ -54,6 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   One step is left, and it is live. Purge the soft-deleted `cna-dev-eus2-aif`
   account, or let its retention lapse, before the next dev `210`. That run then
   creates the account under its own name. Steps are on #28.
+- **The 30-day delivery portal link is guarded at the edge
+  ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/125),
+  core #260 / core PR #263).** The core now serves the portal link as
+  `/api/portal/<token>` on the web tier, redirecting to a 300-second SAS with
+  `Cache-Control: private, no-store`; no Terraform change was needed, because
+  the only Front Door route already matches `/*` and declares no `cache` block.
+  `scripts/ci/test_frontdoor_portal_route_no_cache.py` (wired into `300`) now
+  keeps it that way: every route must match exactly `["/*"]`, no route may
+  declare a `cache` block (static or `dynamic`), every caching override must
+  say `cache_behavior = "Disabled"` and override no origin group, no rule may
+  rewrite or redirect the URL, and no response header action may rewrite
+  `Cache-Control` or `Referrer-Policy`; a value it cannot read as a literal is
+  a finding. Offline only; the first deploy carrying the core change
+  must still exercise the link end to end (#125). The token in the URL path
+  reaches Front Door access logs; the redaction / retention / acceptance
+  decision is recorded on #125 for a human.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
