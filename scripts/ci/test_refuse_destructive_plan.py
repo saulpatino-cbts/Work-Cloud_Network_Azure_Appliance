@@ -33,8 +33,10 @@ Same address, same configuration, same state. **A `removed` block protects the
 DEPLOY path only.** On the teardown path Terraform plans a real `delete`, and
 the object is destroyed.
 
-What that means here. `refuse_destructive_plan.py` runs on the two saved plans
-in `210-deploy` (platform and workload) and nowhere else. `330-teardown` runs
+What that means here. `refuse_destructive_plan.py` runs on the saved plans in
+`210-deploy` (three call sites: the platform plan and the published workload
+plan in `apply_platform`, and the re-planned workload plan in `apply`) and
+nowhere else. `330-teardown` runs
 NO Terraform at all — it deletes the whole resource group with
 `az group delete` (issue #94), which destroys the object whether or not it is
 still in state, and is above every Terraform resource-level protection. There
@@ -75,7 +77,8 @@ PROJECTS = (
 
 #: The minimum that makes a document a Terraform plan to the guard:
 #: `format_version` (a STATE document has it too) and `planned_values`, the
-#: plan-only marker that, unlike `resource_changes`, survives a no-op plan.
+#: plan-only marker that, unlike `resource_changes`, is present even in a plan
+#: over no resources at all.
 PLAN_FORMAT_VERSION = "1.2"
 PLAN_MARKERS = {
     "format_version": PLAN_FORMAT_VERSION,
@@ -317,7 +320,7 @@ class DestructivePlanTests(unittest.TestCase):
         self.assertIn("planned_values", result.stderr)
 
     def test_a_real_plan_with_no_resource_changes_is_accepted(self):
-        """A no-op release has no `resource_changes` and must still pass."""
+        """A plan over no resources has no `resource_changes` and must still pass."""
         result = self.run_guard_on(dict(PLAN_MARKERS))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

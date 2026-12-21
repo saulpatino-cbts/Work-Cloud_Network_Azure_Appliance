@@ -15,7 +15,9 @@ module also documents a TEARDOWN path, where 330 feeds it a saved
 `terraform plan -destroy` with PROTECTED_RESOURCE_ADDRESSES naming the deploy
 identity. That path does not exist here: Azure 330-teardown runs no Terraform
 and deletes whole resource groups with `az group delete` (issue #94), so this
-guard only ever sees the two deploy-path plans in 210. The fail-closed check
+guard only ever sees deploy-path plans: its three call sites in 210 are the
+platform plan and the published workload plan in `apply_platform`, and the
+re-planned workload plan in `apply`. The fail-closed check
 on the input document below is shared with the AWS copy; the module is not a
 byte-identical shared file and is deliberately absent from
 scripts/ci/sibling_shared_files.py.
@@ -76,8 +78,9 @@ def main() -> int:
     #     `terraform show -json` prints when the plan-file argument is left
     #     off; it has `format_version` but no `resource_changes`.
     #   * `resource_changes` must NOT be required: Terraform omits it when the
-    #     plan changes no resource, so requiring it would refuse every no-op
-    #     release. `planned_values` is present even then.
+    #     configuration and state hold no resources at all (a plan whose
+    #     resources are all unchanged still lists them with a `no-op` action).
+    #     `planned_values` is present in every plan, empty or not.
     #
     # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52).
     missing = [
