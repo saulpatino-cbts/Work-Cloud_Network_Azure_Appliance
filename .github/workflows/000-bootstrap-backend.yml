@@ -6,8 +6,9 @@ name: "000 · Bootstrap Backend"
 # workload RG into the selected environment state. The setup script writes the
 # TFSTATE_* GitHub Variables ahead of time; this workflow confirms them.
 #
-# State backend hardening (Azure only): enables blob versioning on the state
-# account (no lifecycle policy, no expiry — retention is an operator decision),
+# State backend hardening (Azure only): enables blob versioning and blob and
+# container soft-delete (TFSTATE_SOFT_DELETE_RETENTION_DAYS, default 30) on the
+# state account (no lifecycle policy, no version expiry),
 # creates the container through the control plane (no account key is read),
 # and grants the running identity Storage Blob Data Contributor on the state
 # CONTAINER. With `disable_shared_key` it then proves Entra ID access for this
@@ -323,33 +324,52 @@ jobs:
             sleep 15
           done
 
-      - name: Enable blob versioning on the state account
+      - name: Enable blob versioning and soft-delete on the state account
         # Every write of a state file keeps the previous one as a version, so a
-        # bad apply or a corrupted write can be recovered from. Deliberately NOT
-        # configured here: a lifecycle management policy, version expiry, or
-        # blob/container soft-delete retention. Each needs a retention period,
-        # which is an operator decision (README "Terraform state backend"), and
-        # a number chosen here would be a hardcoded value. Versions are kept
-        # until an operator decides otherwise.
+        # bad apply or a corrupted write can be recovered from. Blob and
+        # container soft-delete (#35, owner decision 2026-12-21) also make an
+        # accidental delete of a state blob or the container recoverable for
+        # TFSTATE_SOFT_DELETE_RETENTION_DAYS (repository variable, default 30,
+        # Azure allows 1-365). Deliberately NOT configured: a lifecycle
+        # management policy or version expiry; versions are kept until an
+        # operator decides otherwise.
+        env:
+          TFSTATE_SOFT_DELETE_RETENTION_DAYS: ${{ vars.TFSTATE_SOFT_DELETE_RETENTION_DAYS || '30' }}
         run: |
+          if ! [[ "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" =~ ^[1-9][0-9]{0,2}$ ]] \
+            || (( 10#$TFSTATE_SOFT_DELETE_RETENTION_DAYS > 365 )); then
+            echo "::error::TFSTATE_SOFT_DELETE_RETENTION_DAYS must be an integer from 1 to 365; got '$TFSTATE_SOFT_DELETE_RETENTION_DAYS'."
+            exit 1
+          fi
           az storage account blob-service-properties update \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --enable-versioning true \
+            --enable-delete-retention true \
+            --delete-retention-days "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" \
+            --enable-container-delete-retention true \
+            --container-delete-retention-days "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" \
             --only-show-errors \
             --output none
-          VERSIONING=$(az storage account blob-service-properties show \
+          PROPS="$(az storage account blob-service-properties show \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --query isVersioningEnabled \
-            --output tsv)
+            --query "[isVersioningEnabled, deleteRetentionPolicy.days, containerDeleteRetentionPolicy.days]" \
+            --output tsv | tr '\t' '\n')"
+          VERSIONING="$(sed -n 1p <<< "$PROPS")"
+          BLOB_RETENTION="$(sed -n 2p <<< "$PROPS")"
+          CONTAINER_RETENTION="$(sed -n 3p <<< "$PROPS")"
           if [[ "$VERSIONING" != "true" ]]; then
             echo "::error::Blob versioning on '${TFSTATE_STORAGE_ACCOUNT}' reads '$VERSIONING' after enabling it."
             exit 1
           fi
-          echo "Blob versioning is enabled on '${TFSTATE_STORAGE_ACCOUNT}'."
+          if [[ "$BLOB_RETENTION" != "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" || "$CONTAINER_RETENTION" != "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" ]]; then
+            echo "::error::Soft-delete retention on '${TFSTATE_STORAGE_ACCOUNT}' reads blob=$BLOB_RETENTION container=$CONTAINER_RETENTION, expected $TFSTATE_SOFT_DELETE_RETENTION_DAYS days."
+            exit 1
+          fi
+          echo "Blob versioning and ${TFSTATE_SOFT_DELETE_RETENTION_DAYS}-day blob/container soft-delete are enabled on '${TFSTATE_STORAGE_ACCOUNT}'."
 
       - name: Create blob container
         # Control plane only (`az storage container-rm`, Microsoft.Storage
@@ -535,6 +555,10 @@ jobs:
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --query isVersioningEnabled --output tsv 2>/dev/null || echo unknown)
+          SOFT_DELETE_DAYS=$(az storage account blob-service-properties show \
+            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --query deleteRetentionPolicy.days --output tsv 2>/dev/null || echo unknown)
           # allowSharedKeyAccess is null on an account that never set it, which
           # means Shared Key is allowed (the Azure default).
           SHARED_KEY=$(az storage account show \
@@ -561,7 +585,7 @@ jobs:
           echo "Imported state key: \`$TFSTATE_KEY\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "State backend data-plane auth: \`$TFSTATE_BACKEND_AUTH_MODE\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Blob versioning enabled: \`$VERSIONING\` (this workflow configures no lifecycle policy, version expiry or soft-delete; prior state versions are retained and readable by any Storage Blob Data Contributor — retention is a pending operator decision)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Blob versioning enabled: \`$VERSIONING\`; blob/container soft-delete retention: \`$SOFT_DELETE_DAYS\` day(s) (no lifecycle policy or version expiry; prior state versions are retained and readable by any Storage Blob Data Contributor)" >> "$GITHUB_STEP_SUMMARY"
           echo "Shared Key access: \`$SHARED_KEY_STATE\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Set these GitHub Actions **Variables** before running any other workflow:" >> "$GITHUB_STEP_SUMMARY"

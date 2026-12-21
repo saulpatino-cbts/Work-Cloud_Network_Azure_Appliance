@@ -11,6 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,
+  and refuses locked resource groups
+  ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**
+  The purge backstop ran on every teardown, so a mistaken or premature
+  teardown could not be recovered. A new `purge_soft_deleted_ai_accounts`
+  dispatch input (default `false`) leaves routine teardown unchanged except for
+  retaining and reporting deleted accounts. For permanent purge, run
+  `purge-preview` first, review its inventory artifact, then run `purge-only`
+  with the preview run ID and exact inventory digest. The digest binds account
+  IDs and deletion dates; changed or unconfirmed inventories are refused.
+  Neither purge mode deletes the workload group, drifted resources, or state.
+  Routine `dev` automation remains ungated. Normal teardown preflight
+  also fails, before the approval prompt, when the workload resource group
+  carries a management lock; the workflow never removes locks. Azure-only: the AWS
+  appliance has no soft-deleted AI accounts, so no sibling mirror is needed
+  beyond the notification.
+- **Owner decisions of 2026-12-21 recorded in source
+  ([#33](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/33),
+  [#35](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/35),
+  [#38](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/38),
+  [#40](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/40)).**
+  `000` now enables blob and container soft-delete on the state account for
+  `TFSTATE_SOFT_DELETE_RETENTION_DAYS` (default 30, 1-365) and fails on a
+  read-back mismatch; `dev` is documented as ephemeral with no lock (#35).
+  Existing backends receive it when `000` is re-run.
+  `Initialize-CnaGitHubSecrets.ps1` no longer seeds a break-glass local admin
+  unless `-ProvisionBreakGlassAdmin` is passed (Entra-only by default, #38).
+  `220` ends every run that is not cancelled, including a failed one, with a
+  warning and a summary section naming the
+  dispatcher as owner of the follow-up `210` release (#40). The README records
+  the accepted single-operator `hub` model (#33). Azure-only wording and
+  defaults; the AWS appliance tracks parity in AWS #177.
+
 ### Added
 - **The rollback schema-floor guard is now a shared-file manifest row
   (AZURE #127 / AWS #168 follow-up).** `check_rollback_schema_floor.py` and

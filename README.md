@@ -287,6 +287,11 @@ a new producer or registry needs a separately reviewed signing/provenance contra
    protected default branch, and disable administrative bypass where supported. Verify the
    client's GitHub plan supports these protections; a YAML `environment:` alone does not create
    an approval rule. Protect workflow/Terraform changes with branch rules and human review.
+   A very small team may run a **single-operator model** instead (#33, accepted by this
+   repository's owner 2026-12-21): one required reviewer who may approve their own runs, i.e.
+   prevent self-review off. That is an accepted risk, not independent review; record it as such
+   and keep the `main`-only branch restriction. This repository's `hub` runs that model with
+   administrator bypass disabled and a `main`-only deployment branch policy.
 3. Configure distinct client deployment identities for dev and prod using OIDC only: issuer
    `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange`, subjects
    `repo:<client-owner>/<appliance-repository>:environment:dev` and
@@ -316,8 +321,9 @@ a new producer or registry needs a separately reviewed signing/provenance contra
    `330` now uses the selected environment identity throughout and fails if those rights are
    absent; it never falls back to a broader repo identity. Arrange approved temporary bootstrap/
    teardown rights or a separately reviewed operator procedure, then remove temporary grants.
-   The legacy `Initialize-CnaGitHubSecrets.ps1` can create identities/roles, secrets and a local
-   admin; review it before any execution. It is not a read-only installer.
+   The legacy `Initialize-CnaGitHubSecrets.ps1` can create identities/roles and secrets, and a
+   local break-glass admin only when `-ProvisionBreakGlassAdmin` is passed (#38: Entra-only by
+   default); review it before any execution. It is not a read-only installer.
 5. Install the client GitHub App only on necessary repositories, with upstream Contents read
    for manifest polling and client environment-variable write permissions for Terraform.
    Keep its private key in GitHub Secrets. Prefer separate installations with narrowly scoped
@@ -406,7 +412,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
 | `CNA_BYO_AI_PROVIDERS` (Variable, `byo-api`) | Explicit JSON array, e.g. `["openai"]` or `["anthropic","openai"]`, approved by client Security/data owner; no keys |
 | `CNA_AI_ENGINE_DEFAULT` (Variable, `byo-api`) | One of the approved providers; invalid/missing choices fail rather than silently selecting a provider |
-| `LOCAL_ADMIN_PASSWORD` (optional Secret) | Supported PBKDF2 hash only (`pbkdf2$sha256$210000$...`), never plaintext; unset means no new break-glass configuration is provisioned |
+| `LOCAL_ADMIN_PASSWORD` (optional Secret) | Leave **unset** (#38: Entra-only administration). Only with client owner approval: a supported PBKDF2 hash (`pbkdf2$sha256$210000$...`), never plaintext. Removing it stops new seeding but does not revoke an existing DB-backed login; durable revocation is a Core change |
 
 Empty values, `none`, placeholder markers, sample domains, invalid UUIDs and mismatched backend
 names fail the client deployment guard. The guard checks shape/requiredness, not actual ownership,
@@ -562,8 +568,31 @@ to roll back an image. `220` is an approved emergency image-only change, still g
 and must be reconciled with `210` afterward. `330` is destructive, not rollback: archive authorized
 DB/state recovery material first, obtain the client's deletion approval and type `DESTROY`.
 It waits for workload RG deletion before clearing state; locks or permissions must fail the run.
-Optional backend deletion destroys recovery access, and the AI soft-delete purge is irreversible.
-Keep that option off unless the approved full-reset plan includes backend deletion. Key Vault
+Preflight refuses a resource group that carries a management lock: `330` never removes locks, so an
+authorized owner removes one deliberately before re-running. Soft-deleted AI accounts are
+**retained and reported** by default and stay recoverable for their retention period. The run
+summary the approver reads states that nothing is purged.
+
+**Owner decision (2026-12-21, #37):** routine `dev` automation stays ungated; permanent purge
+requires a separate review and exact inventory confirmation in both environments:
+
+1. Run `330` with `purge_soft_deleted_ai_accounts=purge-preview`. It only lists the tombstones
+   and uploads `ai-purge-inventory`. Review the artifact; it shows account names, locations,
+   deletion dates, and hashes of the full account IDs. Do not purge accounts that still need recovery.
+2. For a permanent purge, run `330` at the same revision and in the same environment with
+   `purge_soft_deleted_ai_accounts=purge-only`, the completed `purge_preview_run_id`, and the
+   exact `purge_inventory_sha256` from the preview summary. The artifact expires after one day.
+   If the preview or live inventory differs, including a later deletion of the same account,
+   make a fresh preview. Do not recover or re-delete accounts while a purge is running.
+
+Both modes skip workload inventory and deletion, drift cleanup, state clearing and backend
+deletion. Leave both deletion switches off even if `000` has recreated the group. Prod keeps
+its `hub` gate. A redeploy that reuses the same names fails until the tombstones expire, are
+purged, or are recovered. Prefer waiting or recovering with
+`az cognitiveservices account recover` into a recreated group and import it into Terraform state
+through an approved operator procedure.
+Optional backend deletion destroys recovery access. Keep that option off unless the approved
+full-reset plan includes backend deletion. Key Vault
 purge protection/retention can reserve names after teardown; recover/import through an approved
 operator process rather than purging, changing state, or broadening identities to bypass it.
 
@@ -672,9 +701,19 @@ every one of them stays readable by any identity holding Storage Blob Data Contr
 container — including through the account-scope grants that are retained. After this change,
 `330`'s "Clear Terraform state blobs" removes only the current blob; its prior versions survive.
 Each `000` Entra probe run also leaves non-current `cna-entra-probe-*` versions (random bytes, no
-state). This workflow configures no lifecycle management policy, version expiry or soft-delete.
-Choosing version expiry, soft-delete or a version cleanup is a **pending operator decision**; no
-automatic cleanup is added.
+state). `000` also enables blob **and** container soft-delete for
+`TFSTATE_SOFT_DELETE_RETENTION_DAYS` days (repository variable, default `30`, 1-365) and fails if the
+read-back differs, so a deleted state blob or container can be undeleted inside that window (#35).
+Existing backends get this only when `000` is re-run for them (or the same settings are applied by
+an authorized operator); check the `000` run summary for the retention it reads back.
+Soft-deleted blobs hold the same plaintext secrets as live ones for that period. No lifecycle
+management policy or version expiry is configured; a version cleanup remains an operator choice.
+
+**Dev environment model (#35, owner decision 2026-12-21).** `dev` is **ephemeral**: it holds no
+customer data, is rebuilt by `000` + `210`, and carries no `CanNotDelete` lock (a lock would make
+`330` refuse it). Recovery for dev rests on the state backend's versioning and soft-delete above.
+A client that needs a durable dev applies its own lock and sweep exclusion and removes the lock
+deliberately before any teardown.
 
 ### First deploy of an environment
 
@@ -809,12 +848,13 @@ Configuration comes from three places, in this order of authority:
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT`, `AZURE_TARGET_SUBSCRIPTION_NAME` | Client state backend, region and optional subscription-name check |
 | Variable | `TFSTATE_USE_AZUREAD_AUTH` | Optional: `true` makes every state `terraform init` authenticate with Entra ID (`use_azuread_auth`); unset/`false` keeps Shared Key. See "Terraform state backend" |
+| Variable | `TFSTATE_SOFT_DELETE_RETENTION_DAYS` | Optional: blob and container soft-delete retention `000` sets on the state account, 1-365; unset means `30` |
 | Variable | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL`, `KEY_VAULT_NAME`, `APPLICATION_INSIGHTS_NAME`, `FRONTDOOR_CERTIFICATE_NAME`, `AZURE_SHARED_PRINCIPAL_OBJECT_ID` | Environment wiring (several are written back by Terraform). `ALZ_DIAGNOSTICS_MANAGE` is **advisory only**: it changes what 210's ALZ detection step reports and nothing else — Terraform's diagnostics are governed by `manage_diagnostic_settings`, which defaults false and is only turned on by exporting `TF_VAR_manage_diagnostic_settings=true` on a root's plan and apply steps. |
 | Variable | `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_RECOMMENDATION_AGENT_NAME`, `CNA_AZURE_MCP_ENDPOINT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_DRAWIO_MCP_URL` | Optional AI / MCP integrations. `FOUNDRY_RECOMMENDATION_AGENT_NAME` is the agent's **name** in the Microsoft Foundry portal, not an `asst_...` id: the core's `azure-ai-projects` 2.x client has no lookup that accepts an id ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106), [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228)). The old `FOUNDRY_RECOMMENDATION_AGENT_ID` is still read when the new name is unset, so a deploy that has not been renamed yet still works — provided its value is already a name. |
 | Variable | `CNA_AI_ENGINE_DEFAULT` | Tie-break engine when both BYO keys exist (`anthropic` \| `openai`); ignored in `saas` |
 | Variable | `CNA_BYO_AI_PROVIDERS`, `FOUNDRY_LOCATION`, `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` | Approved public BYO providers or client Foundry region/names; see client checklist |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address Azure Monitor alerts are sent to. Unset, the action group is still created and every alert still points at it — the alerts fire and are visible in Azure Monitor, nobody is emailed. Set, `210` and both drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform adds it as an email receiver; unlike AWS SNS there is no confirmation step, so delivery starts at the first apply. Use a monitored role or distribution address, never an individual's: the value appears in CI logs and in the plan |
-| Secret | `LOCAL_ADMIN_PASSWORD` | Optional, owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
+| Secret | `LOCAL_ADMIN_PASSWORD` | Leave unset (Entra-only, #38); optional owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |

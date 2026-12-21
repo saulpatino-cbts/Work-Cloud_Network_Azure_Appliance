@@ -320,3 +320,20 @@ jobs:
           if [ -n "$INPUT_WEB_IMAGE" ]; then
             echo "| \`${WEB_APP}\` | \`${INPUT_WEB_IMAGE}\` |" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # #40 (owner decision 2026-12-21): 220 is emergency-only. Terraform and
+      # the release catalog may no longer describe what is running until a 210
+      # release reconciles them; the dispatcher owns that follow-up. Runs on
+      # failure too, because a failed health check can follow a completed swap.
+      - name: Follow-up 210 release required
+        if: ${{ !cancelled() }}
+        run: |
+          echo "::warning::Emergency image swap: Terraform and the release catalog may now be out of date. ${GITHUB_ACTOR} owns the follow-up 210 release with the same digests."
+          {
+            echo ""
+            echo "### Follow-up required"
+            echo ""
+            echo "This run bypassed Terraform and \`.deployment-catalog/\`. Owner: @${GITHUB_ACTOR}."
+            echo "Run \`210-deploy\` for this environment with the intended digests as soon as the incident allows;"
+            echo "until then drift checks (\`350\`/\`360\`) will report any difference."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -45,7 +45,8 @@ provider "azurerm" {
       # blocks recreate with a 409 "soft-deleted, must purge". Purge on a
       # Terraform-managed destroy so the name frees immediately. NOTE: this only
       # fires on `terraform destroy`; the RG-level `az group delete` teardown
-      # bypasses it, so 330-teardown.yml also purges by name as a backstop.
+      # bypasses it; 330-teardown.yml purges only when dispatched with
+      # purge-preview followed by purge-only with its reviewed digest (#37).
       purge_soft_delete_on_destroy = true
     }
     key_vault {
