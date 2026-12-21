@@ -209,7 +209,7 @@ class WorkloadRootParityTests(unittest.TestCase):
                 )
                 sorted_uses = [
                     str(path)
-                    for path in sorted(root.glob("*.tf"))
+                    for path in terraform_files(root)
                     if re.search(r"\bsort\s*\([^)]*byo_ai_providers", "\n".join(code_lines(path)))
                 ]
                 self.assertEqual(sorted_uses, [], "byo_ai_providers is sorted in: %s" % sorted_uses)
