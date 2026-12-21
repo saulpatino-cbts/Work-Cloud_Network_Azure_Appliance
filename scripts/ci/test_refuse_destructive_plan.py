@@ -73,6 +73,21 @@ PROJECTS = (
     "module.ai.azapi_resource.foundry_project",
 )
 
+#: The minimum that makes a document a Terraform plan to the guard:
+#: `format_version` (a STATE document has it too) and `planned_values`, the
+#: plan-only marker that, unlike `resource_changes`, survives a no-op plan.
+PLAN_FORMAT_VERSION = "1.2"
+PLAN_MARKERS = {
+    "format_version": PLAN_FORMAT_VERSION,
+    "planned_values": {"root_module": {}},
+}
+#: What `terraform show -json` prints when the plan file argument is missing.
+STATE_DOCUMENT = {
+    "format_version": "1.0",
+    "terraform_version": "1.17.2",
+    "values": {"root_module": {}},
+}
+
 #: The teardown caveat a `removed` block must carry in a comment beside it.
 #: Any ONE of these phrases satisfies the requirement — the point is that the
 #: author thought about `330-teardown`, not that they copied a sentence.
@@ -175,13 +190,17 @@ def removed_block_findings(sources):
 class DestructivePlanTests(unittest.TestCase):
     def run_guard(self, address, resource_type, actions, *, types="azurerm_storage_account", addresses=PROJECTS):
         plan = {
+            **PLAN_MARKERS,
             "resource_changes": [
                 {"address": address, "type": resource_type, "change": {"actions": actions}}
-            ]
+            ],
         }
+        return self.run_guard_on(plan, types=types, addresses=addresses)
+
+    def run_guard_on(self, document, *, types="azurerm_storage_account", addresses=PROJECTS):
         return subprocess.run(
             [sys.executable, str(GUARD)],
-            input=json.dumps(plan),
+            input=json.dumps(document),
             text=True,
             capture_output=True,
             timeout=10,
@@ -273,6 +292,34 @@ class DestructivePlanTests(unittest.TestCase):
             with self.subTest(address=address):
                 result = self.run_guard(address, resource_type, ["delete"])
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    # --- the guard must not pass on something that is not a plan -------------
+
+    def test_a_document_that_is_not_a_plan_is_refused(self):
+        for document in (
+            {},
+            [],
+            "a string",
+            12,
+            None,
+            {"resource_changes": []},
+            {"format_version": PLAN_FORMAT_VERSION},
+        ):
+            with self.subTest(document=document):
+                result = self.run_guard_on(document)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("not a Terraform plan document", result.stderr)
+
+    def test_a_state_document_is_refused(self):
+        """`terraform show -json` WITHOUT a plan file prints the state."""
+        result = self.run_guard_on(STATE_DOCUMENT)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("planned_values", result.stderr)
+
+    def test_a_real_plan_with_no_resource_changes_is_accepted(self):
+        """A no-op release has no `resource_changes` and must still pass."""
+        result = self.run_guard_on(dict(PLAN_MARKERS))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class RemovedBlockCaveatTests(unittest.TestCase):

@@ -10,6 +10,16 @@ destroy the database. If a plan does, the apply is refused and a human decides
 — by fixing state (`terraform state rm` / `import`) or, knowingly, by removing
 the type from the protected list for that one run.
 
+Divergence from the AWS appliance's copy (AZURE #29, AWS #52): the AWS
+module also documents a TEARDOWN path, where 330 feeds it a saved
+`terraform plan -destroy` with PROTECTED_RESOURCE_ADDRESSES naming the deploy
+identity. That path does not exist here: Azure 330-teardown runs no Terraform
+and deletes whole resource groups with `az group delete` (issue #94), so this
+guard only ever sees the two deploy-path plans in 210. The fail-closed check
+on the input document below is shared with the AWS copy; the module is not a
+byte-identical shared file and is deliberately absent from
+scripts/ci/sibling_shared_files.py.
+
 Usage:
   terraform show -json tfplan | python3 refuse_destructive_plan.py
   python3 refuse_destructive_plan.py plan.json
@@ -56,6 +66,34 @@ def main() -> int:
             plan = json.load(f)
     else:
         plan = json.load(sys.stdin)
+
+    # Fail closed on anything that is not a Terraform plan document. Without
+    # this the guard reports success on `{}`, `[]`, `null` or a JSON fragment:
+    # `resource_changes` is absent, nothing is examined and the apply proceeds.
+    #
+    #   * `format_version` rules out `{}`, `[]`, a scalar and a fragment.
+    #   * `planned_values` rules out a STATE document, which is what
+    #     `terraform show -json` prints when the plan-file argument is left
+    #     off; it has `format_version` but no `resource_changes`.
+    #   * `resource_changes` must NOT be required: Terraform omits it when the
+    #     plan changes no resource, so requiring it would refuse every no-op
+    #     release. `planned_values` is present even then.
+    #
+    # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52).
+    missing = [
+        key for key in ("format_version", "planned_values")
+        if not isinstance(plan, dict) or key not in plan
+    ]
+    if missing:
+        print(
+            f"::error::{label}: input is not a Terraform plan document "
+            f"(missing {', '.join('`' + key + '`' for key in missing)}). "
+            "Refusing rather than reporting a pass on a plan that was never "
+            "read — check that `terraform show -json` was given the plan file "
+            "(without it, it prints the state instead).",
+            file=sys.stderr,
+        )
+        return 1
 
     offending = []
     for change in plan.get("resource_changes") or []:
