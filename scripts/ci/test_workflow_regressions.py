@@ -715,10 +715,12 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
 
 
 class WorkflowRegressionTests(unittest.TestCase):
-    def run_purge(self, *, status=0, accounts=""):
+    def run_purge(self, *, status=0, accounts="", approved=None, group_exists="false",
+                  approved_digest=None):
         require_bash(self)
         workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
-        block = workflow.split("      - name: Wait for RG deletion, then purge\n        run: |\n", 1)[1]
+        step = workflow.split("      - name: Wait for RG deletion, then purge\n", 1)[1]
+        block = step.split("        run: |\n", 1)[1]
         script = textwrap.dedent(block.split("\n  #", 1)[0]).replace(
             "${{ needs.preflight.outputs.workload_rg }}", "rg-synthetic"
         )
@@ -729,7 +731,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             az.write_text(
                 '#!/usr/bin/env bash\nset -euo pipefail\n'
                 'case "$1 $2 $3" in\n'
-                '  "group exists --name") printf false ;;\n'
+                '  "group exists --name") printf "%s" "$MOCK_GROUP_EXISTS" ;;\n'
                 '  "cognitiveservices account list-deleted") printf "%s" "$MOCK_ACCOUNTS"; exit "$MOCK_STATUS" ;;\n'
                 '  "cognitiveservices account purge") printf purge >> "$MOCK_CALLS" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
@@ -737,18 +739,27 @@ class WorkflowRegressionTests(unittest.TestCase):
             )
             az.chmod(0o755)
             calls = path / "calls"
+            env = {
+                **os.environ,
+                "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                "MOCK_STATUS": str(status),
+                "MOCK_ACCOUNTS": accounts,
+                "MOCK_CALLS": str(calls),
+                "MOCK_GROUP_EXISTS": group_exists,
+                "GITHUB_STEP_SUMMARY": str(path / "summary"),
+            }
+            env.pop("PURGE_APPROVED", None)
+            env.pop("APPROVED_PURGE_DIGEST", None)
+            if approved is not None:
+                env["PURGE_APPROVED"] = approved
+            if approved_digest is not None:
+                env["APPROVED_PURGE_DIGEST"] = approved_digest
             result = subprocess.run(
                 [BASH, "-e", "-o", "pipefail", "-c", script],
                 capture_output=True,
                 text=True,
                 timeout=10,
-                env={
-                    **os.environ,
-                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
-                    "MOCK_STATUS": str(status),
-                    "MOCK_ACCOUNTS": accounts,
-                    "MOCK_CALLS": str(calls),
-                },
+                env=env,
             )
             return result, calls.read_text() if calls.exists() else ""
 
@@ -765,10 +776,139 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
 
+    def run_state_soft_delete(self, *, retention=None, readback=None):
+        require_bash(self)
+        workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
+        step = next(
+            s for s in workflow["jobs"]["bootstrap"]["steps"]
+            if s.get("name") == "Enable blob versioning and soft-delete on the state account"
+        )
+        self.assertEqual(
+            step["env"]["TFSTATE_SOFT_DELETE_RETENTION_DAYS"],
+            "${{ vars.TFSTATE_SOFT_DELETE_RETENTION_DAYS || '30' }}",
+        )
+        script = step["run"].replace("${{ secrets.AZURE_SUBSCRIPTION_ID }}", "sub-synthetic")
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            az = path / "az"
+            az.write_text(
+                '#!/usr/bin/env bash\n'
+                'case "$*" in\n'
+                '  *"blob-service-properties update"*) printf "%s\\n" "$*" >> "$MOCK_CALLS" ;;\n'
+                '  *"blob-service-properties show"*) printf "true\\t%s\\t%s\\n" "$MOCK_DAYS" "$MOCK_DAYS" ;;\n'
+                '  *) exit 99 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            calls = path / "calls"
+            days = retention if retention is not None else "30"
+            result = subprocess.run(
+                [BASH, "-e", "-o", "pipefail", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "TFSTATE_SOFT_DELETE_RETENTION_DAYS": days,
+                    "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
+                    "TFSTATE_RG": "rg-synthetic",
+                    "MOCK_DAYS": readback if readback is not None else days,
+                    "MOCK_CALLS": str(calls),
+                },
+            )
+            return result, calls.read_text() if calls.exists() else ""
+
+    def test_state_backend_soft_delete_defaults_to_thirty_days(self):
+        # #35: blob and container soft-delete protect the state backend.
+        result, calls = self.run_state_soft_delete()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for flag in ("--enable-delete-retention true", "--delete-retention-days 30",
+                     "--enable-container-delete-retention true", "--container-delete-retention-days 30"):
+            self.assertIn(flag, calls)
+        result, calls = self.run_state_soft_delete(retention="90")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--delete-retention-days 90", calls)
+
+    def test_state_backend_soft_delete_rejects_bad_retention_and_readback(self):
+        for bad in ("0", "366", "30d", "", "08", "030", "1000"):
+            result, calls = self.run_state_soft_delete(retention=bad)
+            self.assertNotEqual(result.returncode, 0, bad)
+            self.assertEqual(calls, "", bad)
+        result, _ = self.run_state_soft_delete(readback="7")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Soft-delete retention", result.stdout)
+
+    def test_fast_redeploy_names_the_follow_up_release(self):
+        # #40: 220 is emergency-only and must hand off to a 210 release, even
+        # when a later step fails after the swap.
+        workflow = yaml.safe_load((WORKFLOWS / "220-fast-redeploy.yml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["refresh"]["steps"]
+        follow_up = next(s for s in steps if s.get("name") == "Follow-up 210 release required")
+        self.assertEqual(follow_up["if"], "${{ !cancelled() }}")
+        self.assertIs(steps[-1], follow_up)
+        self.assertIn("210-deploy", follow_up["run"])
+        self.assertIn("::warning::Emergency image swap", follow_up["run"])
+
+    def test_break_glass_admin_is_not_seeded_by_default(self):
+        # #38: Entra-only administration unless the owner opts in.
+        script = (ROOT / "scripts" / "Initialize-CnaGitHubSecrets.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$ProvisionBreakGlassAdmin", script)
+        seeding = re.findall(r"^if \((.*)\) \{\n\s+\$localAdminPlaintextPassword = New-RandomBase64", script, re.M)
+        self.assertEqual(len(seeding), 1, seeding)
+        self.assertTrue(seeding[0].startswith("$ProvisionBreakGlassAdmin -and "), seeding[0])
+
     def test_purge_successful_listing_is_processed(self):
-        result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n")
+        result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n", approved="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, "purge")
+
+    def test_purge_only_purges_without_waiting_for_a_recreated_group(self):
+        # After 000 recreates the group, purge-only must not wait for (or
+        # require) its deletion; it purges exactly the reviewed list.
+        import hashlib
+
+        digest = hashlib.sha256(b"synthetic-account\twesteurope\n").hexdigest()
+        result, calls = self.run_purge(
+            accounts="synthetic-account\twesteurope\n", approved="purge-only", group_exists="true",
+            approved_digest=digest,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(calls, "purge")
+
+    def test_purge_only_refuses_a_list_nobody_reviewed(self):
+        for digest in (None, "0" * 64):
+            result, calls = self.run_purge(
+                accounts="synthetic-account\twesteurope\n", approved="purge-only",
+                group_exists="true", approved_digest=digest,
+            )
+            self.assertNotEqual(result.returncode, 0, digest)
+            self.assertIn("no longer match the reviewed purge list", result.stdout)
+            self.assertEqual(calls, "", digest)
+
+    def test_soft_deleted_ai_accounts_are_retained_by_default(self):
+        # #37: purge is irreversible, so only an explicit dispatch choice purges.
+        for approved in (None, "false", "TRUE", ""):
+            result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n", approved=approved)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Retained soft-deleted AI account", result.stdout)
+            self.assertEqual(calls, "", approved)
+
+    def test_purge_is_an_explicit_default_false_dispatch_input(self):
+        workflow = yaml.safe_load((WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8"))
+        inputs = workflow[True]["workflow_dispatch"]["inputs"]
+        purge = inputs["purge_soft_deleted_ai_accounts"]
+        self.assertEqual(purge["default"], "false")
+        self.assertEqual(purge["options"], ["false", "true", "purge-only"])
+        step = next(
+            s for s in workflow["jobs"]["purge-soft-deleted"]["steps"]
+            if s.get("name") == "Wait for RG deletion, then purge"
+        )
+        self.assertEqual(
+            step["env"]["PURGE_APPROVED"], "${{ github.event.inputs.purge_soft_deleted_ai_accounts }}"
+        )
+        self.assertNotIn("az lock delete", (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8"))
 
     def test_preflight_secret_punctuation_and_placeholder_rejection(self):
         require_bash(self)
@@ -3033,7 +3173,8 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def run_script(self, script, *, resources, exists="true", after_delete="false",
-                   wait_status=0, approved_digest=None, approved_count="0"):
+                   wait_status=0, approved_digest=None, approved_count="0", locks="",
+                   lock_status=0, purge_mode=None, deleted=""):
         require_bash(self)
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as directory:
@@ -3047,6 +3188,9 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
                 'case "$1 $2" in\n'
                 '  "group exists") cat "$MOCK_STATE" ;;\n'
                 '  "resource list") printf "%s" "$MOCK_RESOURCES" ;;\n'
+                '  "lock list") printf "lock\\n" >> "$MOCK_CALLS"; printf "%s" "$MOCK_LOCKS";'
+                ' exit "$MOCK_LOCK_STATUS" ;;\n'
+                '  "cognitiveservices account") printf "%s" "$MOCK_DELETED" ;;\n'
                 '  "group delete") printf "delete\\n" >> "$MOCK_CALLS";'
                 ' printf "%s" "$MOCK_AFTER_DELETE" > "$MOCK_STATE" ;;\n'
                 '  "group wait") exit "$MOCK_WAIT_STATUS" ;;\n'
@@ -3071,6 +3215,10 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
                     "MOCK_STATE": str(state),
                     "MOCK_CALLS": str(calls),
                     "MOCK_RESOURCES": listing,
+                    "MOCK_LOCKS": locks,
+                    "MOCK_LOCK_STATUS": str(lock_status),
+                    "MOCK_DELETED": deleted,
+                    "PURGE_MODE": purge_mode or "",
                     "MOCK_AFTER_DELETE": after_delete,
                     "MOCK_WAIT_STATUS": str(wait_status),
                     "WORKLOAD_RG": "rg-synthetic",
@@ -3118,6 +3266,73 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         self.assertNotIn("ca-cna-dev-api", summary.split("| Resource type")[0])
         self.assertEqual(outputs["resource_count"], "3")
         self.assertEqual(outputs["inventory_digest"], self.digest_of(self.RESOURCES))
+
+    def test_a_locked_group_fails_preflight_before_any_digest(self):
+        # #37: a management lock is an owner protection the teardown never removes.
+        result, calls, _, outputs = self.run_script(
+            self.inventory_script, resources=self.RESOURCES, locks="CanNotDelete\tkeep-db\n"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("management lock", result.stdout)
+        self.assertNotIn("inventory_digest", outputs)
+        self.assertEqual(calls, "lock\n")
+
+    def test_an_unreadable_lock_list_fails_preflight(self):
+        result, _, _, outputs = self.run_script(
+            self.inventory_script, resources=self.RESOURCES, lock_status=3
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("inventory_digest", outputs)
+
+    def test_an_absent_group_skips_the_lock_check(self):
+        result, calls, _, _ = self.run_script(self.inventory_script, resources=[], exists="false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, "")
+
+    def test_the_approver_sees_whether_a_purge_was_requested(self):
+        # #37 review: the purge is chosen at dispatch, so the summary the
+        # approver reads must state it.
+        for mode, expected in ((None, "purge requested: no"), ("true", "purge requested: yes")):
+            result, _, summary, _ = self.run_script(
+                self.inventory_script, resources=self.RESOURCES, purge_mode=mode
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(expected, summary)
+
+    def test_purge_only_inventories_and_deletes_nothing(self):
+        import hashlib
+
+        deleted = "acct-b\twesteurope\nacct-a\teastus\n"
+        result, calls, summary, outputs = self.run_script(
+            self.inventory_script, resources=self.RESOURCES, purge_mode="purge-only",
+            locks="CanNotDelete\tkeep-db\n", deleted=deleted,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Purge-only run: nothing is deleted", summary)
+        self.assertIn("Will purge: `acct-a` (`eastus`)", summary)
+        self.assertIn("Will purge: `acct-b` (`westeurope`)", summary)
+        self.assertNotIn("inventory_digest", outputs)
+        expected = hashlib.sha256(b"acct-a\teastus\nacct-b\twesteurope\n").hexdigest()
+        self.assertEqual(outputs["purge_digest"], expected)
+        self.assertEqual(calls, "")
+
+    def test_purge_only_skips_every_deleting_job(self):
+        jobs = parsed_workflow(TEARDOWN_WORKFLOW)["jobs"]
+        self.assertEqual(
+            jobs["delete-resource-group"]["if"],
+            "github.event.inputs.purge_soft_deleted_ai_accounts != 'purge-only'",
+        )
+        # cleanup-drift and destroy-backend depend on the delete job, so a
+        # skipped delete skips them; only the purge job opts back in.
+        self.assertEqual(jobs["cleanup-drift"]["needs"], "delete-resource-group")
+        self.assertEqual(jobs["destroy-backend"]["needs"], "cleanup-drift")
+        self.assertNotIn("always()", str(jobs["cleanup-drift"].get("if", "")))
+        purge_if = " ".join(jobs["purge-soft-deleted"]["if"].split())
+        self.assertTrue(purge_if.startswith("!cancelled() && "), purge_if)
+        self.assertNotIn("always()", purge_if)
+        self.assertIn("needs.preflight.result == 'success'", purge_if)
+        self.assertIn("needs.delete-resource-group.result == 'success'", purge_if)
+        self.assertIn("== 'purge-only'", purge_if)
 
     def test_an_empty_group_still_produces_a_digest_and_a_zero_count(self):
         result, _, summary, outputs = self.run_script(
@@ -5206,14 +5421,13 @@ class StateBackendCutoverTests(unittest.TestCase):
         self.assertNotIn("az storage account keys list", script)
 
     def test_no_automatic_state_version_cleanup(self):
-        # Retention is a pending operator decision: versioning on, nothing
-        # that expires or deletes versions.
+        # Versioning plus soft-delete (#35); nothing that expires or deletes
+        # versions automatically.
         self.assertIn("--enable-versioning true", self.text)
+        self.assertIn("--enable-delete-retention true", self.text)
+        self.assertIn("--enable-container-delete-retention true", self.text)
         for forbidden in (
             "management-policy",
-            "--delete-retention-days",
-            "--enable-delete-retention",
-            "--container-delete-retention-days",
             "daysAfterCreationGreaterThan",
         ):
             self.assertNotIn(forbidden, self.text)

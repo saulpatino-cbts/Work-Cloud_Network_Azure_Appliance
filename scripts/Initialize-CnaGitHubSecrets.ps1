@@ -29,6 +29,10 @@ param(
 
     [switch]$ForceInteractive,
 
+    # Break-glass local admin is opt-in (#38): appliance administration is
+    # Entra-only unless the client owner approves an emergency local login.
+    [switch]$ProvisionBreakGlassAdmin,
+
     [System.Security.SecureString]$DockerHubToken
 )
 
@@ -2251,8 +2255,9 @@ $secretValues["CNA_CREDENTIAL_ENCRYPTION_KEY"] = Read-SecretValue -Name "CNA_CRE
 # is shown exactly once in the bootstrap report below and then discarded.
 # If LOCAL_ADMIN_PASSWORD already exists, this is a no-op (this script's
 # established rotation UX: delete the GitHub secret and re-run to rotate).
+# Nothing is seeded unless -ProvisionBreakGlassAdmin is passed (#38).
 $localAdminPlaintextPassword = $null
-if (-not $existingSecrets.ContainsKey("LOCAL_ADMIN_PASSWORD")) {
+if ($ProvisionBreakGlassAdmin -and -not $existingSecrets.ContainsKey("LOCAL_ADMIN_PASSWORD")) {
     $localAdminPlaintextPassword = New-RandomBase64 -Bytes 24
     $secretValues["LOCAL_ADMIN_PASSWORD"] = ConvertTo-Pbkdf2Hash -PlainText $localAdminPlaintextPassword
 } else {
