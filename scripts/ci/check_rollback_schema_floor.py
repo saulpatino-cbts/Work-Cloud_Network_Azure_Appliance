@@ -1,369 +1,414 @@
 """
-Refuse to deploy an image built from a core commit older than a schema floor.
+Refuse to deploy a core image built before an irreversible database migration.
 
-Usage:
-  check_rollback_schema_floor.py <role> <reference> [<role> <reference> ...]
+    python3 scripts/ci/check_rollback_schema_floor.py <reference> [<reference> ...]
 
-Reads:
-  CORE_OWNER, CORE_REPO  the upstream image producer (the core repository)
-  GH_TOKEN               a token that can read that repository's commits
-Optional:
-  GITHUB_API_URL         default https://api.github.com
-  GITHUB_STEP_SUMMARY    appended to on refusal, so the operator sees why on
-                         the run page and not only in the step log
+Environment:
+  CORE_OWNER, CORE_REPO  (required) the core repository the images are built
+                         from; every workflow validates both with
+                         scripts/ci/validate_core_source.sh first.
+  GH_TOKEN               (required) a read-only token for that repository.
+                         Read from the environment only, never from argv, and
+                         sent only in an Authorization header.
+  GITHUB_STEP_SUMMARY    (optional) appended to, so a refusal reaches the
+                         operator in the run summary and not only in the log.
 
-<role> is api, web, migrator or cli. <reference> is the pinned reference the
-appliance deploys: `docker.io/<ns>/cna:<role>-sha-<7 hex>@sha256:<64 hex>`,
-or `docker.io/<ns>/cna:sha-<7 hex>@sha256:<64 hex>` for the cli image. The
-seven hex characters are the core commit the image was built from.
+Exits 0 only when EVERY reference was positively shown to be built from a core
+commit that contains EVERY floor below. Anything else exits 1 with one
+`::error::` per problem.
 
-Exits 0 only when, by the commit its tag names, every reference contains
-every floor's migration. Anything else exits 1 with one `::error::` line per problem.
+WHY THIS EXISTS
+---------------
+Core #166 (core pull request #258, core commit cf4d389) added the migration
+`20261213000017_audit_event_and_drop_oauth_tokens`, which drops the
+`refresh_token`, `access_token` and `id_token` columns from the `Account`
+table. It cannot be undone by deploying an older image: the migrator only ever
+moves the schema forward. An image built before that commit still runs the
+NextAuth Prisma adapter's `getUserByAccount`, whose `include` selects every
+`Account` scalar, the three dropped columns among them -- so every sign-in
+fails. Sessions already issued keep working, which is what makes the failure
+quiet: the environment looks healthy to everyone already signed in.
 
-THE HAZARD. Database migrations only move forward. A rollback (or a release
-or redeploy that names an old image) replaces the images and leaves the
-database where it is, so an image older than an
-irreversible migration runs against a schema it has never seen. Core migration
-20261213000017_audit_event_and_drop_oauth_tokens (core commit cf4d389, CORE
-#166) drops three `Account` columns. The NextAuth Prisma adapter's
-getUserByAccount reads `Account` with `include: { user: true }`, which selects
-every scalar the image's Prisma schema declares, so every image built before
-cf4d389 names the dropped columns in its SELECT and every sign-in fails.
-Sessions that already exist keep working, so the failure surfaces hours later
-as "I can't log in", long after the rollback reported green. Nothing in the
-release catalog, the image tag or the signature records which migrations an
-image expects, so neither resolve_rollback_target.py nor validate_image_ref
-can see this. This script is the place that knows.
+Any deploy path can reach an older image: a rollback (resolved from the
+release catalog or with pasted references), a release with pasted references,
+a stale update notice or a re-run of an old update run, and the emergency
+image swap. None of them knew about migration order. This script is the one
+check every deploy path calls, before anything is deployed, and it is general:
+MIGRATION_FLOORS is a list, and the next irreversible migration is one more
+row.
 
-WHY ANCESTRY, NOT DATES OR TAG ORDER. An image contains a migration exactly
-when the commit it was built from descends from the commit that added it. The
-seven-character tag names that commit, and GitHub's compare API answers the
-ancestry question directly: comparing floor...image returns `ahead` or
-`identical` when the image's commit descends from (or is) the floor, `behind`
-when it is an ancestor, and `diverged` when it is on another line of history
-that never merged the floor. Build times, run ids and catalog order are
-proxies for that answer and can each be wrong (a rebuild of an old commit is
-newer by every clock).
+HOW ORDER IS DECIDED
+--------------------
+By ANCESTRY in the core repository, never by date. A floor is "contained" by an
+image when the floor commit is the image's core commit or one of its
+ancestors. Commit and build timestamps can disagree with history (a rebuild of
+an old commit has a new build time; a rebased commit keeps its author date), so
+`committed_at` below is recorded for the reader and never compared.
 
-WHAT IT TRUSTS. The commit comes from the image TAG, and the tag is not
-covered by the signature (the same limit verify_image_signature.sh documents
-for the role): the check trusts that the tag names the commit the digest was
-built from. For references that come from 230 or the release catalog the tag
-and digest were written together by the build and are consistent. A reference
-spliced by hand from one image's tag and another image's digest could name a
-post-floor commit on a pre-floor image and pass this check. Binding the commit
-to the signature (for instance cosign verify with
---certificate-github-workflow-sha and the full commit) is a follow-up, not
-something this script does.
+The image's core commit is the one thing every path carries: the core tags
+every image `<role>-sha-<7>` (the CLI `sha-<7>`) from the commit it was built
+from, and every deploy path requires that tagged, digest-pinned form. The
+release catalog does not record a core commit at all -- its `commit_sha` is the
+appliance's own -- so it cannot answer this. The tag's short commit is
+compared with the floor through the GitHub REST API:
 
-WHY FAIL CLOSED. The question this script answers is "can anyone sign in
-after this deploy?". When it cannot get an answer -- the token is missing,
-GitHub is unreachable or rate-limited, the short sha is unknown or ambiguous,
-the reference carries no parseable tag, the reply is not the JSON it should
-be -- it refuses. A guard that waves a rollback through whenever it cannot
-check is a guard that is off on exactly the day the network is bad. The
-refusal names the reason, and the remedy is to re-run once GitHub answers or
-to name a reference built from a commit at or after every floor.
+  GET /repos/{owner}/{repo}/compare/{floor}...{short}   -> status, merge base
+
+`ahead` and `identical` mean the image contains the floor -- and are accepted
+only when the response's `merge_base_commit.sha` is the full floor commit,
+which is what containment means. `behind` means it
+predates it. `diverged` means it is on history that never included it; that is
+refused too, because the migration is not in its migrator either. Any other
+answer, a short commit that does not resolve (or resolves ambiguously -- a
+404 or 422), an HTTP or network error, or a body that is not what was asked for, means the
+order CANNOT BE VERIFIED -- and "cannot verify" is a refusal, not a pass.
+
+WHAT THIS DOES NOT PROVE
+------------------------
+The tag is registry metadata, not something the core signs; the signature and
+provenance checks bind the DIGEST, not the tag. A reference whose tag names a
+post-floor commit while its digest is a pre-floor image would pass here. Every
+legitimate source of a reference (the core's manifest, the update-available
+issue, the release catalog) writes the tag the core applied, so this catches
+every honest mistake; it is not proof against a deliberately mislabelled
+reference. Binding the commit to the digest needs the core to name the commit
+in the material it signs.
 
 There is deliberately no override flag and no dev/prod split, for the reason
-resolve_rollback_target.py gives: an exception is how a control comes back off
-by accident, and a control that behaves one way in dev is one the operator
-meets for the first time in prod. A deliberate deploy below a floor (for
-instance after restoring the database from a backup taken before the
-migration) is a code change to SCHEMA_FLOORS reviewed like any other.
+the rollback resolver gives: an exception is how a control comes back off by
+accident. Restoring sign-in after this refusal means rolling FORWARD to an
+image that contains the floor.
 
-ADDING A FLOOR. When the core merges a migration that an older image cannot
-run against (a dropped or renamed column or table, a NOT NULL without a
-default that old code does not write, a changed enum), append one SchemaFloor
-to SCHEMA_FLOORS: the FULL 40-character core commit that added the migration
-(the merge commit on main, so that every image built from main after it
-descends from it), the migration's directory name, and one line saying what
-breaks. Never remove a floor: the oldest image still deployable only moves
-forward. The commit is written in hyphen-separated groups of four, as
-sibling_shared_files.py writes its digests, because an unbroken hex string of
-this length is a detect-secrets HexHighEntropyString finding; the hyphens are
-removed before use.
-
-The HTTP fetch is a parameter of main() so the tests never touch the network.
-The token is sent only in the Authorization header and never printed.
-
-CORE_OWNER and CORE_REPO are re-checked here, with the same patterns
-scripts/ci/validate_core_source.sh holds, because they are spliced into a URL
-path. The workflows run that guard first and it remains the authority; this
-is only refusing to build a URL out of a value that is not a path segment.
-test_check_rollback_schema_floor.py fails if the two copies of the patterns
-drift apart.
-
-Cloud-neutral and shared surface: the Azure appliance (AZURE #127) and the AWS
-appliance (saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#168) are the mirror
-pair for this hazard, and the AWS appliance is meant to receive this file and
-its test unchanged. It is not yet a sibling_shared_files.py row:
-that manifest records a file only once both copies exist and agree.
+Cloud-neutral, and meant to be the same bytes in the sibling appliance
+(AWS #168 / AZURE #127). It joins scripts/ci/sibling_shared_files.py as a
+recorded row once both copies have merged; until then nothing here checks that
+the two copies agree.
 """
 
+from dataclasses import dataclass
 import json
 import os
 import re
 import sys
-import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import NamedTuple
 
 
-class SchemaFloor(NamedTuple):
-    commit: str
+@dataclass(frozen=True)
+class Floor:
+    """One irreversible migration, and the core commit that introduced it."""
+
+    #: The full 40-character core commit that added the migration, written in
+    #: dash-separated groups of eight. Every image built from this commit or a
+    #: descendant carries the migration. Grouped for the reason
+    #: scripts/ci/sibling_shared_files.py groups its digests: an unbroken
+    #: 40-character hex literal is a detect-secrets finding, and a public
+    #: commit id is not a secret worth a baseline row. `commit` strips the
+    #: dashes; the groups carry no meaning.
+    commit_grouped: str
+    #: When that commit was made. For the reader only; order is ancestry.
+    committed_at: str
+    #: The migration directory name, as the core's migrator applies it.
     migration: str
+    #: Where the change is recorded.
+    origin: str
+    #: What deploying an image older than the floor does. Printed verbatim.
     consequence: str
 
+    @property
+    def commit(self):
+        """The floor commit as the 40 hex characters GitHub uses."""
+        return str(self.commit_grouped or "").replace("-", "")
 
-SCHEMA_FLOORS = (
-    SchemaFloor(
-        commit="cf4d-389b-f85a-c3ee-0485-3e5d-353a-bd08-2026-4624",
+
+#: Every irreversible migration floor, oldest first. A new row is a change to
+#: both appliances: make it identically in each copy of this file.
+MIGRATION_FLOORS = (
+    Floor(
+        commit_grouped="cf4d389b-f85ac3ee-04853e5d-353abd08-20264624",
+        committed_at="2026-12-13T08:44:34Z",
         migration="20261213000017_audit_event_and_drop_oauth_tokens",
+        origin="CORE #166 (core pull request #258)",
         consequence=(
-            "deploying an image older than it stops all sign-in (Account columns dropped; "
-            "CORE #166, core commit cf4d389)"
+            "dropped the refresh_token, access_token and id_token columns from "
+            "the Account table, and an image built before it still selects them "
+            "on every sign-in: all sign-in stops; existing sessions survive; "
+            "roll forward to restore"
         ),
     ),
 )
 
-DEFAULT_API_URL = "https://api.github.com"
-TIMEOUT_SECONDS = 30
-#: Transient failures (network, 5xx, rate limiting as 429 or 403) are retried
-#: this many times in total before the check gives up and refuses.
-ATTEMPTS = 3
-RETRY_DELAY_SECONDS = 5
+#: Relations a floor can have to an image's core commit.
+CONTAINS = "contains"
+PRECEDES = "precedes"
+DIVERGED = "diverged"
 
-#: The same patterns as scripts/ci/validate_core_source.sh (RE_CORE_REPO,
-#: RE_CORE_OWNER), byte for byte. Applied with re.fullmatch, so a trailing
-#: newline cannot slip past `$` the way it can with re.match.
-RE_CORE_REPO = r"^[A-Za-z0-9_.-]{1,100}$"
-RE_CORE_OWNER = r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+#: GitHub compare `status` -> relation. Anything not listed cannot be verified.
+COMPARE_STATUS = {
+    "ahead": CONTAINS,
+    "identical": CONTAINS,
+    "behind": PRECEDES,
+    "diverged": DIVERGED,
+}
 
-ROLES = ("api", "web", "migrator", "cli")
-REFERENCE = re.compile(
-    r"docker\.io/[A-Za-z0-9][A-Za-z0-9._-]*/cna:"
-    r"(?:(?P<role>[a-z]+)-)?sha-(?P<short>[0-9a-f]{7})@sha256:[0-9a-f]{64}"
-)
-PASSING = frozenset({"ahead", "identical"})
-FAILING = frozenset({"behind", "diverged"})
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+#: The tag the core applies: `<role>-sha-<hex>` for a role image, `sha-<hex>`
+#: for the CLI. Seven is what is published; up to forty is accepted.
+TAG = re.compile(r"^(?:(?P<role>[a-z][a-z0-9]*)-)?sha-(?P<commit>[0-9a-f]{7,40})$")
+#: The same owner and repository rules scripts/ci/validate_core_source.sh
+#: enforces, repeated so this script never builds a URL from an unchecked value.
+CORE_OWNER_PATTERN = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+CORE_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 
-
-class Unchecked(Exception):
-    """The floor could not be checked; the caller refuses."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follow a redirect: urllib would resend the Authorization header
-    to wherever it points. A redirect surfaces as its 3xx code and refuses."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+API_ROOT = "https://api.github.com"
+TIMEOUT_SECONDS = 20
 
 
-def urllib_fetch(url, headers, timeout):
-    """(url, headers, timeout) -> (HTTP status, body, response headers); OSError on transport failure.
+class CannotVerify(Exception):
+    """The order of an image and a floor could not be established."""
 
-    The response headers come back as a dict with lower-cased names. main()
-    takes any callable of this shape as `fetch`.
+
+def annotation(text):
+    """`text` made safe to put on one workflow-command line.
+
+    The escaping the Actions runner itself applies to command data, so a
+    reference holding a line break cannot start a second command.
     """
-    request = urllib.request.Request(url, headers=dict(headers), method="GET")
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read(), lower_headers(response.headers)
-    except urllib.error.HTTPError as error:
-        return error.code, error.read() or b"", lower_headers(error.headers)
+    return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-def lower_headers(headers):
-    return {str(name).lower(): str(value) for name, value in (headers or {}).items()}
-
-
-def rate_limited(code, headers):
-    """GitHub signals a primary or secondary rate limit as 429, or as 403 with
-    x-ratelimit-remaining: 0 or a retry-after header. All are transient."""
-    if code == 429:
-        return True
-    return code == 403 and (headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers)
-
-
-def floor_commit(floor):
-    commit = floor.commit.replace("-", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise ValueError(f"schema floor {floor.migration} has a malformed commit")
-    return commit
-
-
-def escape(value):
-    """Make an untrusted value safe inside a workflow command line."""
-    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
-def short_sha(role, reference):
-    """The core short commit a pinned reference was built from, or None."""
-    match = REFERENCE.fullmatch(reference)
-    if not match:
-        return None
-    tag_role = match.group("role")
-    expected = None if role == "cli" else role
-    if tag_role != expected:
-        return None
-    return match.group("short")
-
-
-def compare_status(api_url, owner, repo, base, head, token, fetch, sleep):
-    url = f"{api_url}/repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "cna-check-rollback-schema-floor",
-    }
-    last = "no attempt was made"
-    for attempt in range(1, ATTEMPTS + 1):
-        if attempt > 1:
-            sleep(RETRY_DELAY_SECONDS * (attempt - 1))
-        try:
-            code, body, response_headers = fetch(url, headers, TIMEOUT_SECONDS)
-        except OSError as error:
-            # The exception text never carries the request headers.
-            last = f"network error ({type(error).__name__})"
-            continue
-        response_headers = lower_headers(response_headers)
-        if rate_limited(code, response_headers):
-            last = f"GitHub answered HTTP {code} (rate limited)"
-            continue
-        if code >= 500:
-            last = f"GitHub answered HTTP {code}"
-            continue
-        if code == 403:
-            raise Unchecked(
-                "GitHub answered HTTP 403 (the token cannot read the core, or "
-                "GitHub is rate limiting this run without saying so in its "
-                "headers; re-run later if the token is known to be good)"
-            )
-        if code != 200:
-            raise Unchecked(
-                f"GitHub answered HTTP {code} (an unknown or ambiguous short "
-                "sha, a token without read access to the core, or a wrong "
-                "CORE_OWNER/CORE_REPO)"
-            )
-        try:
-            document = json.loads(body)
-        except ValueError:
-            raise Unchecked("GitHub's reply was not JSON") from None
-        status = document.get("status") if isinstance(document, dict) else None
-        if status in PASSING or status in FAILING:
-            return status
-        raise Unchecked(f"GitHub's reply carried no known comparison status ({escape(status)!r})")
-    raise Unchecked(f"{last} after {ATTEMPTS} attempts")
-
-
-def main(argv, environ, fetch=urllib_fetch, out=None, sleep=time.sleep):
-    out = out if out is not None else sys.stdout
-    problems = []  # (role, reference, reason) rows for the summary
-
-    def refuse(role, reference, reason):
-        print(f"::error::Schema floor: {role} {escape(reference)}: {escape(reason)}", file=out)
-        problems.append((role, reference, reason))
-
-    args = list(argv)
-    if not args or len(args) % 2:
-        refuse("-", "-", "usage: check_rollback_schema_floor.py <role> <reference> [<role> <reference> ...]")
-        return finish(problems, environ, out)
-    pairs = [(args[i], args[i + 1]) for i in range(0, len(args), 2)]
-
-    owner = environ.get("CORE_OWNER", "")
-    repo = environ.get("CORE_REPO", "")
-    token = environ.get("GH_TOKEN", "")
-    api_url = (environ.get("GITHUB_API_URL") or DEFAULT_API_URL).rstrip("/")
-    setup = []
-    if not re.fullmatch(RE_CORE_OWNER, owner):
-        setup.append("CORE_OWNER is missing or is not a GitHub login")
-    if not re.fullmatch(RE_CORE_REPO, repo) or repo in (".", ".."):
-        setup.append("CORE_REPO is missing or is not a GitHub repository name")
-    if not token:
-        setup.append("GH_TOKEN is empty, so the core's history cannot be read")
-    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._/-]*)?", api_url):
-        setup.append("GITHUB_API_URL is not an https URL")
-    if setup:
-        for role, reference in pairs:
-            refuse(role, reference, "the schema floor could not be checked: " + "; ".join(setup))
-        return finish(problems, environ, out)
-
-    floors = [(floor, floor_commit(floor)) for floor in SCHEMA_FLOORS]
-    answers = {}  # (floor commit, short sha) -> status or Unchecked
-    for role, reference in pairs:
-        if role not in ROLES:
-            refuse(role, reference, f"the schema floor could not be checked: unknown role (expected one of {', '.join(ROLES)})")
-            continue
-        short = short_sha(role, reference)
-        if short is None:
-            refuse(
-                role,
-                reference,
-                "the schema floor could not be checked: the reference carries no "
-                "parseable core commit in its tag (expected a pinned "
-                f"{'sha-' if role == 'cli' else role + '-sha-'}<7 hex>@sha256:<64 hex> reference)",
-            )
-            continue
-        for floor, commit in floors:
-            key = (commit, short)
-            if key not in answers:
-                try:
-                    answers[key] = compare_status(api_url, owner, repo, commit, short, token, fetch, sleep)
-                except Unchecked as error:
-                    answers[key] = error
-            answer = answers[key]
-            if isinstance(answer, Unchecked):
-                refuse(
-                    role,
-                    reference,
-                    f"the schema floor {floor.migration} could not be checked for core "
-                    f"commit {short}: {answer}. Refusing rather than risking a deploy below it",
-                )
-            elif answer in FAILING:
-                refuse(
-                    role,
-                    reference,
-                    f"core commit {short} is {answer} core commit {commit[:7]}, so this image "
-                    f"predates migration {floor.migration}, which the database already has: "
-                    f"{floor.consequence}. Choose a release built from {commit[:7]} or later",
-                )
-            else:
-                print(f"Schema floor {floor.migration}: {role} at core {short} contains it ({answer}).", file=out)
-    return finish(problems, environ, out)
-
-
-def finish(problems, environ, out):
-    if not problems:
-        print("Every reference is at or above every recorded schema floor.", file=out)
-        return 0
-    summary = environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        lines = [
-            "## Deploy refused: schema floor",
-            "",
-            "A database migration cannot be undone by deploying older images. These "
-            "references, by the core commit their tags name, are below or could not be "
-            "checked against a recorded schema floor "
-            "(scripts/ci/check_rollback_schema_floor.py):",
-            "",
-            "| Role | Reference | Reason |",
-            "|---|---|---|",
+def floor_problems(floors):
+    """Problems with the floor data itself. Empty means it is usable."""
+    if not floors:
+        return [
+            "the migration floor list is empty, so this check would pass every "
+            "image without examining one; a floor is removed by a reviewed "
+            "change, never by emptying the list"
         ]
-        for role, reference, reason in problems:
-            cells = [escape(value).replace("|", "\\|").replace("`", "'") for value in (role, reference, reason)]
-            lines.append(f"| {cells[0]} | `{cells[1]}` | {cells[2]} |")
+    problems = []
+    seen = set()
+    for index, floor in enumerate(floors):
+        where = "migration floor %d" % index
+        if not isinstance(floor, Floor):
+            problems.append("%s is not a Floor record" % where)
+            continue
+        if not FULL_SHA.match(floor.commit or ""):
+            problems.append("%s has no full 40-character core commit" % where)
+        if floor.commit in seen:
+            problems.append("%s repeats core commit %s" % (where, floor.commit))
+        seen.add(floor.commit)
+        for field in ("migration", "origin", "consequence"):
+            if not str(getattr(floor, field) or "").strip():
+                problems.append("%s has no %s" % (where, field))
+    return problems
+
+
+def core_commit_of(reference):
+    """`(role, short commit)` read from a reference's tag.
+
+    Raises CannotVerify when the reference carries no tag in the core's shape,
+    because then there is nothing to order.
+    """
+    text = str(reference)
+    without_digest = text.split("@", 1)[0]
+    # Only the last path segment may carry the tag, so a registry port
+    # (host:5000/ns/cna) is never mistaken for one.
+    last_segment = without_digest.rsplit("/", 1)[-1]
+    if ":" not in last_segment:
+        raise CannotVerify("reference %r carries no tag naming the core commit it was built from" % text)
+    match = TAG.match(last_segment.rsplit(":", 1)[1])
+    if not match:
+        raise CannotVerify(
+            "the tag of reference %r is not the core's <role>-sha-<commit> form, so "
+            "the core commit it was built from is unknown" % text
+        )
+    return match.group("role") or "cli", match.group("commit")
+
+
+class GitHubCoreHistory:
+    """Commit ancestry in the core repository, read through the GitHub REST API."""
+
+    def __init__(self, owner, repo, token, opener=None, timeout=TIMEOUT_SECONDS):
+        if not CORE_OWNER_PATTERN.match(owner or ""):
+            raise CannotVerify("CORE_OWNER is not a valid GitHub login")
+        if not CORE_REPO_PATTERN.match(repo or "") or repo in (".", ".."):
+            raise CannotVerify("CORE_REPO is not a valid repository name")
+        if not token:
+            raise CannotVerify("no token was provided to read the core repository's history (GH_TOKEN is empty)")
+        self.owner = owner
+        self.repo = repo
+        self._token = token
+        self._open = opener or urllib.request.urlopen
+        self._timeout = timeout
+
+    def _get(self, path):
+        url = "%s/repos/%s/%s/%s" % (
+            API_ROOT,
+            urllib.parse.quote(self.owner, safe=""),
+            urllib.parse.quote(self.repo, safe=""),
+            path,
+        )
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer %s" % self._token,
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "cna-rollback-schema-floor",
+            },
+        )
         try:
-            with open(summary, "a", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-        except OSError:
-            print("::warning::Could not append the refusal to GITHUB_STEP_SUMMARY.", file=out)
-    return 1
+            with self._open(request, timeout=self._timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            raise CannotVerify("GitHub answered HTTP %s for %s" % (error.code, path)) from None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise CannotVerify("could not read %s from GitHub: %s" % (path, error)) from None
+        if not isinstance(body, dict):
+            raise CannotVerify("GitHub returned something other than an object for %s" % path)
+        return body
+
+    def relation(self, floor_commit, commit):
+        """CONTAINS, PRECEDES or DIVERGED: how `commit` stands to the floor."""
+        body = self._get(
+            "compare/%s...%s?per_page=1"
+            % (urllib.parse.quote(floor_commit, safe=""), urllib.parse.quote(commit, safe=""))
+        )
+        status = body.get("status")
+        if status not in COMPARE_STATUS:
+            raise CannotVerify(
+                "GitHub's comparison of %s with %s returned status %r" % (floor_commit[:7], commit[:7], status)
+            )
+        relation = COMPARE_STATUS[status]
+        if relation == CONTAINS:
+            # A pass has to be about the floor that was asked for: when the
+            # image contains the floor, the merge base IS the floor commit. A
+            # body that says otherwise is not the answer to this question.
+            merge_base = body.get("merge_base_commit")
+            merge_base_sha = merge_base.get("sha") if isinstance(merge_base, dict) else None
+            if not isinstance(merge_base_sha, str) or merge_base_sha.lower() != floor_commit.lower():
+                raise CannotVerify(
+                    "GitHub's comparison of %s with %s said %r but its merge base is %r, not the floor commit"
+                    % (floor_commit[:7], commit[:7], status, merge_base_sha)
+                )
+        return relation
+
+
+def check(references, floors, history):
+    """`(refusals, verified)` for every reference against every floor.
+
+    `history` answers `relation(floor, commit)` and raises
+    CannotVerify when it cannot. Nothing here returns a pass by default: a
+    reference reaches `verified` only after every floor said CONTAINS.
+    """
+    refusals = list(floor_problems(floors))
+    verified = []
+    if refusals:
+        return ["cannot verify any image: " + problem for problem in refusals], verified
+    if not references:
+        return [
+            "cannot verify: no image reference reached the migration floor check, "
+            "so there is nothing to show is at or after %s" % floors[-1].commit[:7]
+        ], verified
+    relations = {}
+    for reference in references:
+        if not str(reference).strip():
+            refusals.append(
+                "cannot verify: an empty image reference reached the migration floor check"
+            )
+            continue
+        try:
+            role, full = core_commit_of(reference)
+        except CannotVerify as reason:
+            for floor in floors:
+                refusals.append(cannot_verify_message(reference, floor, reason))
+            continue
+        passed = True
+        for floor in floors:
+            key = (floor.commit, full)
+            try:
+                if key not in relations:
+                    relations[key] = history.relation(floor.commit, full)
+                relation = relations[key]
+            except CannotVerify as reason:
+                refusals.append(cannot_verify_message(reference, floor, reason))
+                passed = False
+                continue
+            if relation != CONTAINS:
+                refusals.append(predates_message(role, reference, full, floor, relation))
+                passed = False
+        if passed:
+            verified.append((role, reference, full))
+    return refusals, verified
+
+
+def predates_message(role, reference, full, floor, relation):
+    how = (
+        "predates"
+        if relation == PRECEDES
+        else "is on core history that never included"
+    )
+    return (
+        "Deploy refused: the %s image %s was built from core commit %s, which %s "
+        "core commit %s (%s), the commit that added the irreversible migration %s. "
+        "That migration %s. Deploy an image built from core %s or a later commit."
+        % (role, reference, full[:7], how, floor.commit, floor.origin, floor.migration,
+           floor.consequence, floor.commit[:7])
+    )
+
+
+def cannot_verify_message(reference, floor, reason):
+    return (
+        "Deploy refused: cannot verify that image %s was built at or after core commit "
+        "%s (%s), which added the irreversible migration %s: %s. An order that cannot "
+        "be verified is refused, not passed, because that migration %s."
+        % (reference, floor.commit, floor.origin, floor.migration, reason, floor.consequence)
+    )
+
+
+def summary(lines, environ):
+    path = environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def main(argv=None, environ=None, history_factory=GitHubCoreHistory, floors=MIGRATION_FLOORS):
+    argv = sys.argv[1:] if argv is None else argv
+    environ = os.environ if environ is None else environ
+    try:
+        history = history_factory(
+            environ.get("CORE_OWNER", ""),
+            environ.get("CORE_REPO", ""),
+            environ.get("GH_TOKEN", ""),
+        )
+    except CannotVerify as reason:
+        refusals = [cannot_verify_message(reference, floor, reason) for reference in argv for floor in floors]
+        refusals = refusals or ["cannot verify any image: %s" % reason]
+        verified = []
+    else:
+        refusals, verified = check(list(argv), floors, history)
+
+    if refusals:
+        for refusal in refusals:
+            print("::error::%s" % annotation(refusal), file=sys.stderr)
+        summary(
+            ["## Deploy refused by the migration floor", ""]
+            + ["- %s" % refusal for refusal in refusals],
+            environ,
+        )
+        return 1
+
+    names = ", ".join("%s (%s)" % (floor.commit[:7], floor.migration) for floor in floors)
+    lines = ["## Migration floor", "", "Every image contains: %s." % names, ""]
+    for role, reference, full in verified:
+        print("%s: %s built from core %s, at or after every migration floor" % (role, reference, full[:7]))
+        lines.append("- %s: `%s` (core `%s`)" % (role, reference, full[:7]))
+    summary(lines, environ)
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:], os.environ))
+    sys.exit(main())

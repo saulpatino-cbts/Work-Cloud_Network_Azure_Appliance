@@ -460,9 +460,9 @@ jobs:
           CORE_REPO: ${{ vars.CORE_REPO }}
         run: |
           python3 scripts/ci/check_rollback_schema_floor.py \
-            api "$EFFECTIVE_API_IMAGE" \
-            web "$EFFECTIVE_WEB_IMAGE" \
-            migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+            "$EFFECTIVE_API_IMAGE" \
+            "$EFFECTIVE_WEB_IMAGE" \
+            "$EFFECTIVE_MIGRATOR_IMAGE"
 
       - name: Set up Terraform
         # The Terraform CLI version is pinned once, in the composite action.

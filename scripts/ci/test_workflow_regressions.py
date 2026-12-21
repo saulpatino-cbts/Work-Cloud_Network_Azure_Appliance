@@ -5936,8 +5936,12 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
         # breaks sign-in exactly as a rollback does (review of AZURE #127).
         check = self.assert_floor_checked(steps, init, None)
         self.assertLess(resolved, steps.index(check), "the check must read the settled EFFECTIVE_* references")
+        # The script takes bare references and reads each role from the tag
+        # (AWS #168 contract, shared bytes); a leading role word would be read
+        # as a reference and refuse every deploy.
         for role in ("api", "web", "migrator"):
-            self.assertIn(f'{role} "$EFFECTIVE_{role.upper()}_IMAGE"', check["run"])
+            self.assertIn(f'"$EFFECTIVE_{role.upper()}_IMAGE"', check["run"])
+            self.assertNotRegex(check["run"], rf'\b{role}\s+"\$EFFECTIVE_')
         # Everything the check depends on must run in every mode as well.
         python = _step_index(
             steps, lambda s: str(s.get("uses", "")).startswith("actions/setup-python@"), "setting up Python"
@@ -5958,7 +5962,7 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
         )
         check = self.assert_floor_checked(steps, first_update, None)
         for role in ("api", "web"):
-            self.assertIn(f'ARGS+=({role} "$INPUT_{role.upper()}_IMAGE")', check["run"])
+            self.assertIn(f'ARGS+=("$INPUT_{role.upper()}_IMAGE")', check["run"])
 
 
 if __name__ == "__main__":

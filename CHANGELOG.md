@@ -12,6 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The schema-floor check now proves containment, in the AWS sibling's bytes
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127)
+  follow-up, from
+  [AWS #168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168) /
+  AWS PR #187).** `check_rollback_schema_floor.py` used to accept GitHub's
+  `ahead` or `identical` comparison status on its own. It now also requires the
+  response's `merge_base_commit.sha` to equal the full floor commit, which is
+  what "contains the floor" means.
+  - The script and its test are now byte-identical to AWS PR #187's branch
+    (sha256 `fbaea160…` and `c9cd2456…`). The rows in `sibling_shared_files.py`
+    are added only once both PRs have merged.
+  - The script takes bare image references and reads each image's role from its
+    tag. `210` and `220` now pass references instead of `role reference` pairs,
+    and `RollbackSchemaFloorWiringTests` refuses a leading role word.
+  - AWS #187's other hardening, running the check in both `210` modes, was
+    already in place here: neither the token step nor the check step has an
+    `if:`.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror
