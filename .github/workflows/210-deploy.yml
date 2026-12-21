@@ -167,6 +167,10 @@ env:
   # Actions signer shares, and the cosign release that verifies them (keep in
   # step with the core's COSIGN_VERSION, one of eight pins -- see CLAUDE.md).
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  # Opt-in (AZURE #86, core #207): `true` also requires the signed cosign
+  # annotation role=<role>. Leave it unset until the oldest rollback-reachable
+  # digest carries it -- see scripts/ci/verify_image_signature.sh.
+  REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
   COSIGN_VERSION: v3.1.6
   # Bind untrusted/dispatch-supplied inputs to env once, workflow-wide, so no
   # run: block interpolates ${{ inputs.* }} into shell text (DEVOPS-001). Steps

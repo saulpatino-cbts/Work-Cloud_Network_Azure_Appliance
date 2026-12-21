@@ -1994,6 +1994,27 @@ class CosignPinInventoryTests(unittest.TestCase):
             f"this repository's workflows verify with different cosign releases: {self._pins()}",
         )
 
+    def test_the_pins_can_verify_a_signed_role_annotation(self):
+        """AZURE #86: cosign below v3.0.3 mishandles annotations in the new bundle format."""
+        for name, version in self._pins().items():
+            parts = tuple(int(part) for part in re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version).groups())
+            self.assertGreaterEqual(parts, (3, 0, 3), f"{name} pins cosign {version}, below v3.0.3")
+
+    def test_every_verification_site_reads_the_role_requirement_from_the_variable(self):
+        """AZURE #86: the signed-role requirement is the repository variable, nowhere else.
+
+        A literal `true` in one workflow would make every pre-core-#207 digest
+        undeployable there -- rollback included -- while the other sites still
+        accepted it; a literal `false` would quietly ignore the variable.
+        """
+        for name in self.PINNED_WORKFLOWS:
+            document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            self.assertEqual(
+                (document.get("env") or {}).get("REQUIRE_SIGNED_IMAGE_ROLE"),
+                "${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}",
+                f"{name} must pass REQUIRE_SIGNED_IMAGE_ROLE from the repository variable at workflow level",
+            )
+
     def test_claude_md_states_the_real_count_and_names_the_files(self):
         contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn(

@@ -105,6 +105,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (AWS #168); it is **not** yet a `sibling_shared_files.py` row, because that
   manifest records a file only once both copies exist and agree, so the shared
   count stays eleven.
+- **Opt-in signed image role (`REQUIRE_SIGNED_IMAGE_ROLE`)
+  ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86),
+  core #207, mirror [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)).**
+  The core signs every digest with `cosign sign -a role=<role>` since core PR #222
+  (merged 2026-12-12). With the new repository variable set to `true`,
+  `scripts/ci/verify_image_signature.sh` adds `-a role=<role>` to `cosign verify`
+  (never to `verify-attestation`: `cosign attest` cannot carry it), so the role is
+  proven by the signed payload instead of only by the tag; the tag check stays
+  unconditional. A failure now says either "no signature from the expected
+  identity" or "signed, but not as role `<role>`" instead of blaming both
+  timestamp policies. Unset or `false` leaves the cosign invocation exactly as
+  before (only the final error line on a failure is new, and it names no cause
+  it has not shown); any other value is refused. The variable is read at
+  workflow level, so it is one switch for the whole repository, dev and prod
+  alike. `210`, `220` and `320` read it from the
+  variable at workflow level, and `test_workflow_regressions.py` asserts that and
+  that every cosign pin is at least v3.0.3. **Do not set it** until the oldest
+  rollback-reachable digest carries the annotation. `verify_image_signature.sh`
+  and `test_verify_image_signature.sh` are byte-identical shared files: their
+  `sibling_shared_files.py` digests move here and the AWS appliance must take the
+  same bytes and rows.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**

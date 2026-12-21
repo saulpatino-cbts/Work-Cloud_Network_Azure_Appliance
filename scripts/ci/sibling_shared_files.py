@@ -182,7 +182,7 @@ SHARED_WITH_SIBLING = {
         "The test of the shared documentation-model guard below.",
     ),
     "scripts/ci/test_verify_image_signature.sh": (
-        "1743-63a7-799b-5881-c627-4d35-00e6-59e7-82a4-be3f-07da-c8df-0350-c336-7668-0bfa",
+        "4342-14e4-bdf8-78e2-7fcd-e101-a1b4-7331-6ae3-4767-e884-835b-391a-dfb4-8ab1-a4ca",
         "CHANGELOG (T-114): the verifier and its test script are byte-identical.",
     ),
     "scripts/ci/update_apply_evidence.py": (
@@ -194,7 +194,7 @@ SHARED_WITH_SIBLING = {
         "230-image-update calls it 'one shared guard'; three workflows inherit it.",
     ),
     "scripts/ci/verify_image_signature.sh": (
-        "cc1a-9148-f594-eadb-ca52-6db1-c3d4-53e2-a909-97ce-b377-9ed6-e2c7-ae64-584c-bf50",
+        "e700-c5cb-0107-b5bc-239f-b3c8-c799-c81f-5bd0-6d39-0a51-18e5-8a44-5179-55d2-ddae",
         "Its own header: shared across both appliances -- keep byte-identical.",
     ),
     "scripts/validate_documentation_model.py": (

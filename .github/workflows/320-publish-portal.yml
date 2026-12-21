@@ -95,6 +95,10 @@ on:
 env:
   IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  # Opt-in (AZURE #86, core #207): `true` also requires the signed cosign
+  # annotation role=<role>. Leave it unset until the oldest rollback-reachable
+  # digest carries it -- see scripts/ci/verify_image_signature.sh.
+  REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
   COSIGN_VERSION: v3.1.6
 
 permissions:
