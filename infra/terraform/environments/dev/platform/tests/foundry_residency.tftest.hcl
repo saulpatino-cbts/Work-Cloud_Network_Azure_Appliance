@@ -74,6 +74,25 @@ run "gpt_6_chat_pin_is_preserved" {
   }
 }
 
+run "gpt_5_6_chat_pin_is_preserved" {
+  command = plan
+  module {
+    source = "../../../modules/ai"
+  }
+  variables {
+    chat_deployment_sku_name = "GlobalStandard"
+    chat_model_name          = "gpt-5.6-sol"
+    chat_model_version       = "2026-07-09"
+  }
+  assert {
+    condition = (
+      azurerm_cognitive_deployment.chat[0].model[0].name == "gpt-5.6-sol" &&
+      azurerm_cognitive_deployment.chat[0].model[0].version == "2026-07-09"
+    )
+    error_message = "The planned chat deployment must retain the explicitly pinned GPT-5.6 model and version."
+  }
+}
+
 run "broader_sku_does_not_authorize_a_different_region" {
   command = plan
   module {

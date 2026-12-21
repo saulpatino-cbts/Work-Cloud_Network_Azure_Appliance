@@ -137,6 +137,8 @@ env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-6.1-s
     FOUNDRY_CHAT_MODEL_VERSION=2026-09-29 GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
 grep -Fxq 'TF_VAR_foundry_chat_model_name=gpt-6.1-sol' "$ENV_FILE"
 grep -Fxq 'TF_VAR_foundry_chat_model_version=2026-09-29' "$ENV_FILE"
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-5.6-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-07-09 bash "$GUARD" deploy
 expect_failure "multiline model in BYO" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
     FOUNDRY_CHAT_MODEL_NAME=$'test\nTF_VAR_unrelated=true' bash "$GUARD" deploy
 env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \

@@ -843,6 +843,24 @@ Do not change the region or model SKU to get a plan through: either can require 
 The SaaS run summary reports the Terraform-managed placement, SKU, model and version, not the details of
 any out-of-band deployment.
 
+**Retired-model upgrade cutover.** Do not change a live `model` block and rely on ordinary `210`
+release approval to replace it: AzureRM can force replacement of `azurerm_cognitive_deployment`,
+and the deploy guard blocks that replacement for protected Foundry resources. Use a board issue and
+a separate, human-reviewed migration with a maintenance window:
+1. Confirm the replacement model/version and quota in the exact approved region and SKU; verify
+   the deployment by name with a representative signed-image inference test.
+2. Create or import the replacement deployment under the stable Terraform address only after the
+   old deployment, account, project and runtime configuration have been backed up and a rollback
+   deployment or prior model pin has been retained.
+3. Switch the application's `AZURE_OPENAI_DEPLOYMENT` alias only after the replacement passes the
+   health and inference checks, and leave the old deployment available until rollback is no longer
+   needed.
+4. Update the explicit Terraform model/version variables and run a normal `210` plan. The normal
+   release may proceed only if the plan is in-place or otherwise contains no protected Foundry
+   destruction/replacement; never disable or weaken the destructive-plan guard.
+5. Re-run the signed-image inference test after cutover, update the catalog/run evidence, and retire
+   the old deployment only after the retained rollback window closes.
+
 **Edge and egress tiers.** Keep Front Door Premium: Standard lacks the Private Link
 origin this appliance uses. Azure Firewall Standard supports the declared network and
 FQDN application rules; Premium is available by explicit configuration when the client

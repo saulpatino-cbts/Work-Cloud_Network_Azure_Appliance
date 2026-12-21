@@ -114,7 +114,7 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
   if [[ -n "${FOUNDRY_CHAT_MODEL_NAME:-}${FOUNDRY_CHAT_MODEL_VERSION:-}" ]]; then
     required FOUNDRY_CHAT_MODEL_NAME
     required FOUNDRY_CHAT_MODEL_VERSION
-    [[ "$FOUNDRY_CHAT_MODEL_NAME" =~ ^gpt-(4(o(-mini)?|\.[0-9]+(-mini|-nano)?)|5(\.[0-9]+)?(-chat|-mini|-nano)?|6(\.1)?-sol)$ &&
+    [[ "$FOUNDRY_CHAT_MODEL_NAME" =~ ^gpt-(4(o(-mini)?|\.[0-9]+(-mini|-nano)?)|5(\.[0-9]+)?(-chat|-mini|-nano|-sol)?|6(\.[0-9]+)?-sol)$ &&
        "$FOUNDRY_CHAT_MODEL_VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] ||
       fail "Specify a supported GPT chat model and pinned version for the selected Foundry region and deployment SKU."
   fi
