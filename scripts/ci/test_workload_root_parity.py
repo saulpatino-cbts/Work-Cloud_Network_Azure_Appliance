@@ -56,7 +56,7 @@ from test_container_apps_private_origin import (  # noqa: E402
     workload_mains,
 )
 # Same again for `read`, which this guard does not call.
-from tf_source import code_lines, read  # noqa: E402,F401
+from tf_source import code_lines, read, terraform_files  # noqa: E402,F401
 
 # Module arguments whose absence or divergence means a resource is not created at all.
 # flag -> module block it belongs to. Keep this list short and specific; see the module
@@ -146,6 +146,49 @@ class WorkloadRootParityTests(unittest.TestCase):
                     "they differ with a comment '%s <reason>' in the root that deviates."
                     % (flag, module_name, values, _PARITY_EXCEPTION % flag),
                 )
+
+    def test_the_foundry_account_name_is_never_pinned_to_live_state(self):
+        """AZURE #28 (T-106): the dev `-aif2` workaround must not come back as code.
+
+        The dev Foundry account was renamed `-aif` -> `-aif2` while the old
+        account sat soft-deleted. An existing installation's name, historical
+        suffix included, is the FOUNDRY_ACCOUNT_NAME repository variable; the
+        code only derives the greenfield default. A literal `-aif<digit>` in
+        Terraform would pin every client to one environment's live state.
+        """
+        for main in workload_mains():
+            locals_tf = main.parent / "locals.tf"
+            self.assertIn(
+                '"${local.name_prefix}-aif"',
+                "\n".join(code_lines(locals_tf)),
+                "%s must derive the default Foundry account name as <prefix>-aif" % locals_tf,
+            )
+        pinned = [
+            str(path)
+            for path in terraform_files()
+            if re.search(r"-aif\d", "\n".join(code_lines(path)))
+        ]
+        self.assertEqual(pinned, [], "a Foundry account name suffix is pinned in code: %s" % pinned)
+
+    def test_scripts_and_workflows_model_dev_foundry_as_aif(self):
+        """AZURE #28: dev's account name is reverted to `<prefix>-aif` outside Terraform too.
+
+        The CI fixtures and workflows once modelled dev as `cna-dev-eus2-aif2`, so a
+        test passed only against the workaround name. Nothing outside this guard may
+        carry a `-aif<digit>` suffix again.
+        """
+        root = Path(__file__).resolve().parents[2]
+        this = Path(__file__).resolve()
+        pinned = [
+            str(path.relative_to(root))
+            for base in (root / "scripts", root / ".github")
+            for path in sorted(base.rglob("*"))
+            if path.is_file()
+            and path.suffix in {".sh", ".py", ".yml", ".yaml", ".json"}
+            and path.resolve() != this
+            and re.search(r"-aif\d", path.read_text(encoding="utf-8", errors="replace"))
+        ]
+        self.assertEqual(pinned, [], "a Foundry account name suffix is pinned in: %s" % pinned)
 
 
 if __name__ == "__main__":

@@ -32,9 +32,9 @@ resource "time_sleep" "foundry_account_settle" {
 # Chat model deployment. The app resolves models by DEPLOYMENT name
 # (AZURE_OPENAI_DEPLOYMENT=gpt-chat-latest), so the stable alias lives here and
 # the underlying model/version is pinned via variables. Previously this
-# deployment only existed portal-created on the old cna-dev-eus2-aif account and
-# was lost when the account name was bumped to -aif2 — declaring it in Terraform
-# makes it survive teardown/redeploy.
+# deployment only existed portal-created on dev's original Foundry account and
+# was lost when that account had to be recreated under another name (AZURE
+# #28) -- declaring it in Terraform makes it survive teardown/redeploy.
 resource "azurerm_cognitive_deployment" "chat" {
   count = var.chat_deployment_enabled ? 1 : 0
 

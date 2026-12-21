@@ -60,7 +60,7 @@ env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"
 mkdir -p "$CATALOG_DIR/.deployment-catalog/dev"
 printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 expect_failure "existing Foundry names required" env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME= FOUNDRY_PROJECT_NAME= bash "$GUARD" deploy
-env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif2 FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
+env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
 GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_location=westeurope' "$ENV_FILE"
 grep -Fxq 'TF_VAR_region_short=weu' "$ENV_FILE"
