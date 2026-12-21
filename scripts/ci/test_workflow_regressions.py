@@ -1,5 +1,6 @@
 """Offline tests of the workflow shell bodies and their safety assertions."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -5702,6 +5703,157 @@ exit 0
         result, _, _ = self.quiet([], fail=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("No other state-consuming run", result.stdout)
+
+
+#: AZURE #132 / AWS #171. The approval-gate digest algorithm is duplicated in
+#: the AWS appliance, and the two copies are not whole-file identical (each
+#: docstring argues from its own inputs), so `sibling_shared_files.py` cannot
+#: hold it. What both copies must agree on is behaviour, so the guard pins
+#: behaviour: a corpus of plans and the digest each must produce.
+FINGERPRINT_VECTORS = Path(__file__).resolve().parent / "plan_fingerprint_vectors.json"
+#: The revisions whose two copies were both run over the corpus and agreed.
+#: Provenance for a reviewer, not something this test can re-check offline.
+FINGERPRINT_VECTORS_AGREED_AT = {
+    "Work-Cloud_Network_Azure_Appliance": "3441e7e",
+    "Work-Cloud_Network_AWS_Appliance": "56a4f8f",
+}
+FINGERPRINT_SENTINEL = "raises:SentinelCollision"
+
+#: (description, source text, replacement). Each is a real way the algorithm
+#: could drift, and the corpus must notice every one of them; otherwise it is a
+#: corpus that agrees with anything. Each `source text` must occur exactly once
+#: in plan_fingerprint.py, so an edit there that moves one fails loudly here.
+FINGERPRINT_MUTATIONS = (
+    ("substring threshold raised", "\nMIN_NEUTRALISED_LENGTH = 7\n", "\nMIN_NEUTRALISED_LENGTH = 8\n"),
+    ("substring threshold lowered", "\nMIN_NEUTRALISED_LENGTH = 7\n", "\nMIN_NEUTRALISED_LENGTH = 6\n"),
+    ("token format changed", 'return f"<neutralised:{name}>"', 'return f"<folded:{name}>"'),
+    (
+        "deposed value no longer hashed",
+        "record = {field: entry.get(field) for field in RESOURCE_FIELDS}",
+        'record = {field: None if field == "deposed" else entry.get(field)'
+        " for field in RESOURCE_FIELDS}",
+    ),
+    ("import target no longer hashed", '    "importing",\n', ""),
+    (
+        "no-op resources hashed",
+        'if list(change.get("actions") or []) == ["no-op"]:\n            continue',
+        "pass",
+    ),
+    (
+        "no-op outputs hashed",
+        'if list(change.get("actions") or []) != ["no-op"]',
+        "",
+    ),
+    (
+        "replacement order ignored",
+        "replacements.sort(key=lambda pair: len(pair[0]), reverse=True)",
+        "replacements.sort(key=lambda pair: len(pair[0]))",
+    ),
+    (
+        "mapping keys rewritten",
+        "return {key: _substitute(item, replacements) for key, item in node.items()}",
+        "return {_substitute(key, replacements): _substitute(item, replacements)"
+        " for key, item in node.items()}",
+    ),
+    (
+        "sentinel keys not checked",
+        "_contains_token(key, tokens) or _contains_token(item, tokens)",
+        "_contains_token(item, tokens)",
+    ),
+    (
+        "sentinel refusal removed",
+        "    if _contains_token(change_set, tokens):\n        raise",
+        "    if False:\n        raise",
+    ),
+    ("non-ASCII escaped", "ensure_ascii=False", "ensure_ascii=True"),
+    ("variables not hashed", '"variables": plan.get("variables") or {},', '"variables": {},'),
+    ("graph order hashed", "resources.sort(key=", "sorted(resources, key="),
+)
+
+
+def _fingerprint_vectors():
+    return json.loads(FINGERPRINT_VECTORS.read_text(encoding="utf-8"))["vectors"]
+
+
+def _fingerprint_outcome(module, vector, any_error=False):
+    try:
+        return module.fingerprint(vector["plan"], vector["names"]).replace("-", "")
+    except module.SentinelCollision:
+        return FINGERPRINT_SENTINEL
+    except Exception as error:
+        # Only a mutant may crash: a crash is a different outcome, so drift.
+        if not any_error:
+            raise
+        return "raises:%s" % type(error).__name__
+
+
+class PlanFingerprintVectorTests(unittest.TestCase):
+    """The approval-gate digest still computes the agreed values (AZURE #132).
+
+    Proves: this repository's `plan_fingerprint.fingerprint` produces, for
+    every plan in `plan_fingerprint_vectors.json`, the digest both appliances'
+    copies produced when the corpus was recorded -- and that the corpus is
+    sharp enough to notice each drift in `FINGERPRINT_MUTATIONS`.
+
+    Does NOT prove: that the AWS copy still agrees today (nothing offline can
+    read it; that copy needs the same file and test), agreement on plans
+    outside the corpus, or anything about `main()`, the summary table or the
+    docstrings, which differ between the appliances by design.
+    """
+
+    def test_every_vector_produces_its_recorded_outcome(self):
+        module = _plan_fingerprint_module()
+        for vector in _fingerprint_vectors():
+            with self.subTest(vector=vector["id"]):
+                self.assertEqual(
+                    _fingerprint_outcome(module, vector),
+                    vector["expect"].replace("-", ""),
+                    "the approval-gate digest changed for %r. That is a change "
+                    "to an algorithm the AWS appliance duplicates: change both "
+                    "copies and both vector files together, never re-record "
+                    "one side (AZURE #132)." % vector["id"],
+                )
+
+    def test_the_corpus_states_its_equivalences_and_nothing_else_collides(self):
+        vectors = {vector["id"]: vector for vector in _fingerprint_vectors()}
+        self.assertEqual(len(vectors), len(_fingerprint_vectors()), "duplicate vector id")
+        outcomes = {}
+        for vector_id, vector in vectors.items():
+            if "same_as" in vector:
+                self.assertEqual(vector["expect"], vectors[vector["same_as"]]["expect"])
+            elif vector["expect"] != FINGERPRINT_SENTINEL:
+                self.assertNotIn(vector["expect"], outcomes, (vector_id, outcomes))
+                outcomes[vector["expect"]] = vector_id
+        self.assertTrue(any(v["expect"] == FINGERPRINT_SENTINEL for v in vectors.values()))
+        self.assertTrue(any(v["names"] for v in vectors.values()))
+
+    def test_the_corpus_notices_every_listed_drift(self):
+        source = (ROOT / BINDING_FINGERPRINT_SCRIPT).read_text(encoding="utf-8")
+        source = source.replace("\r\n", "\n")
+        vectors = _fingerprint_vectors()
+        with tempfile.TemporaryDirectory() as scratch:
+            for index, (label, original, replacement) in enumerate(FINGERPRINT_MUTATIONS):
+                with self.subTest(mutation=label):
+                    self.assertEqual(source.count(original), 1, original)
+                    mutant = Path(scratch) / ("plan_fingerprint_mutant_%d.py" % index)
+                    mutant.write_text(source.replace(original, replacement), encoding="utf-8")
+                    spec = importlib.util.spec_from_file_location(mutant.stem, mutant)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    caught = {}
+                    for vector in vectors:
+                        outcome = _fingerprint_outcome(module, vector, any_error=True)
+                        if outcome != vector["expect"].replace("-", ""):
+                            caught[vector["id"]] = outcome
+                    self.assertTrue(caught, "no vector notices: %s" % label)
+                    # A mutant that only crashes proves the crash, not the corpus.
+                    self.assertTrue(
+                        any(
+                            outcome.startswith("sha256:") or outcome == FINGERPRINT_SENTINEL
+                            for outcome in caught.values()
+                        ),
+                        "%s is noticed only by crashing: %s" % (label, caught),
+                    )
 
 
 if __name__ == "__main__":
