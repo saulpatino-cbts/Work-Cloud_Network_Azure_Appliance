@@ -132,6 +132,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first. `CNA_NEXTAUTH_SECRET` may be rotated, but doing so signs every user
   out. `CNA_POSTGRES_ADMIN_PASSWORD` may be rotated, but the new password must
   also be applied to the flexible server itself.
+- **AWS parity audit, four fixes
+  ([#29](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/29),
+  from [AWS #52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)).**
+  (1) `CNA_BYO_AI_PROVIDERS` is passed in the configured order instead of
+  `sort()`ed: the core reads the order as the tie-break, and AWS preserves it;
+  `byo_ai_providers` is now a `list(string)` validated as distinct in both
+  workload roots. (2) New `scripts/ci/assert_distinct_azure_subscriptions.sh`,
+  called by `validate_client_config.sh`, refuses a run unless the new
+  repository variables `CNA_AZURE_SUBSCRIPTION_ID_DEV` and
+  `CNA_AZURE_SUBSCRIPTION_ID_PROD` are set, differ, and the target matches its
+  environment's entry (AWS R-016). **Owner step: set both variables before the
+  next run; every mutating and drift workflow fails closed until then.**
+  (3) Every "Verify target subscription" step (`000`, `210`, `330`) now fails
+  when `AZURE_SUBSCRIPTION_ID` is empty or `none` instead of skipping the check.
+  (4) `refuse_destructive_plan.py` refuses an input that is not a plan document
+  (`{}`, `[]`, `null`, or the state `terraform show -json` prints without the
+  plan file) instead of passing it unexamined; its docstring records why the
+  AWS teardown-path protection has no counterpart here.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror
