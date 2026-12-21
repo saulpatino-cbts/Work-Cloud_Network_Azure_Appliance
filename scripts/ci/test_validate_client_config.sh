@@ -60,6 +60,15 @@ expect_failure "unpadded encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(pr
 expect_failure "URL-safe encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%043d' 0 | tr 0 _)=" bash "$GUARD" deploy
 expect_failure "24-byte encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%024d' 0 | base64 | tr -d '\r\n')" bash "$GUARD" deploy
 expect_failure "placeholder encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY="PLACEHOLDER$(printf '%032d' 0)=" bash "$GUARD" deploy
+# Printable ASCII only, so bash's byte count equals Terraform's character count.
+# A key saved with base64's trailing newline decodes to 32 bytes and used to pass.
+newline_key="$(printf '%032d' 0 | base64 | tr -d '\r\n')"$'\n'
+expect_failure "encryption key with a trailing newline" env CNA_CREDENTIAL_ENCRYPTION_KEY="$newline_key" bash "$GUARD" deploy
+message="$(env CNA_CREDENTIAL_ENCRYPTION_KEY="$newline_key" bash "$GUARD" deploy 2>&1 || true)"
+[[ "$message" == *"CNA_CREDENTIAL_ENCRYPTION_KEY must be printable ASCII"*"trailing newline"* ]] || { echo "FAIL: trailing-newline key not named as such: $message" >&2; exit 1; }
+spaced_db="Pg1$(printf ' ')abcdef"
+expect_failure "non-ASCII Auth.js secret" env CNA_NEXTAUTH_SECRET="$(printf '\303\251%.0s' {1..17})" bash "$GUARD" deploy
+expect_failure "database password with a space" env CNA_POSTGRES_ADMIN_PASSWORD="$spaced_db" bash "$GUARD" deploy
 env CNA_POSTGRES_ADMIN_PASSWORD="Pg1-$(printf 'a%.0s' {1..124})" bash "$GUARD" deploy > /dev/null
 message="$(env CNA_POSTGRES_ADMIN_PASSWORD="$short_db" bash "$GUARD" deploy 2>&1 || true)"
 if [[ "$message" != *"CNA_POSTGRES_ADMIN_PASSWORD must be 8-128 characters"* || "$message" == *"$short_db"* ]]; then

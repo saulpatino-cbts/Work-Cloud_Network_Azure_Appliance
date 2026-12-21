@@ -57,7 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CNA_CREDENTIAL_ENCRYPTION_KEY`, used by `100`'s `check_secret` and by
   `validate_client_config.sh` (so `210`): AWS's placeholder list (`placeholder`,
   `change-me`/`change_me`, `replace-me`/`replace_me`, exact `your-secret`, plus
-  `changeme`, `none`, `null`, `todo`) is refused, the Postgres password must be
+  `changeme`, `none`, `null`, `todo`) is refused, all three must be printable
+  ASCII with no spaces or line breaks (so the byte count bash takes and the
+  character count Terraform takes agree, guarded by
+  `test_runtime_secret_parity.py` in `300`), the Postgres password must be
   8-128 characters with 3 of 4 character classes (Azure PostgreSQL flexible
   server's own rule, stricter than AWS's 8-character minimum), the Auth.js
   secret at least 32 characters, and the key standard Base64 of exactly 32
@@ -66,10 +69,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `350`/`360` and any local plan refuse them too. No error echoes a value.
   `scripts/ci/bootstrap_preflight.sh` lists every gap `000`/`100`/`210` would
   hit (environments, `hub` reviewers, secret and variable names per scope,
-  environment-scoped `AZURE_CLIENT_ID`, and with `--client-id` the OIDC
+  environment-scoped `AZURE_CLIENT_ID`, the AI variables for `--ai-mode`
+  (`FOUNDRY_LOCATION` for `saas`, the default; the existing Foundry names when
+  the catalog records `saas`), and with `--client-id` the OIDC
   federated credential, telling "missing" from "access denied") and exits 1
-  with all of them; its required names are parsed from `100`, and every
-  `gh`/`az` call passes a read-only allow-list. `test_bootstrap_preflight.sh`
+  with all of them; its required names are parsed from `100` (a line it
+  cannot parse is itself reported as a gap), every `gh`/`az` call passes a
+  read-only allow-list that also refuses `gh` write flags (`-f`, `-F`, `-X`,
+  `--method`, `--input`, `--field`, `--raw-field`), and it needs bash 4.4 or
+  later. `test_bootstrap_preflight.sh`
   exercises it offline with mocked `gh`/`az` in `300`. `210` itself is not
   changed for OIDC: `azure/login` already fails closed, and without a token
   no step can ask Entra whether the federated credential exists, so the
@@ -78,9 +86,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains an owner decision on
   [#33](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/33) /
   [#40](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/40);
-  this change does not alter which secrets are required. Existing
-  environments whose secrets break the new rules will fail `100`/`210` until
-  the secrets are rotated.
+  this change does not alter which secrets are required. **Existing
+  environments whose secrets break the new rules will fail `100`/`210`; fix
+  each secret differently.** `CNA_CREDENTIAL_ENCRYPTION_KEY` must never be
+  replaced with a new key: that makes every stored credential unreadable. A
+  non-conforming key is re-saved with the *same* bytes, normalised (a key
+  stored with base64's trailing newline, which used to be accepted and now is
+  not, is re-saved with the newline trimmed); a genuinely new key needs the
+  re-encrypt procedure of
+  [#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/140)
+  first. `CNA_NEXTAUTH_SECRET` may be rotated, but doing so signs every user
+  out. `CNA_POSTGRES_ADMIN_PASSWORD` may be rotated, but the new password must
+  also be applied to the flexible server itself.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror

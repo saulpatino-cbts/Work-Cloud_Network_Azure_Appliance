@@ -11,15 +11,18 @@
 #   one reason (naming the rule, never the value) when the value breaks a
 #   rule. Prints nothing when it passes, and for names it does not govern.
 
+# test_runtime_secret_parity.py reads RUNTIME_SECRET_* below and asserts the
+# Terraform conditions in both workload roots carry the same values, then runs
+# shared fixtures through both; edit the constants, not copies of them.
+RUNTIME_SECRET_PLACEHOLDER_REGEX='^(none|null|todo|your-secret)$|placeholder|change[-_]?me|replace[-_]me'
+RUNTIME_SECRET_ASCII_REGEX='^[!-~]+$'
+RUNTIME_SECRET_KEY_REGEX='^[A-Za-z0-9+/]{43}=$'
+
 # The placeholder vocabulary is the union of the AWS #183 list and the one
 # validate_client_config.sh already refused, matched case-insensitively.
 runtime_secret_is_placeholder() {
-  local lower="${1,,}"
-  case "$lower" in
-    none|null|todo|your-secret) return 0 ;;
-    *placeholder*|*changeme*|*change-me*|*change_me*|*replace-me*|*replace_me*) return 0 ;;
-  esac
-  return 1
+  local LC_ALL=C lower="${1,,}"
+  [[ "$lower" =~ $RUNTIME_SECRET_PLACEHOLDER_REGEX ]]
 }
 
 runtime_secret_problem() {
@@ -31,6 +34,13 @@ runtime_secret_problem() {
   esac
   if runtime_secret_is_placeholder "$value"; then
     echo "is a placeholder"
+    return 0
+  fi
+  # Printable ASCII only (0x21-0x7E: no spaces, tabs, newlines or non-ASCII).
+  # That makes a byte count here equal Terraform's character count, so bash
+  # and the variable validations cannot disagree about a length.
+  if [[ ! "$value" =~ $RUNTIME_SECRET_ASCII_REGEX ]]; then
+    echo "must be printable ASCII with no spaces or line breaks (a trailing newline counts)"
     return 0
   fi
   case "$name" in
@@ -56,7 +66,7 @@ runtime_secret_problem() {
       ;;
     CNA_CREDENTIAL_ENCRYPTION_KEY)
       # Standard Base64 of exactly 32 bytes is 43 characters plus one '=' pad.
-      if [[ ! "$value" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+      if [[ ! "$value" =~ $RUNTIME_SECRET_KEY_REGEX ]]; then
         echo "must be standard Base64 of exactly 32 bytes (openssl rand -base64 32)"
       fi
       ;;

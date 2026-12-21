@@ -400,7 +400,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` (Variables) | `<globally-unique-client-state-account>`, `<client-state-container>`; no shared example account |
 | `TFSTATE_USE_AZUREAD_AUTH` (optional Variable) | `true` or `false`; unset means `false` (Shared Key, unchanged). Any other value fails every state `terraform init`. Set `true` only by the cutover order in "Terraform state backend" below |
 | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` (Variables) | Client sign-in app UUID and `https://<client-owned-hostname>`; no trailing slash/path |
-| `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. `100`, `210` and Terraform refuse placeholders (`placeholder`, `changeme`, `change-me`, `replace-me`, `your-secret`, `todo`, …) and enforce: Postgres password 8-128 characters with 3 of upper/lower/digit/symbol (the Azure flexible-server rule); `CNA_NEXTAUTH_SECRET` at least 32 characters; encryption key standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`) |
+| `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. `100`, `210` and Terraform refuse placeholders (`placeholder`, `changeme`, `change-me`, `replace-me`, `your-secret`, `todo`, …) and enforce printable ASCII with no spaces or line breaks — a value saved with a trailing newline is refused — plus: Postgres password 8-128 characters with 3 of upper/lower/digit/symbol (the Azure flexible-server rule); `CNA_NEXTAUTH_SECRET` at least 32 characters; encryption key standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`). Never replace an existing key: re-save the same bytes, trimmed, or re-encrypt first (#140) |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY`, `DOCKERHUB_TOKEN` (Secrets) | Approved App and pull-only registry credentials; never dispatch inputs |
 | `FOUNDRY_LOCATION` (Variable, `saas`) | Explicit client-approved region with quota; no inherited development-region default |
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
@@ -679,15 +679,22 @@ automatic cleanup is added.
 ### First deploy of an environment
 
 0. **Local preflight (optional, read-only)** — from a clone, with `gh` logged in:
-   `bash scripts/ci/bootstrap_preflight.sh <owner>/<repo> <dev|prod> [--client-id <deploy-app-uuid>]`.
+   `bash scripts/ci/bootstrap_preflight.sh <owner>/<repo> <dev|prod> [--ai-mode saas|byo-api] [--client-id <deploy-app-uuid>]`
+   (bash 4.4 or later).
    It lists every gap `000`, `100` and `210` would hit — missing GitHub environments, `hub`
    without required reviewers, secret and variable **names** missing at repository or environment
-   scope (it never reads a value), and `AZURE_CLIENT_ID` not environment-scoped — and exits `1`
+   scope (it never reads a value), `AZURE_CLIENT_ID` not environment-scoped, and the AI variables
+   `210` needs for `--ai-mode` (default `saas`: `FOUNDRY_LOCATION`; `byo-api`:
+   `CNA_BYO_AI_PROVIDERS`, `CNA_AI_ENGINE_DEFAULT`; plus `FOUNDRY_ACCOUNT_NAME` and
+   `FOUNDRY_PROJECT_NAME` when `.deployment-catalog/<env>/latest.json` records `saas`) — and exits `1`
    with all of them rather than stopping at the first. The required names are read from
-   `100-validate-prereqs.yml`, not kept in a second list. With `--client-id` and `az` logged in it
+   `100-validate-prereqs.yml`, not kept in a second list; a line there it cannot parse is reported
+   as a gap rather than skipped. With `--client-id` and `az` logged in it
    also checks the OIDC federated credential for `repo:<owner>/<repo>:environment:<dev|hub>`,
    reporting "missing" and "access denied" as different gaps. Every `gh`/`az` call goes through
-   an allow-list of read-only forms; anything else is refused before it runs. It cannot see
+   an allow-list of exact read-only forms (`gh api` only as `api repos/<path> [--jq <expr>]`, and
+   any `-f`, `-F`, `-X`, `--method`, `--input`, `--field` or `--raw-field` argument is refused);
+   anything else is refused before it runs. It cannot see
    secret values, so the value rules below are still enforced by `100` and `210`.
 1. **`000 · Bootstrap Backend`** — creates the Terraform state backend for the environment.
 2. **`100 · Validate Prerequisites`** — read-only check that every secret, variable and identity

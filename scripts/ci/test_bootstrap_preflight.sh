@@ -62,7 +62,7 @@ complete() {
   : > "$TMP/calls"
   rm -f "$TMP"/deny.*
   printf '%s\n' $EXPECTED_CREDENTIAL_NAMES FRONTDOOR_CERTIFICATE_PFX_PASSWORD > "$TMP/secret.repo"
-  printf '%s\n' $REQUIRED_VARIABLES AZURE_LOCATION > "$TMP/variable.repo"
+  printf '%s\n' $REQUIRED_VARIABLES AZURE_LOCATION FOUNDRY_LOCATION > "$TMP/variable.repo"
   printf 'AZURE_CLIENT_ID\n' > "$TMP/secret.dev"
   printf 'AZURE_CLIENT_ID\n' > "$TMP/secret.hub"
   printf 'CNA_NEXTAUTH_URL\n' > "$TMP/variable.dev"
@@ -97,11 +97,25 @@ complete
 printf 'dev\n' > "$TMP/environments"
 run 1 "$REPO" dev
 for name in $EXPECTED_CREDENTIAL_NAMES; do has "secret ${name} is not set at repository scope"; has "secret ${name} is not visible to environment 'dev'"; done
-for name in $REQUIRED_VARIABLES AZURE_LOCATION CNA_NEXTAUTH_URL; do has "variable ${name} is not visible to environment 'dev'"; done
+for name in $REQUIRED_VARIABLES AZURE_LOCATION CNA_NEXTAUTH_URL FOUNDRY_LOCATION; do has "variable ${name} is not visible to environment 'dev'"; done
+has "210 with ai_mode=saas for dev needs it"
 for name in $REQUIRED_VARIABLES; do has "variable ${name} is not set at repository scope"; done
 has "secret AZURE_CLIENT_ID is not set on environment 'dev'"
 lacks "secret FRONTDOOR_CERTIFICATE_PFX_PASSWORD is not set at repository scope"
 has "optional secret FRONTDOOR_CERTIFICATE_PFX_PASSWORD is not set"
+
+# ai_mode selects the AI variables: saas (the default) needs FOUNDRY_LOCATION,
+# byo-api needs the BYO provider list and default engine instead.
+complete
+grep -v '^FOUNDRY_LOCATION$' "$TMP/variable.repo" > "$TMP/variable.trim"; mv "$TMP/variable.trim" "$TMP/variable.repo"
+run 1 "$REPO" dev
+has "variable FOUNDRY_LOCATION is not visible to environment 'dev'"
+run 1 "$REPO" dev --ai-mode byo-api
+lacks "FOUNDRY_LOCATION"
+has "variable CNA_BYO_AI_PROVIDERS is not visible to environment 'dev' (210 with ai_mode=byo-api"
+has "variable CNA_AI_ENGINE_DEFAULT is not visible to environment 'dev'"
+printf 'CNA_NEXTAUTH_URL\nCNA_BYO_AI_PROVIDERS\nCNA_AI_ENGINE_DEFAULT\n' > "$TMP/variable.dev"
+run 0 "$REPO" dev --ai-mode byo-api
 
 # Prod: hub and prod must exist and hub must have required reviewers.
 complete
@@ -153,6 +167,9 @@ complete
 run 2 "$REPO" staging
 run 2 "not a repo" dev
 run 2 "$REPO" dev --client-id not-a-uuid
+run 2 "$REPO" dev --client-id ""
+run 2 "$REPO" dev --ai-mode both
+run 2 "$REPO" dev --unknown-flag
 [[ ! -s "$TMP/calls" ]] || fail "a usage error still called gh/az"
 
 # Every call the preflight made is one of the read-only forms.
@@ -165,10 +182,48 @@ while read -r call; do
   esac
 done < "$TMP/calls"
 
-# The allow-list wrappers refuse writes before reaching the CLI.
-: > "$TMP/calls"
+# A copy of the tree with its own 100 and catalog: the brace form "${V}" is
+# parsed, a call line the parser cannot read is a gap rather than skipped, and
+# a catalog recording saas requires the Foundry account and project names.
+FAKE="$TMP/fake-root"
+mkdir -p "$FAKE/scripts/ci" "$FAKE/.github/workflows" "$FAKE/.deployment-catalog/dev"
+cp "$PREFLIGHT" "$FAKE/scripts/ci/bootstrap_preflight.sh"
+cp "$ROOT/.github/workflows/100-validate-prereqs.yml" "$FAKE/.github/workflows/100-validate-prereqs.yml"
+cat >> "$FAKE/.github/workflows/100-validate-prereqs.yml" <<'LINES'
+          check_secret "BRACE_FORM_SECRET" "${V_BRACE_FORM_SECRET}"
+          check_var "BRACE_FORM_VAR" "${BRACE_FORM_VAR}" "true"
+          check_secret "$DYNAMIC_NAME" "$V_DYNAMIC"
+LINES
+printf '{"ai_mode":"saas"}\n' > "$FAKE/.deployment-catalog/dev/latest.json"
+complete
+run_fake() { local expected="$1" rc=0; shift; bash "$FAKE/scripts/ci/bootstrap_preflight.sh" "$@" > "$TMP/out" 2>&1 || rc=$?; [[ "$rc" -eq "$expected" ]] || { cat "$TMP/out" >&2; fail "fake tree: expected exit $expected, got $rc"; }; }
+run_fake 1 "$REPO" dev
+has "secret BRACE_FORM_SECRET is not set at repository scope"
+has "variable BRACE_FORM_VAR is not set at repository scope"
+has 'cannot parse this line of .github/workflows/100-validate-prereqs.yml, so its requirement was not checked: check_secret "$DYNAMIC_NAME" "$V_DYNAMIC"'
+if command -v jq > /dev/null 2>&1; then
+  has "variable FOUNDRY_ACCOUNT_NAME is not visible to environment 'dev' (this clone's catalog records dev as saas"
+  has "variable FOUNDRY_PROJECT_NAME is not visible to environment 'dev'"
+  run_fake 1 "$REPO" dev --ai-mode byo-api
+  has "records dev as ai_mode=saas, not byo-api"
+else
+  has "jq is not installed"
+fi
+
+# The version gate: bash 4.4 or later, and older shells are refused.
 # shellcheck source=scripts/ci/bootstrap_preflight.sh
 source "$PREFLIGHT"
+for version in "3 2" "4 0" "4 3"; do
+  # shellcheck disable=SC2086
+  bash_too_old $version || fail "bash $version was not refused"
+done
+for version in "4 4" "5 0" "5 2"; do
+  # shellcheck disable=SC2086
+  if bash_too_old $version; then fail "bash $version was refused"; fi
+done
+
+# The allow-list wrappers refuse writes before reaching the CLI.
+: > "$TMP/calls"
 set +e
 for refused in \
   "ro_gh secret set CNA_NEXTAUTH_SECRET" \
@@ -177,6 +232,16 @@ for refused in \
   "ro_gh api repos/$REPO/environments/hub --method=DELETE" \
   "ro_gh api repos/$REPO/actions/variables -f name=X" \
   "ro_gh api repos/$REPO/actions/variables --input body.json" \
+  "ro_gh api repos/$REPO/actions/variables -fname=X" \
+  "ro_gh api repos/$REPO/actions/variables -Fx=@file" \
+  "ro_gh api repos/$REPO/actions/variables -XPOST" \
+  "ro_gh api repos/$REPO/actions/variables --method=POST" \
+  "ro_gh api repos/$REPO/actions/variables --field=name=X" \
+  "ro_gh api repos/$REPO/actions/variables --raw-field=name=X" \
+  "ro_gh api repos/$REPO/actions/variables --input=body.json" \
+  "ro_gh api repos/$REPO/environments --paginate" \
+  "ro_gh api repos/$REPO/environments --jq .x -fname=X" \
+  "ro_gh secret list -R $REPO -Fx=@file" \
   "ro_gh api graphql" \
   "ro_gh repo delete $REPO" \
   "ro_az ad app federated-credential create" \

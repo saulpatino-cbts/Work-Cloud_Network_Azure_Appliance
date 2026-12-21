@@ -5,19 +5,37 @@
 # lists EVERY missing input at once instead of letting each workflow stop at
 # the first one.
 #
-#   bash scripts/ci/bootstrap_preflight.sh <owner/repo> <dev|prod> [--client-id <AZURE_CLIENT_ID>]
+#   bash scripts/ci/bootstrap_preflight.sh <owner/repo> <dev|prod> [--client-id <AZURE_CLIENT_ID>] [--ai-mode <saas|byo-api>]
 #
 # * Reads only NAMES of GitHub secrets and variables, never a value.
 # * The required names are read from 100-validate-prereqs.yml itself (its
 #   check_secret / check_var calls), so the two lists cannot drift; 210's two
-#   environment-scoped extras are named below with the reason.
+#   environment-scoped extras are named below with the reason. A check_secret
+#   or check_var line it cannot parse is a gap, never silently skipped.
+# * --ai-mode (default saas, 210's default) selects the AI variables 210 needs:
+#   FOUNDRY_LOCATION for saas, CNA_BYO_AI_PROVIDERS and CNA_AI_ENGINE_DEFAULT
+#   for byo-api. When this clone's .deployment-catalog records the environment
+#   as saas, FOUNDRY_ACCOUNT_NAME and FOUNDRY_PROJECT_NAME are required too.
 # * --client-id (the deploy identity's application id, which is not a secret)
 #   adds a read-only `az` check that the GitHub OIDC federated credential the
 #   environment's jobs log in with exists, and tells "missing" apart from
 #   "access denied". Without it no `az` command runs.
 # * Every gh / az invocation goes through ro_gh / ro_az, which refuse anything
 #   outside an explicit read-only allow-list.
-# * Exit 0: no gaps. Exit 1: every gap listed. Exit 2: usage error.
+# * Exit 0: no gaps. Exit 1: every gap listed. Exit 2: usage error or a bash
+#   older than 4.4 (empty arrays under `set -u` and mapfile need it).
+
+# Written in bash 3 syntax on purpose: it must run, and refuse, on the bash 3.2
+# that macOS ships.
+bash_too_old() {
+  local major="${1:-0}" minor="${2:-0}"
+  [ "$major" -lt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -lt 4 ]; }
+}
+if bash_too_old "${BASH_VERSINFO[0]:-0}" "${BASH_VERSINFO[1]:-0}"; then
+  echo "bootstrap_preflight: requires bash 4.4 or later (this is ${BASH_VERSION:-not bash}); on macOS install a current bash, e.g. 'brew install bash'." >&2
+  return 2 2>/dev/null || exit 2
+fi
+
 set -euo pipefail
 
 PREFLIGHT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -30,21 +48,28 @@ OIDC_ISSUER="https://token.actions.githubusercontent.com"
 GAPS=()
 gap() { GAPS+=("$1"); }
 
-# Only `auth status`, `secret list`, `variable list` and a plain GET
-# `api repos/...` are allowed; any flag that turns `gh api` into a write is refused.
+# Only `auth status`, `secret list`, `variable list` and `api repos/<path>
+# [--jq <expr>]` are allowed. `gh api` is held to that exact shape, so no
+# argument can turn it into a write; and on every call any argument starting
+# with -f, -F, -X, --method, --input, --field or --raw-field is refused,
+# including attached forms such as -fname=X, -Fx=@file and -XPOST.
 ro_gh() {
   local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -f*|-F*|-X*|--method*|--input*|--field*|--raw-field*)
+        echo "bootstrap_preflight: refused non-read-only gh call: gh ${1:-} ${2:-} ..." >&2
+        return 97
+        ;;
+    esac
+  done
   case "${1:-} ${2:-}" in
     "auth status"|"secret list"|"variable list") ;;
     "api repos/"*)
-      for arg in "$@"; do
-        case "$arg" in
-          -X|--method|--method=*|-X*|-f|-F|--field|--field=*|--raw-field|--raw-field=*|--input|--input=*)
-            echo "bootstrap_preflight: refused non-read-only gh call: gh $1 $2 ..." >&2
-            return 97
-            ;;
-        esac
-      done
+      if [[ ! "$2" =~ ^repos/[A-Za-z0-9._/-]+$ ]] || ! { [[ $# -eq 2 ]] || [[ $# -eq 4 && "$3" == --jq ]]; }; then
+        echo "bootstrap_preflight: refused gh api call outside the read-only shape 'api repos/<path> [--jq <expr>]'" >&2
+        return 97
+      fi
       ;;
     *)
       echo "bootstrap_preflight: refused gh call outside the read-only allow-list: gh ${1:-} ${2:-} ..." >&2
@@ -65,13 +90,42 @@ ro_az() {
   az "$@"
 }
 
-# Prints "required NAME" / "optional NAME" for every secret and variable 100 checks.
+# Prints "secret required NAME", "secret optional NAME" or "variable required
+# NAME" for every check_secret / check_var call in 100, accepting "$V" and
+# "${V}" for the value. Any other call line prints "unparsed <line>", which the
+# caller turns into a gap: a requirement is never dropped because its line
+# was written differently.
 derive_prerequisites() {
-  sed -nE \
-    -e 's/^[[:space:]]*check_secret "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+"[[:space:]]*$/secret required \1/p' \
-    -e 's/^[[:space:]]*check_secret "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+"[[:space:]]+"[^"]+"[[:space:]]*$/secret optional \1/p' \
-    -e 's/^[[:space:]]*check_var "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+".*$/variable required \1/p' \
-    "$PREREQS_WORKFLOW" | sort -u
+  local line ref='"\$(\{[A-Za-z0-9_]+\}|[A-Za-z0-9_]+)"'
+  local secret_re="^[[:space:]]*check_secret[[:space:]]+\"([A-Z0-9_]+)\"[[:space:]]+${ref}([[:space:]]+\"[^\"]+\")?[[:space:]]*$"
+  local var_re="^[[:space:]]*check_var[[:space:]]+\"([A-Z0-9_]+)\"[[:space:]]+${ref}([[:space:]]+\"(true|false)\")?[[:space:]]*$"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*check_(secret|var)[[:space:]] ]] || continue
+    if [[ "$line" =~ $secret_re ]]; then
+      if [[ -n "${BASH_REMATCH[3]}" ]]; then
+        echo "secret optional ${BASH_REMATCH[1]}"
+      else
+        echo "secret required ${BASH_REMATCH[1]}"
+      fi
+    elif [[ "$line" =~ $var_re ]]; then
+      echo "variable required ${BASH_REMATCH[1]}"
+    else
+      echo "unparsed - ${line#"${line%%[![:space:]]*}"}"
+    fi
+  done < "$PREREQS_WORKFLOW" | sort -u
+}
+
+# The ai_mode this clone's catalog records for $1, or nothing when there is no
+# record (a first deploy) or it cannot be read.
+recorded_ai_mode() {
+  local catalog="${PREFLIGHT_ROOT}/.deployment-catalog/$1/latest.json"
+  [[ -f "$catalog" ]] || return 0
+  if ! command -v jq > /dev/null 2>&1; then
+    echo "note: jq is not installed; the ai_mode recorded in ${catalog#"$PREFLIGHT_ROOT"/} was not read" >&2
+    return 0
+  fi
+  jq -er '.ai_mode // empty' "$catalog" 2>/dev/null || true
 }
 
 contains() {
@@ -98,9 +152,9 @@ list_names() {
 }
 
 check_github() {
-  local repo="$1" deploy_env="$2" environment="$3" output name kind need
+  local repo="$1" deploy_env="$2" environment="$3" ai_mode="$4" output name kind need recorded
   local -a repo_secrets=() repo_variables=() env_secrets=() env_variables=() environments=()
-  local -a required_secrets=() optional_secrets=() required_variables=()
+  local -a required_secrets=() optional_secrets=() required_variables=() ai_variables=()
 
   if ! ro_gh auth status > /dev/null 2>&1; then
     gap "gh is not logged in (run: gh auth login); no GitHub prerequisite could be checked"
@@ -112,6 +166,8 @@ check_github() {
       "secret required") required_secrets+=("$name") ;;
       "secret optional") optional_secrets+=("$name") ;;
       "variable required") required_variables+=("$name") ;;
+      "unparsed -") gap "cannot parse this line of ${PREREQS_WORKFLOW#"$PREFLIGHT_ROOT"/}, so its requirement was not checked: ${name}" ;;
+      *) gap "unexpected prerequisite record '${kind} ${need} ${name}'" ;;
     esac
   done < <(derive_prerequisites)
   if (( ${#required_secrets[@]} < 5 || ${#required_variables[@]} < 5 )); then
@@ -161,6 +217,26 @@ check_github() {
     contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
       gap "variable ${name} is not visible to environment '${deploy_env}' (210 for ${environment} needs it)"
   done
+  # validate_client_config.sh deploy: the AI variables follow the ai_mode chosen
+  # in 210's dialog, and a catalog that records saas needs the Foundry names.
+  case "$ai_mode" in
+    saas) ai_variables=(FOUNDRY_LOCATION) ;;
+    byo-api) ai_variables=(CNA_BYO_AI_PROVIDERS CNA_AI_ENGINE_DEFAULT) ;;
+  esac
+  for name in "${ai_variables[@]}"; do
+    contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
+      gap "variable ${name} is not visible to environment '${deploy_env}' (210 with ai_mode=${ai_mode} for ${environment} needs it)"
+  done
+  recorded="$(recorded_ai_mode "$environment")"
+  if [[ "$recorded" == saas ]]; then
+    for name in FOUNDRY_ACCOUNT_NAME FOUNDRY_PROJECT_NAME; do
+      contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
+        gap "variable ${name} is not visible to environment '${deploy_env}' (this clone's catalog records ${environment} as saas, so 210 and 230 need it)"
+    done
+  fi
+  if [[ -n "$recorded" && "$recorded" != "$ai_mode" ]]; then
+    echo "note: this clone's catalog records ${environment} as ai_mode=${recorded}, not ${ai_mode}; flipping a live environment needs a board issue and a human decision first"
+  fi
   # A repository-level AZURE_CLIENT_ID is the shared identity; deploy jobs must
   # log in as the environment's own (README: Client installation, step 3).
   contains AZURE_CLIENT_ID "${env_secrets[@]}" ||
@@ -198,14 +274,24 @@ check_azure() {
 }
 
 main() {
-  local repo="${1:-}" environment="${2:-}" client_id="" deploy_env
-  if [[ $# -ge 3 ]]; then
-    [[ "${3:-}" == --client-id && $# -eq 4 ]] || { echo "Usage: $0 <owner/repo> <dev|prod> [--client-id <app-id>]" >&2; return 2; }
-    client_id="$4"
-  elif [[ $# -ne 2 ]]; then
-    echo "Usage: $0 <owner/repo> <dev|prod> [--client-id <app-id>]" >&2
+  local usage="Usage: $0 <owner/repo> <dev|prod> [--client-id <app-id>] [--ai-mode <saas|byo-api>]"
+  local repo="${1:-}" environment="${2:-}" client_id="" ai_mode=saas deploy_env
+  if [[ $# -lt 2 ]]; then
+    echo "$usage" >&2
     return 2
   fi
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --client-id) [[ $# -ge 2 && -n "$2" ]] || { echo "$usage" >&2; return 2; }; client_id="$2"; shift 2 ;;
+      --ai-mode) [[ $# -ge 2 ]] || { echo "$usage" >&2; return 2; }; ai_mode="$2"; shift 2 ;;
+      *) echo "$usage" >&2; return 2 ;;
+    esac
+  done
+  case "$ai_mode" in
+    saas|byo-api) ;;
+    *) echo "bootstrap_preflight: --ai-mode must be saas or byo-api." >&2; return 2 ;;
+  esac
   [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "bootstrap_preflight: <owner/repo> is malformed." >&2; return 2; }
   case "$environment" in
     dev) deploy_env=dev ;;
@@ -217,7 +303,7 @@ main() {
     return 2
   fi
 
-  check_github "$repo" "$deploy_env" "$environment"
+  check_github "$repo" "$deploy_env" "$environment" "$ai_mode"
   if [[ -n "$client_id" ]]; then
     check_azure "$repo" "$deploy_env" "$client_id"
   else

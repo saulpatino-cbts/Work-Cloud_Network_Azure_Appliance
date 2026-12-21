@@ -200,6 +200,13 @@ jobs:
       - name: Terraform fmt check (all roots and modules)
         run: terraform fmt -check -recursive infra/terraform/
 
+      - name: Runtime-secret bash/Terraform parity (issue #147)
+        # Runs the same fixtures through runtime_secret_rules.sh and the
+        # workload roots' validation conditions; refuses to skip here.
+        env:
+          CNA_REQUIRE_TERRAFORM: "1"
+        run: python3 scripts/ci/test_runtime_secret_parity.py
+
       - name: Terraform validate (every discovered root)
         # The root list is DISCOVERED, never enumerated here (issue #109).
         # `scripts/ci/terraform_roots.py` is the one discovery rule, shared
