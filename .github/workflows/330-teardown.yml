@@ -31,13 +31,22 @@ on:
           - "false"
           - "true"
       purge_soft_deleted_ai_accounts:
-        description: "AI soft-delete purge (#37): false retains accounts; purge-only irreversibly purges the reviewed list and deletes nothing else"
+        description: "AI purge (#37): false retains accounts; purge-preview inventories them; purge-only requires a reviewed preview"
         required: false
         default: "false"
         type: choice
         options:
           - "false"
+          - "purge-preview"
           - "purge-only"
+      purge_preview_run_id:
+        description: "For purge-only: completed 330 purge-preview run ID from this revision"
+        required: false
+        type: string
+      purge_inventory_sha256:
+        description: "For purge-only: exact SHA-256 from the reviewed purge preview"
+        required: false
+        type: string
       region_short:
         description: "Short Azure region code used in CNA resource names; defaults to AZURE_REGION_SHORT variable"
         required: false
@@ -92,7 +101,6 @@ jobs:
       workload_rg: ${{ steps.names.outputs.workload_rg }}
       inventory_digest: ${{ steps.inventory.outputs.inventory_digest }}
       resource_count: ${{ steps.inventory.outputs.resource_count }}
-      purge_digest: ${{ steps.inventory.outputs.purge_digest }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
       - name: Validate client target before cloud login
@@ -114,15 +122,27 @@ jobs:
       - name: Validate purge mode
         env:
           PURGE_MODE: ${{ github.event.inputs.purge_soft_deleted_ai_accounts }}
+          PURGE_PREVIEW_RUN_ID: ${{ inputs.purge_preview_run_id }}
+          APPROVED_PURGE_DIGEST: ${{ inputs.purge_inventory_sha256 }}
           DESTROY_BACKEND: ${{ github.event.inputs.destroy_tfstate_backend }}
           DELETE_DRIFTED: ${{ github.event.inputs.delete_drifted_resources }}
         run: |
           case "${PURGE_MODE:-false}" in
-            false|purge-only) ;;
-            *) echo "::error::Unsupported AI purge mode. Use false or a separate reviewed purge-only run."; exit 1 ;;
+            false|purge-preview|purge-only) ;;
+            *) echo "::error::Unsupported AI purge mode. Use false, purge-preview or purge-only."; exit 1 ;;
           esac
-          if [[ "$PURGE_MODE" == "purge-only" && ( "$DESTROY_BACKEND" == "true" || "$DELETE_DRIFTED" == "true" ) ]]; then
-            echo "::error::purge-only deletes nothing else; leave destroy_tfstate_backend and delete_drifted_resources false."
+          if [[ "${PURGE_MODE:-false}" != "false" && ( "$DESTROY_BACKEND" == "true" || "$DELETE_DRIFTED" == "true" ) ]]; then
+            echo "::error::Purge preview and purge-only cannot be combined with backend or drift deletion."
+            exit 1
+          fi
+          if [[ "$PURGE_MODE" == "purge-only" ]]; then
+            if [[ ! "$PURGE_PREVIEW_RUN_ID" =~ ^[1-9][0-9]*$ || "$PURGE_PREVIEW_RUN_ID" == "$GITHUB_RUN_ID" ||
+                  ! "$APPROVED_PURGE_DIGEST" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "::error::purge-only requires a prior preview run ID and the exact reviewed inventory SHA-256."
+              exit 1
+            fi
+          elif [[ -n "$PURGE_PREVIEW_RUN_ID$APPROVED_PURGE_DIGEST" ]]; then
+            echo "::error::Only purge-only accepts preview confirmation inputs."
             exit 1
           fi
 
@@ -157,53 +177,41 @@ jobs:
           echo "workload_rg=${WORKLOAD_RG}" >> "$GITHUB_OUTPUT"
 
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        if: inputs.purge_soft_deleted_ai_accounts != 'purge-only'
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build read-only AI purge preview
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-preview'
+        env:
+          RG: ${{ steps.names.outputs.workload_rg }}
+          PURGE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          INVENTORY: ${{ runner.temp }}/ai-purge-inventory.tsv
+        run: bash scripts/ci/teardown_ai_purge.sh preview "$INVENTORY"
+
+      - name: Upload AI purge preview
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-preview'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ai-purge-inventory
+          path: ${{ runner.temp }}/ai-purge-inventory.tsv
+          if-no-files-found: error
+          retention-days: 1
 
       # Read-only. The deletion job verifies the subscription before it deletes
       # anything and both jobs authenticate with the same credentials, so this
       # listing is of the same subscription the delete will act on.
       - name: Inventory every resource the teardown will delete
         id: inventory
+        if: inputs.purge_soft_deleted_ai_accounts == 'false' || inputs.purge_soft_deleted_ai_accounts == ''
         env:
           WORKLOAD_RG: ${{ steps.names.outputs.workload_rg }}
-          PURGE_MODE: ${{ github.event.inputs.purge_soft_deleted_ai_accounts }}
         run: |
           set -euo pipefail
           RG="${WORKLOAD_RG}"
           INVENTORY=""
-          # The approver must see an irreversible purge before approving it.
-          case "${PURGE_MODE:-false}" in
-            purge-only) PURGE_LINE="**Purge-only run: nothing is deleted except the reviewed soft-deleted AI accounts from \`$RG\` (irreversible).**" ;;
-            *) PURGE_LINE="AI soft-delete purge requested: no — soft-deleted AI accounts stay recoverable." ;;
-          esac
-          if [[ "${PURGE_MODE:-false}" == "purge-only" ]]; then
-            # The approver must see exactly which accounts would be purged, and
-            # the purge job refuses any list other than this one.
-            DELETED="$(az cognitiveservices account list-deleted \
-              --query "[?contains(id, '/resourceGroups/${RG}/')].[name,location]" -o tsv | LC_ALL=C sort)"
-            PURGE_DIGEST="$(printf '%s\n' "$DELETED" | sha256sum | cut -d' ' -f1)"
-            {
-              echo "## Teardown — \`$RG\` ($ENVIRONMENT)"
-              echo ""
-              echo "$PURGE_LINE"
-              echo ""
-              echo "Reviewed purge list digest: \`$PURGE_DIGEST\`"
-              echo ""
-              if [[ -z "$DELETED" ]]; then
-                echo "_No soft-deleted AI accounts found._"
-              else
-                while IFS=$'\t' read -r NAME LOC; do
-                  [[ -n "$NAME" ]] && echo "- Will purge: \`$NAME\` (\`$LOC\`)"
-                done <<< "$DELETED"
-              fi
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "purge_digest=$PURGE_DIGEST" >> "$GITHUB_OUTPUT"
-            echo "Purge-only run; no resource inventory or deletion."
-            exit 0
-          fi
           if [[ "$(az group exists --name "$RG")" == "false" ]]; then
             echo "Resource group $RG does not exist — there is nothing to delete."
           else
@@ -236,7 +244,7 @@ jobs:
             echo ""
             echo "**$COUNT resource(s).** Reviewed inventory digest: \`$DIGEST\`"
             echo ""
-            echo "$PURGE_LINE"
+            echo "AI soft-delete purge requested: no — soft-deleted AI accounts stay recoverable."
             echo ""
             if [[ -n "$STATEFUL" ]]; then
               echo "### Data-bearing resources in this deletion"
@@ -281,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: preflight
-    if: github.event.inputs.purge_soft_deleted_ai_accounts != 'purge-only'
+    if: inputs.purge_soft_deleted_ai_accounts == 'false' || inputs.purge_soft_deleted_ai_accounts == ''
     # Prod teardown destroys every resource in the environment, so it runs under
     # the human-gated `hub` environment (required reviewers); dev runs under dev.
     environment: ${{ github.event.inputs.environment == 'prod' && 'hub' || github.event.inputs.environment }}
@@ -456,15 +464,14 @@ jobs:
   # Purging is irreversible, so it is an explicit dispatch choice (#37). By
   # default the job only reports the soft-deleted accounts, which stay
   # recoverable for their retention period. A redeploy that reuses the names
-  # needs either recovery or a purge. `purge-only` is the purge path for an
-  # environment already torn down: the deletion, state-clearing and drift jobs
-  # are skipped, so it is safe even after 000 has recreated the group.
+  # needs either recovery or a purge. Both purge modes skip workload and state
+  # deletion; purge-only additionally requires a separate completed preview.
   #
   # Every destructive prod job uses hub. The client must grant the selected
   # environment identity only the reviewed purge rights; never fall back to a
   # broader repository-scoped identity to bypass an authorization failure.
   purge-soft-deleted:
-    name: "Purge soft-deleted AI accounts (${{ github.event.inputs.environment }})"
+    name: "Retain or purge soft-deleted AI accounts (${{ github.event.inputs.environment }})"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [preflight, delete-resource-group]
@@ -473,24 +480,59 @@ jobs:
       (needs.delete-resource-group.result == 'success' ||
        github.event.inputs.purge_soft_deleted_ai_accounts == 'purge-only')
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
-    # Workload deletion already completed; missing purge rights must stay visible.
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-only'
+        with:
+          persist-credentials: false
+
+      - name: Verify the prior preview run
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PURGE_PREVIEW_RUN_ID: ${{ inputs.purge_preview_run_id }}
+        run: |
+          set -euo pipefail
+          WORKFLOW_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/330-teardown.yml" --jq .id)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PURGE_PREVIEW_RUN_ID" \
+            | jq -e --argjson workflow "$WORKFLOW_ID" --arg sha "$GITHUB_SHA" \
+              '.workflow_id == $workflow and .head_sha == $sha and
+               .event == "workflow_dispatch" and .conclusion == "success"' > /dev/null \
+            || { echo "::error::Select a successful 330 preview from the same commit."; exit 1; }
+
+      - name: Download reviewed purge inventory
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-only'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: ai-purge-inventory
+          path: ${{ runner.temp }}/reviewed-ai-purge
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.purge_preview_run_id }}
+
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Wait for RG deletion, then purge
+      - name: Purge only the reviewed tombstones
+        if: inputs.purge_soft_deleted_ai_accounts == 'purge-only'
         env:
-          PURGE_APPROVED: ${{ github.event.inputs.purge_soft_deleted_ai_accounts }}
           RG: ${{ needs.preflight.outputs.workload_rg }}
-          APPROVED_PURGE_DIGEST: ${{ needs.preflight.outputs.purge_digest }}
+          APPROVED_PURGE_DIGEST: ${{ inputs.purge_inventory_sha256 }}
+          PURGE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          INVENTORY: ${{ runner.temp }}/reviewed-ai-purge/ai-purge-inventory.tsv
+        run: bash scripts/ci/teardown_ai_purge.sh purge "$INVENTORY"
+
+      - name: Report retained AI accounts after RG deletion
+        if: inputs.purge_soft_deleted_ai_accounts == 'false' || inputs.purge_soft_deleted_ai_accounts == ''
+        env:
+          RG: ${{ needs.preflight.outputs.workload_rg }}
         run: |
-          case "${PURGE_APPROVED:-false}" in
-            false|purge-only) ;;
-            *) echo "::error::Unsupported AI purge mode. Use false or a separate reviewed purge-only run."; exit 1 ;;
-          esac
           if [[ -z "$RG" ]]; then
             echo "::error::Workload RG name unavailable; refusing to process soft-deleted AI accounts."
             exit 1
@@ -499,46 +541,31 @@ jobs:
           # Accounts only enter the soft-deleted list once the async
           # `az group delete --no-wait` above actually finishes. The delete job
           # already waits for that and fails if the group survives; this second
-          # wait is this job's own precondition, not a substitute for it. A
-          # purge-only run deleted nothing, and the group may exist again.
-          if [[ "${PURGE_APPROVED:-false}" != "purge-only" ]]; then
-            echo "Waiting for resource group $RG deletion to complete..."
-            for i in $(seq 1 90); do
-              if [[ "$(az group exists --name "$RG")" == "false" ]]; then
-                echo "Resource group deleted."
-                break
-              fi
-              if [[ "$i" == "90" ]]; then
-                echo "::error::$RG still exists after 45 minutes; refusing purge."
-                exit 1
-              fi
-              sleep 30
-            done
-          fi
+          # wait keeps the report from racing the delete.
+          echo "Waiting for resource group $RG deletion to complete..."
+          for i in $(seq 1 90); do
+            if [[ "$(az group exists --name "$RG")" == "false" ]]; then
+              echo "Resource group deleted."
+              break
+            fi
+            if [[ "$i" == "90" ]]; then
+              echo "::error::$RG still exists after 45 minutes; cannot report retained accounts."
+              exit 1
+            fi
+            sleep 30
+          done
 
           if ! DELETED_ACCOUNTS="$(az cognitiveservices account list-deleted \
             --query "[?contains(id, '/resourceGroups/${RG}/')].[name,location]" -o tsv)"; then
-            echo "::error::Unable to list soft-deleted Cognitive Services accounts; refusing to report purge success."
+            echo "::error::Unable to list soft-deleted Cognitive Services accounts."
             exit 1
-          fi
-          if [[ "${PURGE_APPROVED:-false}" == "purge-only" ]]; then
-            DIGEST="$(printf '%s\n' "$DELETED_ACCOUNTS" | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
-            if [[ -z "${APPROVED_PURGE_DIGEST:-}" || "$DIGEST" != "$APPROVED_PURGE_DIGEST" ]]; then
-              echo "::error::Soft-deleted AI accounts no longer match the reviewed purge list (approved '${APPROVED_PURGE_DIGEST:-none}', now $DIGEST). Refusing to purge; re-run 330 for a fresh list."
-              exit 1
-            fi
           fi
           FOUND=0
           while IFS=$'\t' read -r NAME LOC; do
             [[ -z "$NAME" ]] && continue
             FOUND=1
-            if [[ "${PURGE_APPROVED:-false}" != "purge-only" ]]; then
-              echo "::warning::Retained soft-deleted AI account $NAME ($LOC); it stays recoverable. Before redeploying with these names, run 330 with purge_soft_deleted_ai_accounts=purge-only once the owner approves an irreversible purge."
-              echo "- Retained (recoverable): \`$NAME\` (\`$LOC\`)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-              continue
-            fi
-            echo "Purging soft-deleted Cognitive Services account: $NAME ($LOC)"
-            az cognitiveservices account purge -l "$LOC" -g "$RG" -n "$NAME" --only-show-errors
+            echo "::warning::Retained soft-deleted AI account $NAME ($LOC). To purge permanently, first run 330 with purge-preview and review the inventory."
+            echo "- Retained (recoverable): \`$NAME\` (\`$LOC\`)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           done <<< "$DELETED_ACCOUNTS"
 
           if [[ "$FOUND" == "0" ]]; then

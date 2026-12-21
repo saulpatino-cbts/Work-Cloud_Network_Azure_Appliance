@@ -561,13 +561,24 @@ It waits for workload RG deletion before clearing state; locks or permissions mu
 Preflight refuses a resource group that carries a management lock: `330` never removes locks, so an
 authorized owner removes one deliberately before re-running. Soft-deleted AI accounts are
 **retained and reported** by default and stay recoverable for their retention period. The run
-summary the approver reads states whether a purge was requested. Purging is irreversible:
-only a separate `purge_soft_deleted_ai_accounts=purge-only` run can purge the soft-deleted
-accounts of the workload group. It skips workload inventory and deletion, state clearing, and
-drift cleanup, and rejects `destroy_tfstate_backend` and `delete_drifted_resources`, even after
-`000` has recreated the group. Its preflight lists every account it will purge and the purge job
-refuses any list other than the one the approver saw. A redeploy that reuses the same names fails until those accounts are
-purged or recovered: run `purge-only` before `210`, or recover with
+summary the approver reads states that nothing is purged.
+
+**Owner decision (2026-12-21, #37):** routine `dev` automation stays ungated; permanent purge
+requires a separate review and exact inventory confirmation in both environments:
+
+1. Run `330` with `purge_soft_deleted_ai_accounts=purge-preview`. It only lists the tombstones
+   and uploads `ai-purge-inventory`. Review the artifact; it shows account names, locations,
+   deletion dates, and hashes of the full account IDs. Do not purge accounts that still need recovery.
+2. For a permanent purge, run `330` at the same revision and in the same environment with
+   `purge_soft_deleted_ai_accounts=purge-only`, the completed `purge_preview_run_id`, and the
+   exact `purge_inventory_sha256` from the preview summary. The artifact expires after one day.
+   If the preview or live inventory differs, including a later deletion of the same account,
+   make a fresh preview. Do not recover or re-delete accounts while a purge is running.
+
+Both modes skip workload inventory and deletion, drift cleanup, state clearing and backend
+deletion. Leave both deletion switches off even if `000` has recreated the group. Prod keeps
+its `hub` gate. A redeploy that reuses the same names fails until the tombstones expire, are
+purged, or are recovered. Prefer waiting or recovering with
 `az cognitiveservices account recover` into a recreated group and import it into Terraform state
 through an approved operator procedure.
 Optional backend deletion destroys recovery access. Keep that option off unless the approved

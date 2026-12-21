@@ -17,14 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**
   The purge backstop ran on every teardown, so a mistaken or premature
   teardown could not be recovered. A new `purge_soft_deleted_ai_accounts`
-  dispatch input (default `false`) now requires a separate `purge-only` run
-  for irreversible purge; normal teardown lists the retained accounts.
-  `purge-only`
-  purges a torn-down environment's accounts without deleting, inventorying or
-  clearing anything else, so it is safe after `000` recreates the group; its
-  preflight lists the accounts to purge and the purge job refuses any other
-  list. A cancelled run never purges. The preflight summary the approver reads
-  states the purge choice. Preflight
+  dispatch input (default `false`) leaves routine teardown unchanged except for
+  retaining and reporting deleted accounts. For permanent purge, run
+  `purge-preview` first, review its inventory artifact, then run `purge-only`
+  with the preview run ID and exact inventory digest. The digest binds account
+  IDs and deletion dates; changed or unconfirmed inventories are refused.
+  Neither purge mode deletes the workload group, drifted resources, or state.
+  Routine `dev` automation remains ungated. Normal teardown preflight
   also fails, before the approval prompt, when the workload resource group
   carries a management lock; the workflow never removes locks. Azure-only: the AWS
   appliance has no soft-deleted AI accounts, so no sibling mirror is needed

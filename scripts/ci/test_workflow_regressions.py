@@ -715,13 +715,10 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
 
 
 class WorkflowRegressionTests(unittest.TestCase):
-    def run_purge(self, *, status=0, accounts="", approved=None, group_exists="false",
-                  approved_digest=None):
+    def report_retained_accounts(self, *, status=0, accounts=""):
         require_bash(self)
-        workflow = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
-        step = workflow.split("      - name: Wait for RG deletion, then purge\n", 1)[1]
-        block = step.split("        run: |\n", 1)[1]
-        script = textwrap.dedent(block.split("\n  #", 1)[0])
+        steps = parsed_workflow("330-teardown.yml")["jobs"]["purge-soft-deleted"]["steps"]
+        script = next(s["run"] for s in steps if s.get("name") == "Report retained AI accounts after RG deletion")
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -729,7 +726,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             az.write_text(
                 '#!/usr/bin/env bash\nset -euo pipefail\n'
                 'case "$1 $2 $3" in\n'
-                '  "group exists --name") printf "%s" "$MOCK_GROUP_EXISTS" ;;\n'
+                '  "group exists --name") printf false ;;\n'
                 '  "cognitiveservices account list-deleted") printf "%s" "$MOCK_ACCOUNTS"; exit "$MOCK_STATUS" ;;\n'
                 '  "cognitiveservices account purge") printf purge >> "$MOCK_CALLS" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
@@ -743,16 +740,9 @@ class WorkflowRegressionTests(unittest.TestCase):
                 "MOCK_STATUS": str(status),
                 "MOCK_ACCOUNTS": accounts,
                 "MOCK_CALLS": str(calls),
-                "MOCK_GROUP_EXISTS": group_exists,
                 "RG": "rg-synthetic",
                 "GITHUB_STEP_SUMMARY": str(path / "summary"),
             }
-            env.pop("PURGE_APPROVED", None)
-            env.pop("APPROVED_PURGE_DIGEST", None)
-            if approved is not None:
-                env["PURGE_APPROVED"] = approved
-            if approved_digest is not None:
-                env["APPROVED_PURGE_DIGEST"] = approved_digest
             result = subprocess.run(
                 [BASH, "-e", "-o", "pipefail", "-c", script],
                 capture_output=True,
@@ -763,14 +753,14 @@ class WorkflowRegressionTests(unittest.TestCase):
             return result, calls.read_text() if calls.exists() else ""
 
     def test_purge_listing_failure_is_not_success(self):
-        result, calls = self.run_purge(status=23)
+        result, calls = self.report_retained_accounts(status=23)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unable to list", result.stdout)
         self.assertNotIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
 
     def test_purge_empty_listing_is_success(self):
-        result, calls = self.run_purge()
+        result, calls = self.report_retained_accounts()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
@@ -858,74 +848,116 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(len(seeding), 1, seeding)
         self.assertTrue(seeding[0].startswith("$ProvisionBreakGlassAdmin -and "), seeding[0])
 
-    def test_legacy_true_cannot_purge_older_unreviewed_accounts(self):
-        result, calls = self.run_purge(
-            accounts="current-account\twesteurope\nolder-account\twesteurope\n", approved="true"
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unsupported AI purge mode", result.stdout)
-        self.assertEqual(calls, "")
-
     def test_preflight_rejects_legacy_true_before_login(self):
         steps = parsed_workflow("330-teardown.yml")["jobs"]["preflight"]["steps"]
         index = next(i for i, step in enumerate(steps) if step.get("name") == "Validate purge mode")
         login = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("azure/login@"))
         self.assertLess(index, login)
         require_bash(self)
-        result = subprocess.run(
-            [BASH, "-e", "-c", steps[index]["run"]],
-            env={**os.environ, "PURGE_MODE": "true", "DESTROY_BACKEND": "false", "DELETE_DRIFTED": "false"},
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unsupported AI purge mode", result.stdout)
-
-    def test_purge_only_purges_without_waiting_for_a_recreated_group(self):
-        # After 000 recreates the group, purge-only must not wait for (or
-        # require) its deletion; it purges exactly the reviewed list.
-        import hashlib
-
-        digest = hashlib.sha256(b"synthetic-account\twesteurope\n").hexdigest()
-        result, calls = self.run_purge(
-            accounts="synthetic-account\twesteurope\n", approved="purge-only", group_exists="true",
-            approved_digest=digest,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(calls, "purge")
-
-    def test_purge_only_refuses_a_list_nobody_reviewed(self):
-        for digest in (None, "0" * 64):
-            result, calls = self.run_purge(
-                accounts="synthetic-account\twesteurope\n", approved="purge-only",
-                group_exists="true", approved_digest=digest,
+        for mode, run, digest, backend, expected in (
+            ("true", "", "", "false", "Unsupported AI purge mode"),
+            ("purge-only", "", "", "false", "requires a prior preview"),
+            ("purge-only", "11", "", "false", "requires a prior preview"),
+            ("purge-only", "12", "a" * 64, "false", "requires a prior preview"),
+            ("purge-only", "11", "a" * 64, "true", "cannot be combined"),
+            ("purge-preview", "", "", "true", "cannot be combined"),
+        ):
+            result = subprocess.run(
+                [BASH, "-eu", "-c", steps[index]["run"]],
+                env={**os.environ, "PURGE_MODE": mode, "DESTROY_BACKEND": backend, "DELETE_DRIFTED": "false",
+                     "PURGE_PREVIEW_RUN_ID": run, "APPROVED_PURGE_DIGEST": digest, "GITHUB_RUN_ID": "12"},
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
-            self.assertNotEqual(result.returncode, 0, digest)
-            self.assertIn("no longer match the reviewed purge list", result.stdout)
-            self.assertEqual(calls, "", digest)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, result.stdout)
 
     def test_soft_deleted_ai_accounts_are_retained_by_default(self):
-        # #37: purge is irreversible, so only an explicit dispatch choice purges.
-        for approved in (None, "false", ""):
-            result, calls = self.run_purge(accounts="synthetic-account\twesteurope\n", approved=approved)
+        result, calls = self.report_retained_accounts(accounts="synthetic-account\twesteurope\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Retained soft-deleted AI account", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_purge_requires_the_same_reviewed_tombstone(self):
+        import hashlib
+        import json
+
+        require_bash(self)
+        subscription = "44444444-4444-4444-8444-444444444444"
+        account_id = f"/subscriptions/{subscription}/resourceGroups/RG-SYNTHETIC/providers/Microsoft.CognitiveServices/accounts/synthetic"
+        account = {"id": account_id, "name": "synthetic", "location": "eastus2",
+                   "properties": {"deletionDate": "2026-12-20T10:00:00.123Z"}}
+        script = ROOT / "scripts" / "ci" / "teardown_ai_purge.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            az = path / "az"
+            az.write_text(
+                '#!/usr/bin/env bash\nset -eu\n'
+                'case "$1 $2 $3" in\n'
+                '  "cognitiveservices account list-deleted") printf "%s" "$MOCK_ACCOUNTS" ;;\n'
+                '  "cognitiveservices account purge") printf "%s\\n" "$*" >> "$MOCK_CALLS" ;;\n'
+                '  *) exit 99 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            calls = path / "calls"
+            inventory = path / "inventory.tsv"
+            summary = path / "summary"
+
+            def run(mode, records, digest=""):
+                return subprocess.run(
+                    [BASH, str(script), mode, str(inventory)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={
+                        **os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                        "MOCK_ACCOUNTS": json.dumps(records), "MOCK_CALLS": str(calls),
+                        "RG": "rg-synthetic", "ENVIRONMENT": "dev", "PURGE_SUBSCRIPTION_ID": subscription,
+                        "GITHUB_REPOSITORY": "synthetic/appliance", "GITHUB_RUN_ID": "11",
+                        "GITHUB_STEP_SUMMARY": str(summary), "APPROVED_PURGE_DIGEST": digest,
+                    },
+                )
+
+            other = {**account, "id": account_id.replace("RG-SYNTHETIC", "rg-synthetic-other")}
+            result = run("preview", [other, account])
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("Retained soft-deleted AI account", result.stdout)
-            self.assertEqual(calls, "", approved)
+            self.assertFalse(calls.exists())
+            contents = inventory.read_bytes()
+            digest = hashlib.sha256(contents).hexdigest()
+            self.assertIn(digest, summary.read_text(encoding="utf-8"))
+            self.assertNotIn(subscription.encode(), contents)
+            self.assertIn(hashlib.sha256(account_id.lower().encode()).hexdigest().encode(), contents)
+            self.assertEqual(contents.count(b"\tsynthetic\teastus2\t2026-12-20T10:00:00.123Z"), 1)
+
+            for records, confirmation, expected in (
+                ([account], "", "exact SHA-256"),
+                ([account], "0" * 64, "does not match the preview artifact"),
+                ([], digest, "no longer match the reviewed inventory"),
+                ([{**account, "properties": {"deletionDate": "2026-12-21T10:00:00.123Z"}}],
+                 digest, "no longer match the reviewed inventory"),
+                ([{**account, "properties": {}}], digest, "Cannot establish exact"),
+            ):
+                with self.subTest(records=records, confirmation=confirmation):
+                    result = run("purge", records, confirmation)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stderr)
+                    self.assertFalse(calls.exists())
+
+            result = run("purge", [account, other], digest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), [
+                f"cognitiveservices account purge --subscription {subscription} --location eastus2 "
+                "--resource-group rg-synthetic --name synthetic --only-show-errors",
+            ])
 
     def test_purge_is_an_explicit_default_false_dispatch_input(self):
         workflow = yaml.safe_load((WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8"))
         inputs = workflow[True]["workflow_dispatch"]["inputs"]
         purge = inputs["purge_soft_deleted_ai_accounts"]
         self.assertEqual(purge["default"], "false")
-        self.assertEqual(purge["options"], ["false", "purge-only"])
-        step = next(
-            s for s in workflow["jobs"]["purge-soft-deleted"]["steps"]
-            if s.get("name") == "Wait for RG deletion, then purge"
-        )
-        self.assertEqual(
-            step["env"]["PURGE_APPROVED"], "${{ github.event.inputs.purge_soft_deleted_ai_accounts }}"
-        )
+        self.assertEqual(purge["options"], ["false", "purge-preview", "purge-only"])
         self.assertNotIn("az lock delete", (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8"))
 
     def test_preflight_secret_punctuation_and_placeholder_rejection(self):
@@ -3192,7 +3224,7 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
 
     def run_script(self, script, *, resources, exists="true", after_delete="false",
                    wait_status=0, approved_digest=None, approved_count="0", locks="",
-                   lock_status=0, purge_mode=None, deleted=""):
+                   lock_status=0):
         require_bash(self)
         self.assertNotIn("${{", script)
         with tempfile.TemporaryDirectory() as directory:
@@ -3208,7 +3240,6 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
                 '  "resource list") printf "%s" "$MOCK_RESOURCES" ;;\n'
                 '  "lock list") printf "lock\\n" >> "$MOCK_CALLS"; printf "%s" "$MOCK_LOCKS";'
                 ' exit "$MOCK_LOCK_STATUS" ;;\n'
-                '  "cognitiveservices account") printf "%s" "$MOCK_DELETED" ;;\n'
                 '  "group delete") printf "delete\\n" >> "$MOCK_CALLS";'
                 ' printf "%s" "$MOCK_AFTER_DELETE" > "$MOCK_STATE" ;;\n'
                 '  "group wait") exit "$MOCK_WAIT_STATUS" ;;\n'
@@ -3235,8 +3266,6 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
                     "MOCK_RESOURCES": listing,
                     "MOCK_LOCKS": locks,
                     "MOCK_LOCK_STATUS": str(lock_status),
-                    "MOCK_DELETED": deleted,
-                    "PURGE_MODE": purge_mode or "",
                     "MOCK_AFTER_DELETE": after_delete,
                     "MOCK_WAIT_STATUS": str(wait_status),
                     "WORKLOAD_RG": "rg-synthetic",
@@ -3312,28 +3341,11 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("purge requested: no", summary)
 
-    def test_purge_only_inventories_and_deletes_nothing(self):
-        import hashlib
-
-        deleted = "acct-b\twesteurope\nacct-a\teastus\n"
-        result, calls, summary, outputs = self.run_script(
-            self.inventory_script, resources=self.RESOURCES, purge_mode="purge-only",
-            locks="CanNotDelete\tkeep-db\n", deleted=deleted,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Purge-only run: nothing is deleted", summary)
-        self.assertIn("Will purge: `acct-a` (`eastus`)", summary)
-        self.assertIn("Will purge: `acct-b` (`westeurope`)", summary)
-        self.assertNotIn("inventory_digest", outputs)
-        expected = hashlib.sha256(b"acct-a\teastus\nacct-b\twesteurope\n").hexdigest()
-        self.assertEqual(outputs["purge_digest"], expected)
-        self.assertEqual(calls, "")
-
-    def test_purge_only_skips_every_deleting_job(self):
+    def test_purge_modes_skip_every_other_deleting_job(self):
         jobs = parsed_workflow(TEARDOWN_WORKFLOW)["jobs"]
         self.assertEqual(
             jobs["delete-resource-group"]["if"],
-            "github.event.inputs.purge_soft_deleted_ai_accounts != 'purge-only'",
+            "inputs.purge_soft_deleted_ai_accounts == 'false' || inputs.purge_soft_deleted_ai_accounts == ''",
         )
         # cleanup-drift and destroy-backend depend on the delete job, so a
         # skipped delete skips them; only the purge job opts back in.
@@ -3346,6 +3358,17 @@ class TeardownDeletionBehaviourTests(unittest.TestCase):
         self.assertIn("needs.preflight.result == 'success'", purge_if)
         self.assertIn("needs.delete-resource-group.result == 'success'", purge_if)
         self.assertIn("== 'purge-only'", purge_if)
+        preflight = job_steps(jobs["preflight"])
+        preview = next(s for s in preflight if s.get("name") == "Upload AI purge preview")
+        self.assertEqual(preview["if"], "inputs.purge_soft_deleted_ai_accounts == 'purge-preview'")
+        purge = job_steps(jobs["purge-soft-deleted"])
+        downloaded = next(s for s in purge if s.get("name") == "Download reviewed purge inventory")
+        run = next(s for s in purge if s.get("name") == "Purge only the reviewed tombstones")
+        self.assertLess(purge.index(downloaded), purge.index(run))
+        self.assertEqual(preview["with"]["name"], downloaded["with"]["name"])
+        self.assertEqual(downloaded["with"]["run-id"], "${{ inputs.purge_preview_run_id }}")
+        self.assertEqual(run["env"]["APPROVED_PURGE_DIGEST"], "${{ inputs.purge_inventory_sha256 }}")
+        self.assertEqual(run["if"], "inputs.purge_soft_deleted_ai_accounts == 'purge-only'")
 
     def test_an_empty_group_still_produces_a_digest_and_a_zero_count(self):
         result, _, summary, outputs = self.run_script(
