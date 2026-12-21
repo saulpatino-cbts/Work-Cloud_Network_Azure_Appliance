@@ -1,16 +1,16 @@
 """The files this appliance keeps byte-identical with the AWS appliance.
 
-AZURE #124, mirroring AWS #159. Eleven files in this repository are copies,
+AZURE #124, mirroring AWS #159. Thirteen files in this repository are copies,
 not originals: the same bytes live at the same path in
 <https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance>, and a
 change to one copy that does not land in the other is a silent divergence.
-Before this file, exactly one of the eleven said so anywhere
+Before this file, exactly one of the then eleven said so anywhere
 (`resolve_rollback_target.py`, in a closing docstring line). This repository
 has guarded that one marker since AZURE #96
 (`test_workflow_regressions.py::test_the_shared_resolver_still_carries_its_byte_identity_marker`)
 and the sibling has guarded its copy since AWS #159 -- but a marker guard
 proves only that the sentence is still there, never that the bytes still
-match, and the other ten files carry no statement at all.
+match, and the other twelve files carry no statement at all.
 
 WHAT THIS CATCHES, AND WHAT IT CANNOT
 -------------------------------------
@@ -169,6 +169,12 @@ SHARED_WITH_SIBLING = {
         "99f4-aa52-f5a1-ca3e-547e-e0ff-581e-c9ce-3d1f-488d-4091-ea98-85bc-b640-b2a6-09f3",
         "Its own header: one board shared with the core and the sibling appliance.",
     ),
+    # Added once AWS #193 (`fdaf52f`) and AZURE #151 (`3797127`) had both merged
+    # with the same bytes: the rollback schema-floor guard and its test.
+    "scripts/ci/check_rollback_schema_floor.py": (
+        "f019-66fc-94c5-4484-ad57-abfb-2c24-25e0-aae3-e973-3677-434e-dd9b-680b-704f-c1d2",
+        "Rollback schema-floor guard: AWS #187/#193 and AZURE #151 hold the same bytes.",
+    ),
     "scripts/ci/evaluate_deployment_evidence.py": (
         "9d49-1e36-d9b3-e5dc-1974-6168-3fa9-6940-aba8-a16b-b072-2a82-678b-8aae-1f81-1ee4",
         "Shared verbatim: the sibling's copy keeps this file's AZURE_MONITOR_HEALTH_THRESHOLD key.",
@@ -176,6 +182,10 @@ SHARED_WITH_SIBLING = {
     "scripts/ci/resolve_rollback_target.py": (
         "d42d-d9a0-cff6-1932-2d9b-52ac-5e8a-650f-1a9f-f42f-2733-4a55-11ff-aa44-d739-51a4",
         "Its own closing line: keep byte-identical across both (AWS #159).",
+    ),
+    "scripts/ci/test_check_rollback_schema_floor.py": (
+        "d0d8-bff3-d28d-7a1d-7f92-5ecb-f27f-17e5-a7d5-7c85-d932-e64b-f4d6-3b1f-c8e3-1e17",
+        "The test of the shared rollback schema-floor guard above.",
     ),
     "scripts/ci/test_validate_documentation_model.py": (
         "1389-1d28-a295-fefd-820e-9cc9-c072-21a4-2ab6-ad38-a2a0-a3ab-6348-5a1e-c797-b51f",
@@ -216,7 +226,7 @@ SHARED_WITH_SIBLING = {
 #: both be byte-identical with the sibling, which they must not be: they carry
 #: this cloud's login, backend and redeploy command.
 #:
-#: The other ten shared files have no self-declaration and cannot grow one.
+#: The other twelve shared files have no self-declaration and cannot grow one.
 #: Adding a marker line to this copy alone would break the very byte-identity
 #: the marker announces; adding it to both at once is a paired edit that moves
 #: both digests, which is a change for its own pull request, not this one.

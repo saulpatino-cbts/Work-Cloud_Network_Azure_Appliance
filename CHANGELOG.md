@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The rollback schema-floor guard is now a shared-file manifest row
+  (AZURE #127 / AWS #168 follow-up).** `check_rollback_schema_floor.py` and
+  its test joined `SHARED_WITH_SIBLING` once AWS #193 (`fdaf52f`) and AZURE
+  #151 (`3797127`) had both merged with the same bytes, so the manifest now
+  names thirteen files instead of eleven. The count is updated in the four
+  places `test_sibling_shared_files.py` checks, and the same edit lands in
+  both appliances: `sibling_shared_files.py --sibling` reports 13 of 13
+  matching in each direction once both merge.
 - **The schema-floor check now proves containment, in the AWS sibling's bytes
   ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127)
   follow-up, from
