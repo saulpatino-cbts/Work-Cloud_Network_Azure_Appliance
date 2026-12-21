@@ -114,6 +114,13 @@ if [[ "$MODE" == deploy ]]; then
      "$CNA_NEXTAUTH_URL" != *localhost* ]] || fail "CNA_NEXTAUTH_URL must be a client HTTPS origin without a path, query or credentials."
   required GH_APP_ID
   for name in CNA_POSTGRES_ADMIN_PASSWORD CNA_ENTRA_CLIENT_SECRET CNA_NEXTAUTH_SECRET CNA_CREDENTIAL_ENCRYPTION_KEY GH_APP_PRIVATE_KEY; do required "$name" true; done
+  # Issue #147 (AWS #183): placeholder, length and shape rules, shared with 100.
+  # shellcheck source=scripts/ci/runtime_secret_rules.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/runtime_secret_rules.sh"
+  for name in CNA_POSTGRES_ADMIN_PASSWORD CNA_NEXTAUTH_SECRET CNA_CREDENTIAL_ENCRYPTION_KEY; do
+    problem="$(runtime_secret_problem "$name" "$name")"
+    [[ -z "$problem" ]] || fail "$name $problem."
+  done
   key_bytes="$(printf '%s' "$CNA_CREDENTIAL_ENCRYPTION_KEY" | base64 -d 2>/dev/null | wc -c)" || fail "CNA_CREDENTIAL_ENCRYPTION_KEY must be base64."
   [[ "$key_bytes" -eq 32 ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEY must decode to 32 bytes."
   if [[ -n "${LOCAL_ADMIN_PASSWORD:-}" ]]; then

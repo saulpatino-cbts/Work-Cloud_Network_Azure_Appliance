@@ -86,6 +86,8 @@ jobs:
         run: bash scripts/ci/test_validate_client_config.sh
       - name: Runner firewall lease regression tests
         run: bash scripts/ci/test_runner_firewall_window.sh
+      - name: Bootstrap preflight regression tests
+        run: bash scripts/ci/test_bootstrap_preflight.sh
       - name: Destructive plan guard regression tests
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
@@ -197,6 +199,13 @@ jobs:
 
       - name: Terraform fmt check (all roots and modules)
         run: terraform fmt -check -recursive infra/terraform/
+
+      - name: Runtime-secret bash/Terraform parity (issue #147)
+        # Runs the same fixtures through runtime_secret_rules.sh and the
+        # workload roots' validation conditions; refuses to skip here.
+        env:
+          CNA_REQUIRE_TERRAFORM: "1"
+        run: python3 scripts/ci/test_runtime_secret_parity.py
 
       - name: Terraform validate (every discovered root)
         # The root list is DISCOVERED, never enumerated here (issue #109).

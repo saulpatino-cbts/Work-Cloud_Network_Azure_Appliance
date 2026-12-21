@@ -776,7 +776,13 @@ class WorkflowRegressionTests(unittest.TestCase):
         body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
         function = "check_secret() {" + body + "\n}\n"
         with tempfile.TemporaryDirectory() as directory:
-            for value, expected in (("synthetic<test>only", 0), ("PLACEHOLDER", 1), ("", 1)):
+            for value, expected in (
+                ("synthetic<test>only", 0),
+                ("PLACEHOLDER", 1),
+                ("", 1),
+                ("Change_Me-later", 1),
+                ("your-secret", 1),
+            ):
                 with self.subTest(value=value):
                     result = subprocess.run(
                         [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
@@ -786,6 +792,49 @@ class WorkflowRegressionTests(unittest.TestCase):
                         env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
+            # Issue #147: an optional secret may be unset, but never a placeholder.
+            for value, expected in (("", 0), ("replace-me", 1)):
+                with self.subTest(optional=value):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE" "optional use"; exit "$FAILED"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_preflight_runtime_secrets_use_the_shared_rules(self):
+        # Issue #147: 100 must judge the three runtime secrets by the same
+        # helper validate_client_config.sh (210) uses, not a private copy.
+        require_bash(self)
+        workflow = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
+        function = "check_secret() {" + body + "\n}\n"
+        self.assertIn("source scripts/ci/runtime_secret_rules.sh", workflow)
+        helper = ROOT / "scripts" / "ci" / "runtime_secret_rules.sh"
+        good_key = "A" * 43 + "="
+        with tempfile.TemporaryDirectory() as directory:
+            for name, value, expected in (
+                ("CNA_NEXTAUTH_SECRET", "s" * 31, 1),
+                ("CNA_NEXTAUTH_SECRET", "s" * 32, 0),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "short1A", 1),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "alllowercaseletters", 1),
+                ("CNA_POSTGRES_ADMIN_PASSWORD", "Aa1" + "x" * 10, 0),
+                ("CNA_CREDENTIAL_ENCRYPTION_KEY", "A" * 44, 1),
+                ("CNA_CREDENTIAL_ENCRYPTION_KEY", good_key, 0),
+            ):
+                with self.subTest(name=name, value=value):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", f'source "{helper.as_posix()}"; ' + function
+                         + f'FAILED=0; V_{name}="$FIXTURE"; check_secret {name} "$FIXTURE"; exit "$FAILED"'],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={**os.environ, "FIXTURE": value, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertNotIn(value, result.stdout + result.stderr)
 
     def test_workflow_files_have_no_duplicate_keys(self):
         # GitHub rejects a workflow whose mapping repeats a key: the whole file is

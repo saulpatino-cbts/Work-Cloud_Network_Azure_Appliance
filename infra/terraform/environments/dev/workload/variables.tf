@@ -60,6 +60,13 @@ variable "postgres_admin_password" {
   description = "PostgreSQL administrator password — set from GitHub Secret CNA_POSTGRES_ADMIN_PASSWORD"
   type        = string
   sensitive   = true
+  # Issue #147: the same rules as scripts/ci/runtime_secret_rules.sh, which
+  # follow Azure PostgreSQL flexible server's own (8-128 characters, three of
+  # four character classes), plus the shared placeholder vocabulary.
+  validation {
+    condition     = can(regex("^[!-~]+$", var.postgres_admin_password)) && length(var.postgres_admin_password) >= 8 && length(var.postgres_admin_password) <= 128 && length([for class in ["[A-Z]", "[a-z]", "[0-9]", "[^A-Za-z0-9]"] : class if can(regex(class, var.postgres_admin_password))]) >= 3 && !can(regex("^(none|null|todo|your-secret)$|placeholder|change[-_]?me|replace[-_]me", lower(var.postgres_admin_password)))
+    error_message = "postgres_admin_password must be 8-128 printable ASCII characters (no spaces or line breaks) from at least three of upper case, lower case, digits and symbols, and not a placeholder."
+  }
 }
 
 # ─── Entra ID (Azure AD) ───────────────────────────────────────────────────────
@@ -96,6 +103,11 @@ variable "nextauth_secret" {
   description = "NextAuth.js JWT signing secret — generate with: openssl rand -base64 32"
   type        = string
   sensitive   = true
+  # Issue #147: same rules as scripts/ci/runtime_secret_rules.sh.
+  validation {
+    condition     = can(regex("^[!-~]+$", var.nextauth_secret)) && length(var.nextauth_secret) >= 32 && !can(regex("^(none|null|todo|your-secret)$|placeholder|change[-_]?me|replace[-_]me", lower(var.nextauth_secret)))
+    error_message = "nextauth_secret must be at least 32 printable ASCII characters (no spaces or line breaks) and not a placeholder."
+  }
 }
 
 variable "nextauth_url" {
@@ -124,6 +136,12 @@ variable "credential_encryption_key" {
   description = "Base64-encoded 32-byte AES-256 key for encrypting SP client secrets at rest. Generate with: openssl rand -base64 32"
   type        = string
   sensitive   = true
+  # Issue #147: standard Base64 of exactly 32 bytes is 43 characters plus one
+  # '=' pad; same rules as scripts/ci/runtime_secret_rules.sh.
+  validation {
+    condition     = can(regex("^[!-~]+$", var.credential_encryption_key)) && can(regex("^[A-Za-z0-9+/]{43}=$", var.credential_encryption_key)) && !can(regex("^(none|null|todo|your-secret)$|placeholder|change[-_]?me|replace[-_]me", lower(var.credential_encryption_key)))
+    error_message = "credential_encryption_key must be standard Base64 of exactly 32 bytes, with no trailing newline, and not a placeholder."
+  }
 }
 
 # ─── Break-glass local admin ──────────────────────────────────────────────────
