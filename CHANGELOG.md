@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **No public draw.io egress, kept that way
+  ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
+  core #183 / core PR #252, mirror
+  [AWS #154](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/154)).**
+  The core now ships the diagram editor as a static bundle inside the web image,
+  served at `/drawio`, so the appliance never needs `*.diagrams.net`. Checked:
+  no egress rule, firewall allowlist or README prerequisite in this repository
+  ever named it, so there is nothing to remove, and no README statement says
+  diagram content goes to a third-party editor. A `no_public_drawio_egress` run
+  in both platform roots' `client_egress.tftest.hcl` (run by `300`'s
+  `terraform test`) now fails if any firewall application or network rule
+  names `diagrams.net`, `draw.io` or `jgraph`, or allows a bare or
+  top-level-domain wildcard (`*`, `*.net`), at the widest egress the root can
+  produce. The web image grows by about 45 MiB uncompressed (18.6 MiB
+  compressed) from the first build carrying core #183; nothing here sizes for
+  the image (`210` only inspects manifests, and Container Apps pulls the image
+  itself), so the only effect is a slightly longer pull on `210` and `220`.
+  `CNA_DRAWIO_MCP_URL` is a separate, free-text setting (the setup script
+  points it at the appliance's own `/api/drawio-mcp`) and is not covered here.
 - **The approval-gate fingerprint is pinned by golden vectors
   ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
   mirroring [AWS #171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
