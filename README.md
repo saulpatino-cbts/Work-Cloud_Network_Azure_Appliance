@@ -400,7 +400,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` (Variables) | `<globally-unique-client-state-account>`, `<client-state-container>`; no shared example account |
 | `TFSTATE_USE_AZUREAD_AUTH` (optional Variable) | `true` or `false`; unset means `false` (Shared Key, unchanged). Any other value fails every state `terraform init`. Set `true` only by the cutover order in "Terraform state backend" below |
 | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` (Variables) | Client sign-in app UUID and `https://<client-owned-hostname>`; no trailing slash/path |
-| `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. Encryption key must decode from base64 to exactly 32 random bytes |
+| `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. `100`, `210` and Terraform refuse placeholders (`placeholder`, `changeme`, `change-me`, `replace-me`, `your-secret`, `todo`, …) and enforce: Postgres password 8-128 characters with 3 of upper/lower/digit/symbol (the Azure flexible-server rule); `CNA_NEXTAUTH_SECRET` at least 32 characters; encryption key standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`) |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY`, `DOCKERHUB_TOKEN` (Secrets) | Approved App and pull-only registry credentials; never dispatch inputs |
 | `FOUNDRY_LOCATION` (Variable, `saas`) | Explicit client-approved region with quota; no inherited development-region default |
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
@@ -678,6 +678,17 @@ automatic cleanup is added.
 
 ### First deploy of an environment
 
+0. **Local preflight (optional, read-only)** — from a clone, with `gh` logged in:
+   `bash scripts/ci/bootstrap_preflight.sh <owner>/<repo> <dev|prod> [--client-id <deploy-app-uuid>]`.
+   It lists every gap `000`, `100` and `210` would hit — missing GitHub environments, `hub`
+   without required reviewers, secret and variable **names** missing at repository or environment
+   scope (it never reads a value), and `AZURE_CLIENT_ID` not environment-scoped — and exits `1`
+   with all of them rather than stopping at the first. The required names are read from
+   `100-validate-prereqs.yml`, not kept in a second list. With `--client-id` and `az` logged in it
+   also checks the OIDC federated credential for `repo:<owner>/<repo>:environment:<dev|hub>`,
+   reporting "missing" and "access denied" as different gaps. Every `gh`/`az` call goes through
+   an allow-list of read-only forms; anything else is refused before it runs. It cannot see
+   secret values, so the value rules below are still enforced by `100` and `210`.
 1. **`000 · Bootstrap Backend`** — creates the Terraform state backend for the environment.
 2. **`100 · Validate Prerequisites`** — read-only check that every secret, variable and identity
    the deploy needs is in place. Fix what it reports before going on.
@@ -783,7 +794,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `FRONTDOOR_CERTIFICATE_PFX_PASSWORD` | Front Door certificate (`100` checks it, `210` verify uses it) |
 | Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230`) and to manage repository variables |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
-| Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Runtime secrets Terraform writes to Azure Key Vault (`100` checks them) |
+| Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Runtime secrets Terraform writes to Azure Key Vault (`100` checks them; `100`, `210` and the workload Terraform variables refuse placeholders and enforce the length/shape rules in the checklist above) |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual upstream producer owner and core repository name; independent of the client appliance owner |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The core's signing identity, `https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` refuse any image whose signature and provenance do not verify against it (`100` checks it is set) |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |

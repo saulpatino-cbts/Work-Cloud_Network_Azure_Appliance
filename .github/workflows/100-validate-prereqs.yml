@@ -59,11 +59,21 @@ jobs:
           echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
 
           FAILED=0
+          # Issue #147 (AWS #183): the shared runtime-secret rules, also used by 210.
+          # shellcheck source=scripts/ci/runtime_secret_rules.sh
+          source scripts/ci/runtime_secret_rules.sh
           check_secret() {
             local name="$1"
             local value="$2"
             local scope="${3:-all workflows}"
-            if [[ -z "$value" || "${value,,}" == *placeholder* || "${value,,}" == *changeme* ]]; then
+            local normalized="${value,,}"
+            local problem=""
+            # A non-empty placeholder fails in every scope, optional ones included.
+            if [[ -n "$value" && ( "$normalized" == *placeholder* || "$normalized" == *changeme* || "$normalized" == *change-me* || "$normalized" == *change_me* || "$normalized" == *replace-me* || "$normalized" == *replace_me* || "$normalized" == "your-secret" ) ]]; then
+              echo "| \`$name\` | $scope | ❌ Placeholder value |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Secret $name still contains a placeholder."
+              FAILED=1
+            elif [[ -z "$value" ]]; then
               if [[ "$scope" == "all workflows" ]]; then
                 echo "| \`$name\` | $scope | ❌ Missing |" >> "$GITHUB_STEP_SUMMARY"
                 echo "::error::Secret $name is not set"
@@ -73,7 +83,18 @@ jobs:
                 echo "::warning::Optional secret $name not set — needed for: $scope"
               fi
             else
-              echo "| \`$name\` | $scope | ✅ Set |" >> "$GITHUB_STEP_SUMMARY"
+              case "$name" in
+                CNA_POSTGRES_ADMIN_PASSWORD|CNA_NEXTAUTH_SECRET|CNA_CREDENTIAL_ENCRYPTION_KEY)
+                  problem="$(runtime_secret_problem "$name" "V_$name")"
+                  ;;
+              esac
+              if [[ -n "$problem" ]]; then
+                echo "| \`$name\` | $scope | ❌ Invalid: $problem |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::Secret $name $problem."
+                FAILED=1
+              else
+                echo "| \`$name\` | $scope | ✅ Set |" >> "$GITHUB_STEP_SUMMARY"
+              fi
             fi
           }
 

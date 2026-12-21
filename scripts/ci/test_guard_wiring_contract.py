@@ -111,6 +111,7 @@ REQUIRED_GUARDS = (
     "test_verify_image_signature.sh",
     "test_validate_client_config.sh",
     "test_runner_firewall_window.sh",
+    "test_bootstrap_preflight.sh",
 )
 
 #: Each phrase is one fact the "How the appliance is reached" section has to

@@ -48,6 +48,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client checklist now says what the stricter role ARN and ExternalId check means for existing
   `ACCESS_KEY` credentials: re-save any credential that makes discovery return 422.
   Documentation only.
+- **Runtime-secret value rules and a read-only bootstrap preflight
+  ([#147](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/147),
+  mirror of
+  [AWS PR #183](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/183)).**
+  `scripts/ci/runtime_secret_rules.sh` holds one set of rules for
+  `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET` and
+  `CNA_CREDENTIAL_ENCRYPTION_KEY`, used by `100`'s `check_secret` and by
+  `validate_client_config.sh` (so `210`): AWS's placeholder list (`placeholder`,
+  `change-me`/`change_me`, `replace-me`/`replace_me`, exact `your-secret`, plus
+  `changeme`, `none`, `null`, `todo`) is refused, the Postgres password must be
+  8-128 characters with 3 of 4 character classes (Azure PostgreSQL flexible
+  server's own rule, stricter than AWS's 8-character minimum), the Auth.js
+  secret at least 32 characters, and the key standard Base64 of exactly 32
+  bytes. `100` now also refuses a placeholder in an *optional* secret. The
+  dev and prod workload roots carry the same rules as `validation` blocks, so
+  `350`/`360` and any local plan refuse them too. No error echoes a value.
+  `scripts/ci/bootstrap_preflight.sh` lists every gap `000`/`100`/`210` would
+  hit (environments, `hub` reviewers, secret and variable names per scope,
+  environment-scoped `AZURE_CLIENT_ID`, and with `--client-id` the OIDC
+  federated credential, telling "missing" from "access denied") and exits 1
+  with all of them; its required names are parsed from `100`, and every
+  `gh`/`az` call passes a read-only allow-list. `test_bootstrap_preflight.sh`
+  exercises it offline with mocked `gh`/`az` in `300`. `210` itself is not
+  changed for OIDC: `azure/login` already fails closed, and without a token
+  no step can ask Entra whether the federated credential exists, so the
+  missing/denied distinction lives in the preflight. Which runtime secrets
+  are generated in Terraform rather than supplied (the first item of AWS #183)
+  remains an owner decision on
+  [#33](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/33) /
+  [#40](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/40);
+  this change does not alter which secrets are required. Existing
+  environments whose secrets break the new rules will fail `100`/`210` until
+  the secrets are rotated.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror

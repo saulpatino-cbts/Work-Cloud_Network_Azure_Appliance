@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Read-only, fail-closed preflight for a fresh clone of this appliance (issue
+# #147, mirroring Test-CnaAwsClonePreflight.ps1 from AWS #183). Before anyone runs
+# 000 · Bootstrap Backend, 100 · Validate Prerequisites or 210 · Deploy, it
+# lists EVERY missing input at once instead of letting each workflow stop at
+# the first one.
+#
+#   bash scripts/ci/bootstrap_preflight.sh <owner/repo> <dev|prod> [--client-id <AZURE_CLIENT_ID>]
+#
+# * Reads only NAMES of GitHub secrets and variables, never a value.
+# * The required names are read from 100-validate-prereqs.yml itself (its
+#   check_secret / check_var calls), so the two lists cannot drift; 210's two
+#   environment-scoped extras are named below with the reason.
+# * --client-id (the deploy identity's application id, which is not a secret)
+#   adds a read-only `az` check that the GitHub OIDC federated credential the
+#   environment's jobs log in with exists, and tells "missing" apart from
+#   "access denied". Without it no `az` command runs.
+# * Every gh / az invocation goes through ro_gh / ro_az, which refuse anything
+#   outside an explicit read-only allow-list.
+# * Exit 0: no gaps. Exit 1: every gap listed. Exit 2: usage error.
+set -euo pipefail
+
+PREFLIGHT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+PREREQS_WORKFLOW="${PREFLIGHT_ROOT}/.github/workflows/100-validate-prereqs.yml"
+# validate_client_config.sh deploy requires these two, and 210 resolves both
+# from its environment (they are written per environment), so 100 cannot see them.
+DEPLOY_ONLY_VARIABLES=(AZURE_LOCATION CNA_NEXTAUTH_URL)
+OIDC_ISSUER="https://token.actions.githubusercontent.com"
+
+GAPS=()
+gap() { GAPS+=("$1"); }
+
+# Only `auth status`, `secret list`, `variable list` and a plain GET
+# `api repos/...` are allowed; any flag that turns `gh api` into a write is refused.
+ro_gh() {
+  local arg
+  case "${1:-} ${2:-}" in
+    "auth status"|"secret list"|"variable list") ;;
+    "api repos/"*)
+      for arg in "$@"; do
+        case "$arg" in
+          -X|--method|--method=*|-X*|-f|-F|--field|--field=*|--raw-field|--raw-field=*|--input|--input=*)
+            echo "bootstrap_preflight: refused non-read-only gh call: gh $1 $2 ..." >&2
+            return 97
+            ;;
+        esac
+      done
+      ;;
+    *)
+      echo "bootstrap_preflight: refused gh call outside the read-only allow-list: gh ${1:-} ${2:-} ..." >&2
+      return 97
+      ;;
+  esac
+  gh "$@"
+}
+
+ro_az() {
+  case "${1:-} ${2:-} ${3:-} ${4:-}" in
+    "account show "*|"ad app federated-credential list") ;;
+    *)
+      echo "bootstrap_preflight: refused az call outside the read-only allow-list: az ${1:-} ${2:-} ..." >&2
+      return 97
+      ;;
+  esac
+  az "$@"
+}
+
+# Prints "required NAME" / "optional NAME" for every secret and variable 100 checks.
+derive_prerequisites() {
+  sed -nE \
+    -e 's/^[[:space:]]*check_secret "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+"[[:space:]]*$/secret required \1/p' \
+    -e 's/^[[:space:]]*check_secret "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+"[[:space:]]+"[^"]+"[[:space:]]*$/secret optional \1/p' \
+    -e 's/^[[:space:]]*check_var "([A-Z0-9_]+)"[[:space:]]+"\$[A-Za-z0-9_]+".*$/variable required \1/p' \
+    "$PREREQS_WORKFLOW" | sort -u
+}
+
+contains() {
+  local wanted="$1" item
+  shift
+  for item in "$@"; do [[ "$item" == "$wanted" ]] && return 0; done
+  return 1
+}
+
+# Reads a list of names into the array named by $1; records a gap and returns 1
+# when the listing itself fails, so an unreadable scope is never mistaken for an empty one.
+list_names() {
+  local target="$1" label="$2" output
+  shift 2
+  if ! output="$(ro_gh "$@" --json name --jq '.[].name' 2>&1)"; then
+    if [[ "$output" == *"HTTP 403"* || "$output" == *"Resource not accessible"* ]]; then
+      gap "cannot list ${label}: access denied for this gh login (needs read access to repository secrets/variables)"
+    else
+      gap "cannot list ${label}: gh call failed"
+    fi
+    return 1
+  fi
+  mapfile -t "$target" < <(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d')
+}
+
+check_github() {
+  local repo="$1" deploy_env="$2" environment="$3" output name kind need
+  local -a repo_secrets=() repo_variables=() env_secrets=() env_variables=() environments=()
+  local -a required_secrets=() optional_secrets=() required_variables=()
+
+  if ! ro_gh auth status > /dev/null 2>&1; then
+    gap "gh is not logged in (run: gh auth login); no GitHub prerequisite could be checked"
+    return 0
+  fi
+
+  while read -r kind need name; do
+    case "$kind $need" in
+      "secret required") required_secrets+=("$name") ;;
+      "secret optional") optional_secrets+=("$name") ;;
+      "variable required") required_variables+=("$name") ;;
+    esac
+  done < <(derive_prerequisites)
+  if (( ${#required_secrets[@]} < 5 || ${#required_variables[@]} < 5 )); then
+    gap "could not derive the required secret/variable names from ${PREREQS_WORKFLOW#"$PREFLIGHT_ROOT"/}; refusing to guess"
+    return 0
+  fi
+
+  if output="$(ro_gh api "repos/${repo}/environments" --jq '.environments[].name' 2>&1)"; then
+    mapfile -t environments < <(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d')
+  elif [[ "$output" == *"HTTP 404"* ]]; then
+    gap "repository ${repo} not found, or this gh login cannot see it"
+    return 0
+  else
+    gap "cannot list GitHub environments of ${repo}: access denied or gh call failed"
+  fi
+  for name in "$environment" "$deploy_env"; do
+    contains "$name" "${environments[@]}" || gap "GitHub environment '${name}' does not exist (README: Client installation, step 2)"
+  done
+  if [[ "$deploy_env" == hub ]] && contains hub "${environments[@]}"; then
+    if output="$(ro_gh api "repos/${repo}/environments/hub" --jq '[.protection_rules[]?.type] | index("required_reviewers") != null' 2>&1)"; then
+      [[ "$output" == true ]] || gap "GitHub environment 'hub' has no required reviewers; production would not be human-gated"
+    else
+      gap "cannot read the protection rules of GitHub environment 'hub': access denied or gh call failed"
+    fi
+  fi
+
+  list_names repo_secrets "repository secrets" secret list -R "$repo" || true
+  list_names repo_variables "repository variables" variable list -R "$repo" || true
+  if contains "$deploy_env" "${environments[@]}"; then
+    list_names env_secrets "secrets of environment '${deploy_env}'" secret list -R "$repo" --env "$deploy_env" || true
+    list_names env_variables "variables of environment '${deploy_env}'" variable list -R "$repo" --env "$deploy_env" || true
+  fi
+
+  # 100 runs with no `environment:`, so it sees repository-scoped names only.
+  for name in "${required_secrets[@]}"; do
+    contains "$name" "${repo_secrets[@]}" || gap "secret ${name} is not set at repository scope (100 · Validate Prerequisites requires it)"
+  done
+  for name in "${required_variables[@]}"; do
+    contains "$name" "${repo_variables[@]}" || gap "variable ${name} is not set at repository scope (100 · Validate Prerequisites requires it)"
+  done
+  # 000 and 210 run under the deploy environment and see its names first.
+  for name in "${required_secrets[@]}"; do
+    contains "$name" "${env_secrets[@]}" "${repo_secrets[@]}" ||
+      gap "secret ${name} is not visible to environment '${deploy_env}' (000/210 for ${environment} need it)"
+  done
+  for name in "${required_variables[@]}" "${DEPLOY_ONLY_VARIABLES[@]}"; do
+    contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
+      gap "variable ${name} is not visible to environment '${deploy_env}' (210 for ${environment} needs it)"
+  done
+  # A repository-level AZURE_CLIENT_ID is the shared identity; deploy jobs must
+  # log in as the environment's own (README: Client installation, step 3).
+  contains AZURE_CLIENT_ID "${env_secrets[@]}" ||
+    gap "secret AZURE_CLIENT_ID is not set on environment '${deploy_env}'; ${environment} deploy jobs would fall back to the repository identity"
+  for name in "${optional_secrets[@]}"; do
+    contains "$name" "${env_secrets[@]}" "${repo_secrets[@]}" ||
+      echo "note: optional secret ${name} is not set (100 reports it as optional)"
+  done
+}
+
+check_azure() {
+  local repo="$1" deploy_env="$2" client_id="$3" output subject
+  subject="repo:${repo}:environment:${deploy_env}"
+  if ! ro_az account show --only-show-errors --output none > /dev/null 2>&1; then
+    gap "az is not logged in (run: az login); the OIDC federated credential '${subject}' could not be checked"
+    return 0
+  fi
+  if ! output="$(ro_az ad app federated-credential list --id "$client_id" --only-show-errors \
+      --query "[?issuer=='${OIDC_ISSUER}'].subject" --output tsv 2>&1)"; then
+    if [[ "$output" == *"Authorization_RequestDenied"* || "$output" == *"Insufficient privileges"* || "$output" == *"Forbidden"* ]]; then
+      gap "access denied reading the federated credentials of application ${client_id}; ask an Entra administrator to confirm '${subject}' exists (cannot verify, not proven missing)"
+    elif [[ "$output" == *"Request_ResourceNotFound"* || "$output" == *"does not exist"* || "$output" == *"not found"* ]]; then
+      gap "application ${client_id} does not exist in the signed-in tenant; the deploy identity is missing"
+    else
+      gap "cannot list the federated credentials of application ${client_id}: az call failed"
+    fi
+    return 0
+  fi
+  local line found=false
+  while IFS= read -r line; do
+    [[ "${line%$'\r'}" == "$subject" ]] && found=true
+  done <<< "$output"
+  [[ "$found" == true ]] ||
+    gap "application ${client_id} has no GitHub OIDC federated credential for subject '${subject}' (issuer ${OIDC_ISSUER}); 210 would fail at azure/login"
+}
+
+main() {
+  local repo="${1:-}" environment="${2:-}" client_id="" deploy_env
+  if [[ $# -ge 3 ]]; then
+    [[ "${3:-}" == --client-id && $# -eq 4 ]] || { echo "Usage: $0 <owner/repo> <dev|prod> [--client-id <app-id>]" >&2; return 2; }
+    client_id="$4"
+  elif [[ $# -ne 2 ]]; then
+    echo "Usage: $0 <owner/repo> <dev|prod> [--client-id <app-id>]" >&2
+    return 2
+  fi
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "bootstrap_preflight: <owner/repo> is malformed." >&2; return 2; }
+  case "$environment" in
+    dev) deploy_env=dev ;;
+    prod) deploy_env=hub ;;
+    *) echo "bootstrap_preflight: environment must be dev or prod." >&2; return 2 ;;
+  esac
+  if [[ -n "$client_id" && ! "$client_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    echo "bootstrap_preflight: --client-id must be an application (client) id UUID." >&2
+    return 2
+  fi
+
+  check_github "$repo" "$deploy_env" "$environment"
+  if [[ -n "$client_id" ]]; then
+    check_azure "$repo" "$deploy_env" "$client_id"
+  else
+    echo "note: --client-id not given; the Azure OIDC federated credential was not checked (no az command ran)"
+  fi
+
+  if (( ${#GAPS[@]} > 0 )); then
+    echo "Bootstrap preflight for ${repo} (${environment}): ${#GAPS[@]} gap(s):" >&2
+    local item
+    for item in "${GAPS[@]}"; do echo "  - ${item}" >&2; done
+    return 1
+  fi
+  echo "Bootstrap preflight for ${repo} (${environment}): no gaps found (read-only; names only, values not checked)."
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
