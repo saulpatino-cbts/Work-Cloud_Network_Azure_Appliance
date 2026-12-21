@@ -402,6 +402,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | Input | Client value / provisioning rule |
 |---|---|
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (Secrets) | Client-owned nonzero UUIDs, never the all-zero example |
+| `CNA_AZURE_SUBSCRIPTION_ID_DEV`, `CNA_AZURE_SUBSCRIPTION_ID_PROD` (repository Variables) | Required. The dev and prod `AZURE_SUBSCRIPTION_ID` values, registered at repository scope so every job can compare them. They must differ: `scripts/ci/assert_distinct_azure_subscriptions.sh` (called by `validate_client_config.sh` in `000`, `210`, `220`, `320`, `330`, `350`, `360`) refuses to run until both are set, distinct, and the job's own subscription is the one registered for its environment |
 | `AZURE_LOCATION`, `AZURE_REGION_SHORT` (Variables) | `<client-region>`, `<short-region-code>`; code is 2-8 lowercase letters/digits |
 | `TFSTATE_RESOURCE_GROUP` (Variable) | `rg-cna-<dev-or-prod>-<short-region-code>-tfstate`; roots currently require the `cna` naming convention |
 | `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` (Variables) | `<globally-unique-client-state-account>`, `<client-state-container>`; no shared example account |
@@ -843,6 +844,7 @@ Configuration comes from three places, in this order of authority:
 | Kind | Name | Purpose |
 |---|---|---|
 | Secret | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC identity for every workflow. `AZURE_SUBSCRIPTION_ID` is mandatory: every "Verify target subscription" step (`000`, `210`, `330`) refuses to continue when it is empty or `none`, or differs from the subscription the login reached |
+| Variable | `CNA_AZURE_SUBSCRIPTION_ID_DEV`, `CNA_AZURE_SUBSCRIPTION_ID_PROD` | Required, repository scope: the two environments' subscription IDs. Every mutating workflow refuses dev and prod sharing a subscription, or a job whose `AZURE_SUBSCRIPTION_ID` is not the one registered for its environment ([#29](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/29)) |
 | Secret | `FRONTDOOR_CERTIFICATE_PFX_PASSWORD` | Front Door certificate (`100` checks it, `210` verify uses it) |
 | Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230`) and to manage repository variables |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
