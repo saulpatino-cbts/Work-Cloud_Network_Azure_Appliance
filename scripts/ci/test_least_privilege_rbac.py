@@ -81,8 +81,13 @@ inside a string than starting a trailing comment in these two files.
 Standard library only: CI runs this with a bare `python3`.
 """
 
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -648,25 +653,40 @@ class GatewayBgpDepthOptInTests(unittest.TestCase):
 
 
 class StateAccountRoleTests(unittest.TestCase):
-    """Azure #41: the deploy identity's state-account role cannot delete the shared state."""
+    """Azure #41 and #157: no steady-state grant on the shared state backend can purge it."""
 
-    # https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-account-contributor
-    # (checked 2026-12-21). Copied so the custom role cannot quietly gain an action.
-    BUILT_IN_ACTIONS = {
+    # Pinned so a role cannot quietly gain an action. Sources (checked 2026-12-22):
+    # https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage
+    # https://learn.microsoft.com/azure/storage/blobs/versioning-overview
+    SHARED_KEY_ACTIONS = {
         "Microsoft.Authorization/*/read",
-        "Microsoft.Insights/alertRules/*",
-        "Microsoft.Insights/diagnosticSettings/*",
-        "Microsoft.Network/virtualNetworks/subnets/joinViaServiceEndpoint/action",
-        "Microsoft.ResourceHealth/availabilityStatuses/read",
-        "Microsoft.Resources/deployments/*",
         "Microsoft.Resources/subscriptions/resourceGroups/read",
-        "Microsoft.Storage/storageAccounts/*",
-        "Microsoft.Support/*",
+        "Microsoft.Storage/storageAccounts/read",
+        "Microsoft.Storage/storageAccounts/write",
+        "Microsoft.Storage/storageAccounts/listKeys/action",
+        "Microsoft.Storage/storageAccounts/blobServices/read",
+        "Microsoft.Storage/storageAccounts/blobServices/containers/read",
     }
-    REQUIRED_NOT_ACTIONS = {
-        "Microsoft.Storage/storageAccounts/delete",
-        "Microsoft.Storage/storageAccounts/blobServices/containers/delete",
+    ENTRA_ACTIONS = SHARED_KEY_ACTIONS - {
+        "Microsoft.Storage/storageAccounts/write",
+        "Microsoft.Storage/storageAccounts/listKeys/action",
     }
+    DATA_ACTIONS = {"Microsoft.Storage/storageAccounts/blobServices/containers/read"}
+    DATA_DATA_ACTIONS = {
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete",
+    }
+    # Each is a way to destroy state, or to make destroying it unrecoverable.
+    PURGE_PATHS = (
+        re.compile(r"/delete$"),  # any control-plane delete
+        re.compile(r"\*$"),  # any wildcard but the read-only Authorization one, checked below
+        re.compile(r"blobServices/write$"),  # versioning and soft-delete off
+        re.compile(r"managementPolicies"),  # lifecycle rule deleting every version
+        re.compile(r"localusers|localUsers"),
+        re.compile(r"regeneratekey|regenerateKey"),
+        re.compile(r"deleteBlobVersion|permanentDelete|blobs/\*"),
+    )
 
     def setUp(self):
         self.lines = powershell_code_lines(BOOTSTRAP)
@@ -683,86 +703,342 @@ class StateAccountRoleTests(unittest.TestCase):
             for value in re.findall(r'"([^"]+)"', self.lines[index])
         }
 
-    def test_the_role_keeps_the_built_in_actions_and_excludes_both_deletes(self):
-        self.assertEqual(self.table("CnaStateOperatorActions"), self.BUILT_IN_ACTIONS)
-        self.assertEqual(
-            self.table("CnaStateOperatorNotActions"),
-            self.REQUIRED_NOT_ACTIONS,
-            "Dev and prod share the state account; the steady-state identity must not be able "
-            "to delete it or its containers (Azure #41).",
-        )
+    def test_the_state_roles_are_pinned_allow_lists(self):
+        self.assertEqual(self.table("CnaStateOperatorActions"), self.SHARED_KEY_ACTIONS)
+        self.assertEqual(self.table("CnaStateEntraOperatorActions"), self.ENTRA_ACTIONS)
+        self.assertEqual(self.table("CnaStateDataActions"), self.DATA_ACTIONS)
+        self.assertEqual(self.table("CnaStateDataDataActions"), self.DATA_DATA_ACTIONS)
+        self.assertNotIn("CnaStateOperatorNotActions", self.text, "allow-lists, not exclusions")
 
-    def test_the_helper_writes_and_enforces_not_actions(self):
-        self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
-        # Guard condition and its throw together: deleting the `if`, or making it
-        # unreachable, must fail here rather than leave a message with no trigger.
-        self.assertRegex(
-            self.text,
-            r"if \(\$missing\.Count -gt 0\) \{\s*throw \"[^\"]*exists without required NotActions",
-        )
-        self.assertRegex(
-            self.text,
-            r"if \(\$extra\.Count -gt 0\) \{\s*throw \"[^\"]*exists with actions outside its definition",
-        )
-        self.assertRegex(
-            self.text,
-            r"if \(\$shape\.data -ne 0 -or \$shape\.notData -ne 0 -or "
-            r"\$shape\.scopes -ne \$SubscriptionScope\) \{\s*throw",
-        )
-
-    def test_the_legacy_removal_is_confirmed_not_assumed(self):
-        self.assertRegex(
-            self.text,
-            r'if \(\$LASTEXITCODE -ne 0 -or \$legacyCount -ne "0"\) \{\s*'
-            r"throw \"Could not confirm that Storage Account Contributor was removed",
-            "Remove-CnaRoleAssignmentIfExists returns silently on a list failure; the "
-            "state-account call must confirm the delete-capable role is gone (Azure #41).",
-        )
-
-    def test_storage_account_contributor_is_never_assigned_only_removed(self):
-        assigned = []
-        for index, line in enumerate(self.lines):
-            if not re.search(r'--role\s+"Storage Account Contributor"', line):
+    def test_no_state_role_carries_a_purge_path(self):
+        # #157 item 5: fails while any grant to the environment identity on the state
+        # account or container carries a delete or a way to switch the protection off.
+        # blobs/delete is the one delete kept, as a DATA action: with versioning on it
+        # turns the current blob into a previous version, and deleting that version
+        # needs blobs/deleteBlobVersion/action, which no role here holds.
+        for table in (
+            "CnaStateOperatorActions",
+            "CnaStateEntraOperatorActions",
+            "CnaStateDataActions",
+        ):
+            for action in self.table(table):
+                if action == "Microsoft.Authorization/*/read":
+                    continue
+                for pattern in self.PURGE_PATHS:
+                    with self.subTest(table=table, action=action, pattern=pattern.pattern):
+                        self.assertIsNone(pattern.search(action))
+        for action in self.table("CnaStateDataDataActions"):
+            if action.endswith("/blobs/delete"):
                 continue
-            # Attribute the flag to the nearest preceding `az role assignment <verb>`.
-            for previous in reversed(self.lines[max(0, index - 8):index]):
-                verb = re.search(r"az role assignment (\w+)", previous)
-                if verb:
-                    if verb.group(1) == "create":
-                        assigned.append(line.strip())
-                    break
+            for pattern in self.PURGE_PATHS:
+                with self.subTest(action=action, pattern=pattern.pattern):
+                    self.assertIsNone(pattern.search(action))
+
+    def test_the_helper_enforces_exact_definitions(self):
+        self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
+        self.assertRegex(self.text, r"DataActions\s*=\s*@\(\$DataActions\)")
+        for message in (
+            "exists without required NotActions",
+            "exists with actions outside its definition",
+            "exists with data actions outside its definition",
+            "exists without required actions",
+        ):
+            with self.subTest(message=message):
+                self.assertRegex(self.text, r"\.Count -gt 0\) \{\s*throw \"[^\"]*%s" % re.escape(message))
         self.assertEqual(
-            assigned,
-            [],
-            "Storage Account Contributor carries storageAccounts/delete; assign "
-            "$script:CnaStateOperatorRoleName instead (Azure #41).",
-        )
-        create = self.text.find("--role $stateRoleName")
-        remove = self.text.find(
-            'Remove-CnaRoleAssignmentIfExists -AssigneeAppId $EnvClientId '
-            '-RoleName "Storage Account Contributor" -Scope $storageId'
-        )
-        self.assertNotEqual(create, -1, "the narrowed state role is never assigned")
-        self.assertNotEqual(remove, -1, "the legacy Storage Account Contributor is never removed")
-        self.assertLess(create, remove, "remove the legacy grant only after the replacement exists")
-        self.assertRegex(
-            self.text,
-            r"Confirm-CnaCustomRole -Name \$stateRoleName[\s\S]{0,400}"
-            r"-NotActions \$script:CnaStateOperatorNotActions",
+            len(re.findall(r"Confirm-CnaCustomRole -Name \$(?:stateRoleName|script:CnaStateDataRoleName)\b[^\n]*\n(?:[^\n]*`\n)*[^\n]*-Exact", self.text)),
+            2,
+            "both state roles must be checked exactly against their definitions",
         )
 
-    def test_the_readme_documents_the_separate_destroy_grant(self):
+    def test_the_environment_identity_gets_only_the_narrowed_roles(self):
+        start = self.text.find("if (-not [string]::IsNullOrWhiteSpace($EnvClientId))")
+        end = self.text.find("return [pscustomobject]@{", start)
+        self.assertNotEqual(start, -1)
+        block = self.text[start:end]
+        self.assertNotIn("az role assignment create", block)
+        granted = re.findall(r"Grant-CnaRoleAssignment -RoleName (\S+)", block)
+        self.assertEqual(granted, ["$stateRoleName", "$script:CnaStateDataRoleName"])
+        for role in ("Storage Account Contributor", "Storage Blob Data Contributor"):
+            self.assertNotRegex(self.text, r'--role\s+"%s"[^\n]*\n(?:[^\n]*`\n)*[^\n]*\$envObjectId' % role)
+
+    def test_the_readme_documents_the_model(self):
         readme = README.read_text(encoding="utf-8")
         for phrase in (
             "CNA Terraform State Operator",
+            "CNA Terraform State Operator (Entra ID)",
+            "CNA Terraform State Data Operator",
+            "deleteBlobVersion",
             "destroy_tfstate_backend",
             "Never grant it permanently",
-            # The container data role still carries containers/delete; the README must not
-            # claim a protection the grants do not deliver.
-            "What #41 does not yet remove",
+            "-TfstateSoftDeleteRetentionDays",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, readme)
+        self.assertNotIn("What #41 does not yet remove", readme)
+
+
+# Loads every top-level function and every $script:Cna* table from the bootstrap
+# through the PowerShell AST, replaces `az` with a stateful fake, and runs
+# Confirm-TfstateBackendResources against one scenario. No Azure call is made.
+_HARNESS = r"""
+param([string]$Bootstrap, [string]$ScenarioPath, [string]$CallsPath, [string]$StatePath)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Bootstrap, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw "bootstrap does not parse" }
+foreach ($statement in $ast.EndBlock.Statements) {
+    $isFunction = $statement -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    $isTable = $statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and $statement.Left.Extent.Text -like '$script:Cna*'
+    if ($isFunction -or $isTable) { . ([scriptblock]::Create($statement.Extent.Text)) }
+}
+$script:CnaRoleAssignmentRetrySeconds = 0
+$S = Get-Content $ScenarioPath -Raw | ConvertFrom-Json -AsHashtable
+$script:nextId = 0
+$builtIn = @('Storage Account Contributor', 'Storage Blob Data Contributor', 'Storage Blob Data Owner', 'Contributor', 'Owner', 'Reader')
+
+function Get-Flag($list, $flag) { $i = [array]::IndexOf($list, $flag); if ($i -ge 0) { return $list[$i + 1] } return $null }
+
+function az {
+    $a = @($args | ForEach-Object { "$_" })
+    $line = $a -join ' '
+    Add-Content -Path $CallsPath -Value $line -WhatIf:$false
+    $global:LASTEXITCODE = 0
+    $query = Get-Flag $a '--query'
+    switch -Regex ($line) {
+        '^ad sp show' { return "oid-$(Get-Flag $a '--id')" }
+        '^group exists' { return 'true' }
+        '^storage account show --ids' {
+            if ($S['allowSharedKeyFails']) { $global:LASTEXITCODE = 1; return }
+            return $S.allowSharedKey
+        }
+        '^storage account show --name' { return $S.storageId }
+        '^storage container-rm exists' { return 'true' }
+        '^storage account blob-service-properties show' { return ($S.blob | ConvertTo-Json -Compress) }
+        '^storage account blob-service-properties update' {
+            $S.blob = @{
+                versioning = $true; blobEnabled = $true; containerEnabled = $true
+                blobDays = [int](Get-Flag $a '--delete-retention-days')
+                containerDays = [int](Get-Flag $a '--container-delete-retention-days')
+            }
+            return
+        }
+        '^role definition create' {
+            $d = Get-Content (Get-Flag $a '--role-definition') -Raw | ConvertFrom-Json -AsHashtable
+            $S.definitions[$d.Name] = @{ actions = @($d.Actions); notActions = @($d.NotActions); dataActions = @($d.DataActions); notDataActions = @($d.NotDataActions); scopes = @($d.AssignableScopes) }
+            return
+        }
+        '^role definition list' {
+            $name = Get-Flag $a '--name'
+            if (-not $S.definitions.ContainsKey($name)) { return }
+            $d = $S.definitions[$name]
+            switch -Regex ($query) {
+                'roleName' { return $name }
+                'notDataActions' { return (@{ notData = @($d.notDataActions).Count; scopes = (@($d.scopes) -join ',') } | ConvertTo-Json -Compress) }
+                'notActions' { return @($d.notActions) }
+                'dataActions' { return @($d.dataActions) }
+                'actions' { return @($d.actions) }
+            }
+            return
+        }
+        '^role assignment create' {
+            $role = Get-Flag $a '--role'
+            if (@($S['createFails']) -contains $role -or ($builtIn -notcontains $role -and -not $S.definitions.ContainsKey($role))) { $global:LASTEXITCODE = 1; return }
+            $script:nextId++
+            $S.assignments += , @{ id = "new-$($script:nextId)"; principal = (Get-Flag $a '--assignee-object-id'); role = $role; scope = (Get-Flag $a '--scope') }
+            return
+        }
+        '^role assignment delete' {
+            if ($S['deleteNoop']) { return }
+            $id = Get-Flag $a '--ids'
+            $S.assignments = @($S.assignments | Where-Object { $_.id -ne $id })
+            return
+        }
+        '^role assignment list' {
+            if ($S['listFails']) { $global:LASTEXITCODE = 1; return }
+            $principal = Get-Flag $a '--assignee-object-id'
+            if (-not $principal) { $principal = Get-Flag $a '--assignee' }
+            $scope = Get-Flag $a '--scope'
+            $inherited = $a -contains '--include-inherited'
+            # Real listings include assignments BELOW the scope too; the code must filter.
+            $rows = @($S.assignments | Where-Object {
+                $_.principal -eq $principal -and (
+                    ($inherited -and $scope.StartsWith($_.scope, [StringComparison]::OrdinalIgnoreCase)) -or
+                    $_.scope.StartsWith($scope, [StringComparison]::OrdinalIgnoreCase))
+            })
+            if ($query -match "roleDefinitionName=='([^']+)'") { $want = $Matches[1]; $rows = @($rows | Where-Object { $_.role -eq $want }) }
+            if ($query -match 'length\(@\)') { return "$($rows.Count)" }
+            if ($query -match '\.scope$') { return @($rows | ForEach-Object { $_.scope }) }
+            if ($query -match 'role: roleDefinitionName') { return (ConvertTo-Json -Compress -InputObject @($rows | ForEach-Object { @{ role = $_.role; scope = $_.scope } })) }
+            return (ConvertTo-Json -Compress -InputObject @($rows | ForEach-Object { @{ id = $_.id; scope = $_.scope } }))
+        }
+    }
+    Write-Error "unexpected az call: $line"
+}
+
+try {
+    $null = Confirm-TfstateBackendResources -SubscriptionId 'sub' -Location 'eastus' `
+        -ResourceGroupName 'rg-tfstate' -StorageAccountName 'sttfstate' -ContainerName 'tfstate' `
+        -ClientId 'ci' -EnvClientId 'env' -SoftDeleteRetentionDays $S.retention -WhatIf:([bool]$S['whatIf'])
+    Write-Output 'RESULT=ok'
+} catch {
+    Write-Output "RESULT=error: $($_.Exception.Message)"
+}
+$S | ConvertTo-Json -Depth 6 | Set-Content -WhatIf:$false -Path $StatePath
+"""
+
+STORAGE_ID = "/subscriptions/sub/resourceGroups/rg-tfstate/providers/Microsoft.Storage/storageAccounts/sttfstate"
+CONTAINER_ID = STORAGE_ID + "/blobServices/default/containers/tfstate"
+
+
+@unittest.skipUnless(
+    shutil.which("pwsh") or os.environ.get("CI"),
+    "pwsh is not installed (it is on ubuntu-latest, where this must run)",
+)
+class StateAccountGrantBehaviourTests(unittest.TestCase):
+    """Azure #157: the installer's grant order, removals and fail-closed paths, run offline."""
+
+    def run_installer(self, **scenario):
+        base = {
+            "storageId": STORAGE_ID,
+            "allowSharedKey": "",
+            "retention": 30,
+            "blob": {"versioning": True, "blobEnabled": True, "blobDays": 30,
+                     "containerEnabled": True, "containerDays": 30},
+            "definitions": {},
+            "assignments": [],
+            "createFails": [],
+        }
+        base.update(scenario)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "harness.ps1").write_text(_HARNESS, encoding="utf-8")
+            (path / "scenario.json").write_text(json.dumps(base), encoding="utf-8")
+            result = subprocess.run(
+                [shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-File",
+                 str(path / "harness.ps1"), "-Bootstrap", str(BOOTSTRAP),
+                 "-ScenarioPath", str(path / "scenario.json"),
+                 "-CallsPath", str(path / "calls"), "-StatePath", str(path / "state.json")],
+                capture_output=True, text=True, timeout=120,
+            )
+            calls = (path / "calls").read_text(encoding="utf-8").splitlines() if (path / "calls").exists() else []
+            state = json.loads((path / "state.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("RESULT=", result.stdout, result.stderr)
+        return result.stdout, calls, state
+
+    @staticmethod
+    def held(state, principal="oid-env"):
+        return {(a["role"], a["scope"]) for a in state["assignments"] if a["principal"] == principal}
+
+    @staticmethod
+    def index(calls, needle):
+        return next((i for i, call in enumerate(calls) if needle in call), None)
+
+    LEGACY = [
+        {"id": "l1", "principal": "oid-env", "role": "Storage Account Contributor", "scope": STORAGE_ID},
+        {"id": "l2", "principal": "oid-env", "role": "Storage Blob Data Contributor", "scope": CONTAINER_ID},
+        {"id": "l3", "principal": "oid-env", "role": "Storage Blob Data Contributor", "scope": STORAGE_ID},
+    ]
+
+    def test_shared_key_account_swaps_legacy_grants_for_the_narrow_roles(self):
+        out, calls, state = self.run_installer(assignments=list(self.LEGACY))
+        self.assertIn("RESULT=ok", out)
+        self.assertEqual(
+            self.held(state),
+            {("CNA Terraform State Operator", STORAGE_ID),
+             ("CNA Terraform State Data Operator", CONTAINER_ID)},
+        )
+        first_delete = self.index(calls, "role assignment delete")
+        creates = [i for i, call in enumerate(calls) if "role assignment create" in call and "oid-env" in call]
+        self.assertEqual(len(creates), 2)
+        self.assertLess(max(creates), first_delete, "replacements are assigned before anything is removed")
+        defined = state["definitions"]
+        self.assertNotIn("Microsoft.Storage/storageAccounts/blobServices/containers/delete",
+                         defined["CNA Terraform State Data Operator"]["actions"])
+        self.assertNotIn("CNA Terraform State Operator (Entra ID)", defined)
+
+    def test_an_entra_id_account_drops_list_keys_and_account_write(self):
+        out, _, state = self.run_installer(
+            allowSharedKey="false",
+            assignments=[{"id": "s1", "principal": "oid-env", "role": "CNA Terraform State Operator", "scope": STORAGE_ID}],
+            definitions={"CNA Terraform State Operator": {
+                "actions": sorted(StateAccountRoleTests.SHARED_KEY_ACTIONS), "notActions": [],
+                "dataActions": [], "notDataActions": [], "scopes": ["/subscriptions/sub"]}},
+        )
+        self.assertIn("RESULT=ok", out)
+        self.assertEqual(
+            self.held(state),
+            {("CNA Terraform State Operator (Entra ID)", STORAGE_ID),
+             ("CNA Terraform State Data Operator", CONTAINER_ID)},
+        )
+
+    def test_a_failed_assignment_removes_nothing(self):
+        out, calls, state = self.run_installer(
+            assignments=list(self.LEGACY), createFails=["CNA Terraform State Data Operator"])
+        self.assertIn("RESULT=error", out)
+        self.assertIn("no older grant was removed", out)
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertTrue({("Storage Account Contributor", STORAGE_ID),
+                         ("Storage Blob Data Contributor", CONTAINER_ID)} <= self.held(state))
+
+    def test_an_unconfirmed_removal_stops_the_run(self):
+        out, _, _ = self.run_installer(assignments=list(self.LEGACY), deleteNoop=True)
+        self.assertIn("RESULT=error: Could not confirm that Storage Account Contributor was removed", out)
+
+    def test_a_listing_failure_is_never_read_as_nothing_to_remove(self):
+        out, calls, _ = self.run_installer(assignments=list(self.LEGACY), listFails=True)
+        self.assertIn("RESULT=error", out)
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+
+    def test_an_unreadable_shared_key_setting_changes_nothing(self):
+        out, calls, state = self.run_installer(assignments=list(self.LEGACY), allowSharedKeyFails=True)
+        self.assertIn("RESULT=error: Failed to read allowSharedKeyAccess", out)
+        self.assertIsNone(self.index(calls, "role assignment create --role CNA"))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+
+    def test_a_drifted_role_definition_is_refused_not_assigned(self):
+        out, calls, _ = self.run_installer(definitions={"CNA Terraform State Operator": {
+            "actions": sorted(StateAccountRoleTests.SHARED_KEY_ACTIONS) + ["Microsoft.Storage/storageAccounts/*"],
+            "notActions": [], "dataActions": [], "notDataActions": [], "scopes": ["/subscriptions/sub"]}})
+        self.assertIn("RESULT=error: Custom role 'CNA Terraform State Operator' exists with actions outside", out)
+        self.assertIsNone(self.index(calls, "role assignment create --role CNA"))
+
+    def test_a_broader_delete_capable_grant_is_reported(self):
+        rg = "/subscriptions/sub/resourceGroups/rg-tfstate"
+        out, _, state = self.run_installer(assignments=[
+            {"id": "r1", "principal": "oid-env", "role": "Storage Blob Data Contributor", "scope": rg}])
+        self.assertIn("RESULT=ok", out)
+        self.assertIn("still holds 'Storage Blob Data Contributor' at '%s'" % rg, out)
+        self.assertIn(("Storage Blob Data Contributor", rg), self.held(state))
+
+    def test_what_if_changes_nothing_and_skips_only_the_confirmation(self):
+        out, calls, state = self.run_installer(assignments=list(self.LEGACY), whatIf=True)
+        self.assertIn("RESULT=ok", out)
+        for verb in ("role assignment create", "role assignment delete", "role definition create",
+                     "blob-service-properties update"):
+            self.assertIsNone(self.index(calls, verb), verb)
+        self.assertEqual(len(state["assignments"]), len(self.LEGACY))
+
+    def test_blob_protection_is_set_by_the_operator_and_never_shortened(self):
+        for blob, retention, expected in (
+            ({"versioning": True, "blobEnabled": True, "blobDays": 90,
+              "containerEnabled": True, "containerDays": 90}, 30, None),
+            ({"versioning": False, "blobEnabled": False, "blobDays": None,
+              "containerEnabled": False, "containerDays": None}, 30, (30, 30)),
+            ({"versioning": True, "blobEnabled": True, "blobDays": 10,
+              "containerEnabled": True, "containerDays": 60}, 30, (30, 60)),
+        ):
+            with self.subTest(blob=blob):
+                out, calls, state = self.run_installer(blob=blob, retention=retention)
+                self.assertIn("RESULT=ok", out)
+                update = self.index(calls, "blob-service-properties update")
+                if expected is None:
+                    self.assertIsNone(update)
+                else:
+                    self.assertIsNotNone(update)
+                    self.assertEqual((state["blob"]["blobDays"], state["blob"]["containerDays"]), expected)
+                    self.assertTrue(state["blob"]["versioning"])
 
 
 if __name__ == "__main__":

@@ -33,6 +33,14 @@ param(
     # Entra-only unless the client owner approves an emergency local login.
     [switch]$ProvisionBreakGlassAdmin,
 
+    # Blob and container soft-delete retention, in days, that this script sets
+    # on the Terraform state account (#35, #157). It only ever raises an
+    # existing retention: shortening it is a deliberate operator action, never
+    # a side effect of re-running bootstrap. Workflow 000 then only verifies
+    # that retention is at least TFSTATE_SOFT_DELETE_RETENTION_DAYS.
+    [ValidateRange(1, 365)]
+    [int]$TfstateSoftDeleteRetentionDays = 30,
+
     [System.Security.SecureString]$DockerHubToken
 )
 
@@ -1503,26 +1511,64 @@ function Confirm-ResourceGroup {
     }
 }
 
-# #41: the environment deploy identity's role on the Terraform state storage
-# account. Actions are the built-in Storage Account Contributor's, verbatim
-# (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-account-contributor,
-# checked 2026-12-21); NotActions remove deleting the account and its blob
-# containers. scripts/ci/test_least_privilege_rbac.py pins both lists.
+# #41 / #157: the environment deploy identity's roles on the shared Terraform
+# state account. Each is an explicit allow-list, not a wildcard minus
+# exclusions: Microsoft.Storage/storageAccounts/* also carries
+# blobServices/write (switch off versioning and soft-delete),
+# managementPolicies/write (a lifecycle rule that deletes every version),
+# localUsers/* and regenerateKey, none of which a state consumer needs.
+# Steady state therefore holds no delete, no blob-service write and no
+# lifecycle write on the state account or its containers; deleting the
+# backend (330 destroy_tfstate_backend) is a separate, time-limited operator
+# grant (README "Terraform state backend").
+#
+# Shared Key mode (allowSharedKeyAccess not false): the azurerm backend lists
+# the account key, and workflow 000's Shared Key cutover writes
+# allowSharedKeyAccess=false, so listKeys and storageAccounts/write stay.
 $script:CnaStateOperatorRoleName = "CNA Terraform State Operator"
 $script:CnaStateOperatorActions = @(
     "Microsoft.Authorization/*/read",
-    "Microsoft.Insights/alertRules/*",
-    "Microsoft.Insights/diagnosticSettings/*",
-    "Microsoft.Network/virtualNetworks/subnets/joinViaServiceEndpoint/action",
-    "Microsoft.ResourceHealth/availabilityStatuses/read",
-    "Microsoft.Resources/deployments/*",
     "Microsoft.Resources/subscriptions/resourceGroups/read",
-    "Microsoft.Storage/storageAccounts/*",
-    "Microsoft.Support/*"
+    "Microsoft.Storage/storageAccounts/read",
+    "Microsoft.Storage/storageAccounts/write",
+    "Microsoft.Storage/storageAccounts/listKeys/action",
+    "Microsoft.Storage/storageAccounts/blobServices/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/read"
 )
-$script:CnaStateOperatorNotActions = @(
-    "Microsoft.Storage/storageAccounts/delete",
-    "Microsoft.Storage/storageAccounts/blobServices/containers/delete"
+# Entra ID mode (Shared Key disabled on the account): read-only control plane.
+# Without listKeys the key is unusable, and without storageAccounts/write the
+# identity cannot turn Shared Key back on or change the account's encryption.
+$script:CnaStateEntraOperatorRoleName = "CNA Terraform State Operator (Entra ID)"
+$script:CnaStateEntraOperatorActions = @(
+    "Microsoft.Authorization/*/read",
+    "Microsoft.Resources/subscriptions/resourceGroups/read",
+    "Microsoft.Storage/storageAccounts/read",
+    "Microsoft.Storage/storageAccounts/blobServices/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/read"
+)
+# The state CONTAINER's data role: the built-in Storage Blob Data Contributor
+# (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor,
+# checked 2026-12-22) minus containers/delete, containers/write,
+# generateUserDelegationKey and the move/add data actions. blobs/delete stays:
+# workflow 330 clears state blobs and the Entra probe deletes its probe blob.
+# With versioning on, deleting a blob keeps it as a previous version, and
+# deleting a previous version needs blobs/deleteBlobVersion/action, which this
+# role does not hold
+# (https://learn.microsoft.com/azure/storage/blobs/versioning-overview, checked 2026-12-22).
+$script:CnaStateDataRoleName = "CNA Terraform State Data Operator"
+$script:CnaStateDataActions = @(
+    "Microsoft.Storage/storageAccounts/blobServices/containers/read"
+)
+$script:CnaStateDataDataActions = @(
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"
+)
+# Roles that must not remain on the environment deploy identity at the state
+# account or container once the narrowed roles are in place.
+$script:CnaStateLegacyRoleNames = @(
+    "Storage Account Contributor",
+    "Storage Blob Data Contributor"
 )
 
 function Confirm-CnaCustomRole {
@@ -1539,7 +1585,12 @@ function Confirm-CnaCustomRole {
         [string]$Description,
         [string[]]$Actions,
         [string]$SubscriptionScope,
-        [string[]]$NotActions = @()
+        [string[]]$NotActions = @(),
+        [string[]]$DataActions = @(),
+        # Exact: an existing definition must match Actions, NotActions and
+        # DataActions exactly (no missing, no extra), have no NotDataActions,
+        # and be assignable at exactly $SubscriptionScope.
+        [switch]$Exact
     )
 
     $existing = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].roleName" -o tsv 2>$null
@@ -1547,7 +1598,7 @@ function Confirm-CnaCustomRole {
         # An existing definition is not rewritten, so a role whose exclusions
         # were dropped by hand, or whose actions were widened, must stop the run
         # rather than be assigned.
-        if ($NotActions.Count -gt 0) {
+        if ($Exact -or $NotActions.Count -gt 0) {
             $existingNotActions = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].permissions[0].notActions" -o tsv 2>$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to read NotActions of custom role '$Name'." }
             $missing = @($NotActions | Where-Object { @($existingNotActions) -notcontains $_ })
@@ -1560,10 +1611,22 @@ function Confirm-CnaCustomRole {
             if ($extra.Count -gt 0) {
                 throw "Custom role '$Name' exists with actions outside its definition: $($extra -join ', '). Restore it before re-running."
             }
-            $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{data: length(permissions[0].dataActions), notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
+            $existingDataActions = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].permissions[0].dataActions" -o tsv 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to read the data actions of custom role '$Name'." }
+            $extraData = @(@($existingDataActions) | Where-Object { $_ -and $DataActions -notcontains $_ })
+            if ($extraData.Count -gt 0) {
+                throw "Custom role '$Name' exists with data actions outside its definition: $($extraData -join ', '). Restore it before re-running."
+            }
+            if ($Exact) {
+                $absent = @(@($Actions) + @($DataActions) | Where-Object { @($existingActions) -notcontains $_ -and @($existingDataActions) -notcontains $_ })
+                if ($absent.Count -gt 0) {
+                    throw "Custom role '$Name' exists without required actions: $($absent -join ', '). Restore it before re-running."
+                }
+            }
+            $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to read the data actions and scopes of custom role '$Name'." }
             $shape = ($existingShape -join "`n") | ConvertFrom-Json
-            if ($shape.data -ne 0 -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
+            if ($shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
                 throw "Custom role '$Name' exists with data actions or assignable scopes outside its definition. Restore it before re-running."
             }
         }
@@ -1577,7 +1640,7 @@ function Confirm-CnaCustomRole {
         Description      = $Description
         Actions          = $Actions
         NotActions       = @($NotActions)
-        DataActions      = @()
+        DataActions      = @($DataActions)
         NotDataActions   = @()
         AssignableScopes = @($SubscriptionScope)
     } | ConvertTo-Json -Depth 5
@@ -1684,6 +1747,167 @@ function Confirm-NetworkWatcherAccess {
     }
 }
 
+$script:CnaRoleAssignmentRetrySeconds = 10
+# Built-in roles that, held at or above the state container, can delete it or
+# its account. The installer never grants these to the environment identity on
+# the state backend; ones found at a broader scope are reported (#157).
+$script:CnaStateDeleteCapableRoleNames = @(
+    "Owner",
+    "Contributor",
+    "Storage Account Contributor",
+    "Storage Blob Data Contributor",
+    "Storage Blob Data Owner"
+)
+
+function Get-CnaStateAccountAuthMode {
+    # "entra-id" only when the account reads allowSharedKeyAccess=false; an
+    # unset value means Shared Key is allowed. A failed read stops the run:
+    # choosing the read-only role on a Shared Key account would break every
+    # Shared Key `terraform init`, so nothing is guessed.
+    param([string]$StorageId)
+    $allowed = & az storage account show --ids $StorageId --query allowSharedKeyAccess --output tsv
+    if ($LASTEXITCODE -ne 0) { throw "Failed to read allowSharedKeyAccess on '$StorageId'; no state role was changed." }
+    if ("$allowed".Trim() -eq "false") { return "entra-id" }
+    return "shared-key"
+}
+
+function Grant-CnaRoleAssignment {
+    # Ensures one assignment of $RoleName at exactly $Scope.
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$RoleName,
+        [string]$ObjectId,
+        [string]$Scope,
+        [string]$SubscriptionId
+    )
+    $existing = & az role assignment list --assignee-object-id $ObjectId --scope $Scope --subscription $SubscriptionId --query "[?roleDefinitionName=='$RoleName'].scope" --output tsv
+    if ($LASTEXITCODE -ne 0) { throw "Failed to list role assignments at '$Scope' for $ObjectId." }
+    if (@($existing | Where-Object { $_ -eq $Scope }).Count -gt 0) {
+        Write-Ok "$RoleName already assigned at $Scope"
+        return
+    }
+    if ($PSCmdlet.ShouldProcess($Scope, "assign $RoleName to $ObjectId")) {
+        # A custom role created moments ago can take a while to resolve by
+        # name; retry. A final failure stops the run before any older grant
+        # is removed.
+        $assigned = $false
+        for ($attempt = 1; $attempt -le 6 -and -not $assigned; $attempt++) {
+            & az role assignment create `
+                --role $RoleName `
+                --assignee-object-id $ObjectId `
+                --assignee-principal-type ServicePrincipal `
+                --scope $Scope `
+                --subscription $SubscriptionId `
+                --output none
+            if ($LASTEXITCODE -eq 0) { $assigned = $true } elseif ($attempt -lt 6) { Start-Sleep -Seconds $script:CnaRoleAssignmentRetrySeconds }
+        }
+        if (-not $assigned) { throw "Failed to assign $RoleName at '$Scope' to $ObjectId; no older grant was removed." }
+    }
+    Write-Ok "Assigned $RoleName at $Scope"
+}
+
+function Remove-CnaExactScopeRoleAssignment {
+    # Removes every assignment of $RoleName to $ObjectId made at exactly
+    # $Scope, then lists again and throws unless none is left. A listing
+    # failure is never read as "nothing to remove".
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$ObjectId,
+        [string]$RoleName,
+        [string]$Scope,
+        [string]$SubscriptionId
+    )
+    $query = "[?roleDefinitionName=='$RoleName'].{id: id, scope: scope}"
+    $listed = & az role assignment list --assignee-object-id $ObjectId --scope $Scope --subscription $SubscriptionId --query $query --output json
+    if ($LASTEXITCODE -ne 0) { throw "Failed to list $RoleName at '$Scope' for $ObjectId; cannot confirm it is absent." }
+    $found = @(@(($listed -join "`n") | ConvertFrom-Json) | Where-Object { $_ -and $_.scope -eq $Scope })
+    if ($found.Count -eq 0) { return }
+    foreach ($assignment in $found) {
+        if ($PSCmdlet.ShouldProcess($Scope, "remove $RoleName from $ObjectId")) {
+            & az role assignment delete --ids $assignment.id --output none
+            if ($LASTEXITCODE -ne 0) { throw "Failed to remove $RoleName at '$Scope' from $ObjectId." }
+        }
+    }
+    if ($WhatIfPreference) { return }
+    $after = & az role assignment list --assignee-object-id $ObjectId --scope $Scope --subscription $SubscriptionId --query $query --output json
+    if ($LASTEXITCODE -ne 0) { throw "Could not confirm that $RoleName was removed from $ObjectId at '$Scope'." }
+    $left = @(@(($after -join "`n") | ConvertFrom-Json) | Where-Object { $_ -and $_.scope -eq $Scope })
+    if ($left.Count -gt 0) {
+        throw "Could not confirm that $RoleName was removed from $ObjectId at '$Scope'. It can still delete or purge the shared Terraform state; remove it before relying on #41/#157."
+    }
+    Write-Ok "Removed $RoleName at $Scope"
+}
+
+function Write-CnaStateResidualGrantWarning {
+    # Reports delete-capable built-in roles that still cover the state
+    # container through a broader scope (resource group, subscription,
+    # management group) or a group membership. This script did not grant them
+    # there and does not remove them; an operator decides.
+    param(
+        [string]$ObjectId,
+        [string]$Scope,
+        [string]$SubscriptionId
+    )
+    $listed = & az role assignment list --assignee $ObjectId --scope $Scope --include-inherited --include-groups --subscription $SubscriptionId --query "[].{role: roleDefinitionName, scope: scope}" --output json
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "Could not list the roles covering '$Scope' for $ObjectId. Check by hand that no delete-capable role ($($script:CnaStateDeleteCapableRoleNames -join ', ')) still covers the state container."
+        return
+    }
+    $residual = @(@(($listed -join "`n") | ConvertFrom-Json) | Where-Object { $_ -and $script:CnaStateDeleteCapableRoleNames -contains $_.role })
+    foreach ($grant in $residual) {
+        Write-Warn "The environment deploy SP still holds '$($grant.role)' at '$($grant.scope)', which covers the state container and can delete or purge it (#157). This script did not grant it there; an operator must remove it."
+    }
+    if ($residual.Count -eq 0) {
+        Write-Ok "No delete-capable built-in role covers the state container for the environment deploy SP"
+    }
+}
+
+function Confirm-TfstateBlobProtection {
+    # Blob versioning plus blob and container soft-delete on the state account
+    # (#35). Set here, by the operator, because the steady-state identities no
+    # longer hold blobServices/write (#157). Retention is only ever raised.
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$SubscriptionId,
+        [string]$ResourceGroupName,
+        [string]$StorageAccountName,
+        [ValidateRange(1, 365)]
+        [int]$RetentionDays
+    )
+    $query = "{versioning: isVersioningEnabled, blobEnabled: deleteRetentionPolicy.enabled, blobDays: deleteRetentionPolicy.days, containerEnabled: containerDeleteRetentionPolicy.enabled, containerDays: containerDeleteRetentionPolicy.days}"
+    $raw = & az storage account blob-service-properties show --account-name $StorageAccountName --resource-group $ResourceGroupName --subscription $SubscriptionId --query $query --output json
+    if ($LASTEXITCODE -ne 0) { throw "Failed to read blob-service properties of '$StorageAccountName'." }
+    $current = ($raw -join "`n") | ConvertFrom-Json
+    $blobDays = if ($current.blobEnabled -eq $true -and $current.blobDays) { [int]$current.blobDays } else { 0 }
+    $containerDays = if ($current.containerEnabled -eq $true -and $current.containerDays) { [int]$current.containerDays } else { 0 }
+    if ($current.versioning -eq $true -and $blobDays -ge $RetentionDays -and $containerDays -ge $RetentionDays) {
+        Write-Ok "State account '$StorageAccountName' keeps versions and soft-deletes for $blobDays/$containerDays day(s) (blob/container)"
+        return
+    }
+    $targetBlobDays = [Math]::Max($RetentionDays, $blobDays)
+    $targetContainerDays = [Math]::Max($RetentionDays, $containerDays)
+    if ($PSCmdlet.ShouldProcess($StorageAccountName, "enable versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete")) {
+        & az storage account blob-service-properties update `
+            --account-name $StorageAccountName `
+            --resource-group $ResourceGroupName `
+            --subscription $SubscriptionId `
+            --enable-versioning true `
+            --enable-delete-retention true `
+            --delete-retention-days $targetBlobDays `
+            --enable-container-delete-retention true `
+            --container-delete-retention-days $targetContainerDays `
+            --output none
+        if ($LASTEXITCODE -ne 0) { throw "Failed to enable versioning and soft-delete on '$StorageAccountName'." }
+        $raw = & az storage account blob-service-properties show --account-name $StorageAccountName --resource-group $ResourceGroupName --subscription $SubscriptionId --query $query --output json
+        if ($LASTEXITCODE -ne 0) { throw "Failed to re-read blob-service properties of '$StorageAccountName'." }
+        $after = ($raw -join "`n") | ConvertFrom-Json
+        if ($after.versioning -ne $true -or $after.blobEnabled -ne $true -or $after.containerEnabled -ne $true -or [int]$after.blobDays -lt $targetBlobDays -or [int]$after.containerDays -lt $targetContainerDays) {
+            throw "Versioning and soft-delete on '$StorageAccountName' did not read back as enabled with at least $targetBlobDays/$targetContainerDays day(s)."
+        }
+    }
+    Write-Ok "Enabled versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete on '$StorageAccountName'"
+}
+
 function Confirm-TfstateBackendResources {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1693,7 +1917,9 @@ function Confirm-TfstateBackendResources {
         [string]$StorageAccountName,
         [string]$ContainerName,
         [string]$ClientId,
-        [string]$EnvClientId = ""
+        [string]$EnvClientId = "",
+        [ValidateRange(1, 365)]
+        [int]$SoftDeleteRetentionDays = 30
     )
 
     Write-Step "Ensuring Terraform backend prerequisites"
@@ -1806,112 +2032,82 @@ function Confirm-TfstateBackendResources {
         Write-Warn "Could not resolve service principal object ID for $ClientId. Workflow 000 may need to assign storage RBAC itself."
     }
 
+    # The installer runs as an operator who can write blob-service settings;
+    # the steady-state identities below cannot (#157), so versioning and
+    # soft-delete are established here and workflow 000 only verifies them.
+    Confirm-TfstateBlobProtection -SubscriptionId $SubscriptionId `
+        -ResourceGroupName $ResourceGroupName `
+        -StorageAccountName $StorageAccountName `
+        -RetentionDays $SoftDeleteRetentionDays
+
     # The ENVIRONMENT deploy SP also needs the tfstate storage account: 210's
     # plan/apply jobs (and the drift workflows) run under environment:<env> and
-    # `terraform init` must read the account and list its keys for the azurerm
-    # backend. The env SP's roles are RG-scoped to the WORKLOAD resource group,
-    # which does not cover this account in the -tfstate RG — under the old
-    # subscription-wide Contributor this was invisible, and the least-privilege
-    # shrink exposed it (terraform init failed with storageAccounts/read
-    # AuthorizationFailed). The role scoped to just this account is
-    # "CNA Terraform State Operator": the built-in Storage Account Contributor
-    # (Microsoft.Storage/storageAccounts/*, which includes listKeys for Shared
-    # Key mode and the blob-service writes workflow 000 makes) MINUS account
-    # delete and container delete. Dev and prod normally share this account, so
-    # with the built-in role either environment's identity could delete the
-    # other's state account (#41). The container-delete exclusion takes full
-    # effect only once the Storage Blob Data Contributor below is narrowed too:
-    # that built-in role also carries blobServices/containers/delete (tracked
-    # in #157). Deleting the backend (330 destroy_tfstate_backend) is
-    # therefore NOT a steady-state right: it needs a separate, time-limited
-    # grant made by an operator for that run (README "Terraform state backend").
-    #
-    # It additionally gets Storage Blob Data Contributor on the state CONTAINER
-    # so that `terraform init` keeps working once TFSTATE_USE_AZUREAD_AUTH=true
-    # (Entra ID, no listKeys) and after Shared Key is disabled.
+    # `terraform init` must reach the state. Its other roles are scoped to the
+    # WORKLOAD resource group, which does not cover this account in the
+    # -tfstate RG. Dev and prod normally share this account, so whatever this
+    # identity holds here it holds over the other environment's state too
+    # (#41, #157). It therefore gets only:
+    #   - on the ACCOUNT, "CNA Terraform State Operator" while Shared Key is
+    #     enabled (listKeys for the backend, storageAccounts/write for 000's
+    #     cutover), or the read-only "CNA Terraform State Operator (Entra ID)"
+    #     once Shared Key is disabled;
+    #   - on the CONTAINER, "CNA Terraform State Data Operator" (blob read,
+    #     write, delete; no container delete, no version delete).
+    # Order: assign the replacement, then remove the delete-capable grants an
+    # earlier version made, then confirm they are gone. A failure before the
+    # removal leaves the old grants in place (access is never lost); a removal
+    # that cannot be confirmed stops the run. Deleting the backend (330
+    # destroy_tfstate_backend) is never a steady-state right: it needs a
+    # separate, time-limited operator grant (README "Terraform state backend").
     if (-not [string]::IsNullOrWhiteSpace($EnvClientId)) {
         $envObjectId = & az ad sp show --id $EnvClientId --query id --output tsv 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($envObjectId)) {
-            $stateRoleName = $script:CnaStateOperatorRoleName
+            $subscriptionScope = "/subscriptions/$SubscriptionId"
+            $authMode = Get-CnaStateAccountAuthMode -StorageId $storageId -SubscriptionId $SubscriptionId
+            if ($authMode -eq "entra-id") {
+                $stateRoleName = $script:CnaStateEntraOperatorRoleName
+                $stateRoleActions = $script:CnaStateEntraOperatorActions
+                $otherStateRoleName = $script:CnaStateOperatorRoleName
+            } else {
+                $stateRoleName = $script:CnaStateOperatorRoleName
+                $stateRoleActions = $script:CnaStateOperatorActions
+                $otherStateRoleName = $script:CnaStateEntraOperatorRoleName
+            }
+            Write-Ok "State account '$StorageAccountName' is in $authMode mode; the environment deploy SP gets '$stateRoleName'"
+
             Confirm-CnaCustomRole -Name $stateRoleName `
-                -Description "CNA environment deploy identity on the Terraform state storage account: Storage Account Contributor without storageAccounts/delete or blobServices/containers/delete." `
-                -Actions $script:CnaStateOperatorActions `
-                -NotActions $script:CnaStateOperatorNotActions `
-                -SubscriptionScope "/subscriptions/$SubscriptionId"
+                -Description "CNA environment deploy identity on the Terraform state storage account ($authMode mode). No delete, no blob-service or lifecycle write (#41, #157)." `
+                -Actions $stateRoleActions `
+                -SubscriptionScope $subscriptionScope `
+                -Exact
+            Confirm-CnaCustomRole -Name $script:CnaStateDataRoleName `
+                -Description "CNA environment deploy identity on its Terraform state container: blob read, write, delete. No container delete, no blob version delete (#157)." `
+                -Actions $script:CnaStateDataActions `
+                -DataActions $script:CnaStateDataDataActions `
+                -SubscriptionScope $subscriptionScope `
+                -Exact
 
-            $envAssignmentCount = & az role assignment list `
-                --assignee-object-id $envObjectId `
-                --scope $storageId `
-                --subscription $SubscriptionId `
-                --query "[?roleDefinitionName=='$stateRoleName'] | length(@)" `
-                --output tsv 2>$null
-            if ($LASTEXITCODE -ne 0) { throw "Failed to list role assignments on '$StorageAccountName' for the environment deploy SP." }
-            if ($envAssignmentCount -eq "0") {
-                if ($PSCmdlet.ShouldProcess($StorageAccountName, "assign $stateRoleName to environment deploy SP")) {
-                    # A custom role created moments ago can take a while to
-                    # resolve by name; retry, still failing before the legacy
-                    # role is removed.
-                    $assigned = $false
-                    for ($attempt = 1; $attempt -le 6 -and -not $assigned; $attempt++) {
-                        & az role assignment create `
-                            --role $stateRoleName `
-                            --assignee-object-id $envObjectId `
-                            --assignee-principal-type ServicePrincipal `
-                            --scope $storageId `
-                            --subscription $SubscriptionId `
-                            --output none
-                        if ($LASTEXITCODE -eq 0) { $assigned = $true } elseif ($attempt -lt 6) { Start-Sleep -Seconds 10 }
-                    }
-                    if (-not $assigned) { throw "Failed to assign $stateRoleName on '$StorageAccountName' to the environment deploy SP." }
-                }
-                Write-Ok "Assigned $stateRoleName on tfstate storage to environment deploy SP"
-            } else {
-                Write-Ok "Environment deploy SP already has $stateRoleName on tfstate storage"
-            }
-            # Only after the replacement exists: drop the built-in role an
-            # earlier version granted, which still carries account deletion,
-            # and confirm it is gone rather than trusting a silent list failure.
-            Remove-CnaRoleAssignmentIfExists -AssigneeAppId $EnvClientId -RoleName "Storage Account Contributor" -Scope $storageId
-            if (-not $WhatIfPreference) {
-                $legacyCount = & az role assignment list `
-                    --assignee $EnvClientId `
-                    --role "Storage Account Contributor" `
-                    --scope $storageId `
-                    --query "length(@)" `
-                    --output tsv 2>$null
-                if ($LASTEXITCODE -ne 0 -or $legacyCount -ne "0") {
-                    throw "Could not confirm that Storage Account Contributor was removed from the environment deploy SP on '$StorageAccountName'. It still allows deleting the shared state account; remove it before relying on #41."
-                }
+            Grant-CnaRoleAssignment -RoleName $stateRoleName -ObjectId $envObjectId -Scope $storageId -SubscriptionId $SubscriptionId
+            Grant-CnaRoleAssignment -RoleName $script:CnaStateDataRoleName -ObjectId $envObjectId -Scope $containerScope -SubscriptionId $SubscriptionId
+
+            # Only after both replacements exist: remove what an earlier version
+            # granted, and the other account-role variant (after a cutover, the
+            # Shared Key variant still carries listKeys and account write).
+            $removals = @(
+                @{ Role = "Storage Account Contributor"; Scope = $storageId },
+                @{ Role = "Storage Blob Data Contributor"; Scope = $storageId },
+                @{ Role = "Storage Blob Data Contributor"; Scope = $containerScope },
+                @{ Role = $otherStateRoleName; Scope = $storageId }
+            )
+            foreach ($removal in $removals) {
+                Remove-CnaExactScopeRoleAssignment -ObjectId $envObjectId -RoleName $removal.Role -Scope $removal.Scope -SubscriptionId $SubscriptionId
             }
 
-            $envBlobAssignmentCount = & az role assignment list `
-                --assignee-object-id $envObjectId `
-                --scope $containerScope `
-                --subscription $SubscriptionId `
-                --query "[?roleDefinitionName=='Storage Blob Data Contributor'] | length(@)" `
-                --output tsv 2>$null
-            if ($LASTEXITCODE -eq 0 -and $envBlobAssignmentCount -eq "0") {
-                if ($PSCmdlet.ShouldProcess("$StorageAccountName/$ContainerName", "assign Storage Blob Data Contributor on the tfstate container to environment deploy SP")) {
-                    & az role assignment create `
-                        --role "Storage Blob Data Contributor" `
-                        --assignee-object-id $envObjectId `
-                        --assignee-principal-type ServicePrincipal `
-                        --scope $containerScope `
-                        --subscription $SubscriptionId `
-                        --output none
-                    if ($LASTEXITCODE -ne 0) { throw "Failed to assign Storage Blob Data Contributor on tfstate container '$ContainerName' to the environment deploy SP." }
-                }
-                Write-Ok "Assigned Storage Blob Data Contributor on tfstate container to environment deploy SP"
-            } elseif ($LASTEXITCODE -eq 0) {
-                Write-Ok "Environment deploy SP already has Storage Blob Data Contributor on tfstate container"
-            } else {
-                Write-Warn "Could not list role assignments on tfstate container '$ContainerName' for the environment deploy SP. Grant Storage Blob Data Contributor on it before setting TFSTATE_USE_AZUREAD_AUTH=true."
-            }
+            Write-CnaStateResidualGrantWarning -ObjectId $envObjectId -Scope $containerScope -SubscriptionId $SubscriptionId
         } else {
-            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 210 will fail until $script:CnaStateOperatorRoleName (Shared Key mode) or Storage Blob Data Contributor on container '$ContainerName' (Entra ID mode) is granted manually."
+            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Terraform init in 210 will fail until $script:CnaStateOperatorRoleName (Shared Key mode) and $script:CnaStateDataRoleName on container '$ContainerName' are granted manually."
         }
     }
-
     return [pscustomobject]@{
         ResourceGroupStatus  = $resourceGroupStatus
         StorageAccountStatus  = $storageAccountStatus
@@ -2524,7 +2720,8 @@ if (-not $SkipAzureSetup) {
         -StorageAccountName $bootstrapTfstateStorageAccount `
         -ContainerName $bootstrapTfstateContainer `
         -ClientId $mainAppId `
-        -EnvClientId $envAppId
+        -EnvClientId $envAppId `
+        -SoftDeleteRetentionDays $TfstateSoftDeleteRetentionDays
 
     Confirm-NetworkWatcherAccess `
         -SubscriptionId $resolvedSubscriptionId `

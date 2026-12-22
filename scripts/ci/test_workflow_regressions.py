@@ -765,7 +765,13 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
 
-    def run_state_soft_delete(self, *, retention=None, readback=None):
+    def run_state_soft_delete(self, *, retention=None, current=None, update_rc="0", update_noop=False):
+        """Run the 000 blob-protection step against a stateful fake `az`.
+
+        `current` is the account's state before the step, as the tsv the step
+        queries: versioning, blob enabled, blob days, container enabled,
+        container days. An update rewrites it from its flags unless `update_noop`.
+        """
         require_bash(self)
         workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
         step = next(
@@ -783,15 +789,23 @@ class WorkflowRegressionTests(unittest.TestCase):
             az = path / "az"
             az.write_text(
                 '#!/usr/bin/env bash\n'
+                'flag() { local want="$1"; shift; while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { echo "$2"; return; }; shift; done; }\n'
                 'case "$*" in\n'
-                '  *"blob-service-properties update"*) printf "%s\\n" "$*" >> "$MOCK_CALLS" ;;\n'
-                '  *"blob-service-properties show"*) printf "true\\t%s\\t%s\\n" "$MOCK_DAYS" "$MOCK_DAYS" ;;\n'
+                '  *"blob-service-properties update"*)\n'
+                '    printf "%s\\n" "$*" >> "$MOCK_CALLS"\n'
+                '    [[ "$MOCK_UPDATE_RC" == 0 ]] || exit "$MOCK_UPDATE_RC"\n'
+                '    [[ -n "$MOCK_UPDATE_NOOP" ]] && exit 0\n'
+                '    printf "true\\ttrue\\t%s\\ttrue\\t%s\\n" "$(flag --delete-retention-days "$@")" '
+                '"$(flag --container-delete-retention-days "$@")" > "$MOCK_STATE" ;;\n'
+                '  *"blob-service-properties show"*) cat "$MOCK_STATE" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
                 encoding="utf-8",
             )
             az.chmod(0o755)
             calls = path / "calls"
+            state = path / "state"
             days = retention if retention is not None else "30"
+            state.write_text((current or "true\ttrue\t30\ttrue\t30") + "\n", encoding="utf-8")
             result = subprocess.run(
                 [BASH, "-e", "-o", "pipefail", "-c", script],
                 capture_output=True,
@@ -803,31 +817,199 @@ class WorkflowRegressionTests(unittest.TestCase):
                     "TFSTATE_SOFT_DELETE_RETENTION_DAYS": days,
                     "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
                     "TFSTATE_RG": "rg-synthetic",
-                    "MOCK_DAYS": readback if readback is not None else days,
+                    "MOCK_STATE": str(state),
                     "MOCK_CALLS": str(calls),
+                    "MOCK_UPDATE_RC": update_rc,
+                    "MOCK_UPDATE_NOOP": "1" if update_noop else "",
                 },
             )
             return result, calls.read_text() if calls.exists() else ""
 
     def test_state_backend_soft_delete_defaults_to_thirty_days(self):
         # #35: blob and container soft-delete protect the state backend.
-        result, calls = self.run_state_soft_delete()
+        result, calls = self.run_state_soft_delete(current="false\tfalse\tNone\tfalse\tNone")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        for flag in ("--enable-delete-retention true", "--delete-retention-days 30",
+        for flag in ("--enable-versioning true",
+                     "--enable-delete-retention true", "--delete-retention-days 30",
                      "--enable-container-delete-retention true", "--container-delete-retention-days 30"):
             self.assertIn(flag, calls)
         result, calls = self.run_state_soft_delete(retention="90")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("--delete-retention-days 90", calls)
+        self.assertIn("--container-delete-retention-days 90", calls)
+
+    def test_state_backend_protection_is_verified_without_a_write(self):
+        # #157: the steady-state identity holds no blobServices/write, so a
+        # compliant account must pass on a read alone, including one an
+        # operator set to MORE than the variable asks for.
+        for current in ("true\ttrue\t30\ttrue\t30", "true\ttrue\t90\ttrue\t365"):
+            with self.subTest(current=current):
+                result, calls = self.run_state_soft_delete(current=current, update_rc="1")
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(calls, "")
+
+    def test_state_backend_retention_is_never_shortened(self):
+        result, calls = self.run_state_soft_delete(current="true\ttrue\t10\ttrue\t60")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--delete-retention-days 30", calls)
+        self.assertIn("--container-delete-retention-days 60", calls)
+
+    def test_state_backend_protection_names_the_operator_step_when_it_cannot_write(self):
+        result, calls = self.run_state_soft_delete(current="false\ttrue\t30\ttrue\t30", update_rc="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Initialize-CnaGitHubSecrets.ps1 -TfstateSoftDeleteRetentionDays 30", result.stdout)
+        self.assertIn("blob-service-properties update", calls)
 
     def test_state_backend_soft_delete_rejects_bad_retention_and_readback(self):
         for bad in ("0", "366", "30d", "", "08", "030", "1000"):
             result, calls = self.run_state_soft_delete(retention=bad)
             self.assertNotEqual(result.returncode, 0, bad)
             self.assertEqual(calls, "", bad)
-        result, _ = self.run_state_soft_delete(readback="7")
+        result, _ = self.run_state_soft_delete(current="true\ttrue\t7\ttrue\t7", update_noop=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Soft-delete retention", result.stdout)
+        result, _ = self.run_state_soft_delete(current="false\ttrue\t30\ttrue\t30", update_noop=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Blob versioning", result.stdout)
+
+    DATA_ROLE_GUID = "0f0e0d0c-1111-4222-8333-944455556666"
+    BLOB_DATA_CONTRIBUTOR_GUID = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+
+    def run_state_data_role_check(self, *, covering="", data_role_id=None, create_rc="0"):
+        require_bash(self)
+        workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
+        step = next(
+            s for s in workflow["jobs"]["bootstrap"]["steps"]
+            if s.get("name") == "Ensure a state data role covers the state container"
+        )
+        self.assertEqual(step["env"]["STATE_DATA_ROLE_NAME"], "CNA Terraform State Data Operator")
+        self.assertEqual(step["env"]["BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID"], self.BLOB_DATA_CONTRIBUTOR_GUID)
+        script = (
+            step["run"]
+            .replace("${{ secrets.AZURE_SUBSCRIPTION_ID }}", "sub-synthetic")
+            .replace("${{ secrets.AZURE_CLIENT_ID }}", "client-synthetic")
+        )
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            az = path / "az"
+            az.write_text(
+                '#!/usr/bin/env bash\n'
+                'case "$*" in\n'
+                '  "storage account show"*) echo "/subscriptions/sub-synthetic/rg/st" ;;\n'
+                '  "ad sp show"*) echo "oid-synthetic" ;;\n'
+                '  "role definition list"*) printf "%s" "$MOCK_DATA_ROLE_ID" ;;\n'
+                '  "role assignment list"*) printf "%b" "$MOCK_COVERING" ;;\n'
+                '  "role assignment create"*) printf "%s\\n" "$*" >> "$MOCK_CALLS"; exit "$MOCK_CREATE_RC" ;;\n'
+                '  *) exit 99 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            calls = path / "calls"
+            result = subprocess.run(
+                [BASH, "-e", "-o", "pipefail", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "STATE_DATA_ROLE_NAME": step["env"]["STATE_DATA_ROLE_NAME"],
+                    "BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID": step["env"]["BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID"],
+                    "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
+                    "TFSTATE_CONTAINER": "tfstate",
+                    "TFSTATE_RG": "rg-synthetic",
+                    "MOCK_DATA_ROLE_ID": self.DATA_ROLE_GUID if data_role_id is None else data_role_id,
+                    "MOCK_COVERING": covering,
+                    "MOCK_CREATE_RC": create_rc,
+                    "MOCK_CALLS": str(calls),
+                },
+            )
+            return result, calls.read_text() if calls.exists() else ""
+
+    def test_the_state_data_role_is_recognised_by_role_id(self):
+        # #157 item 2: by ID (case-insensitively), at any covering scope.
+        covering = "/subscriptions/sub-synthetic/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % (
+            self.DATA_ROLE_GUID.upper())
+        result, calls = self.run_state_data_role_check(covering=covering)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(calls, "")
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_a_built_in_blob_data_contributor_works_but_is_flagged(self):
+        covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % self.BLOB_DATA_CONTRIBUTOR_GUID
+        result, calls = self.run_state_data_role_check(covering=covering)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(calls, "")
+        self.assertIn("::warning::Storage Blob Data Contributor still covers the state container", result.stdout)
+
+    def test_only_the_narrow_data_role_is_ever_assigned(self):
+        # Another role (even one named like ours) does not count, and the fix
+        # is the custom role by ID, never the built-in one.
+        covering = "/providers/Microsoft.Authorization/roleDefinitions/11111111-2222-4333-8444-555555555555\t/scope\\n"
+        result, calls = self.run_state_data_role_check(covering=covering)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--role %s" % self.DATA_ROLE_GUID, calls)
+        self.assertIn("--scope /subscriptions/sub-synthetic/rg/st/blobServices/default/containers/tfstate", calls)
+        self.assertNotIn("Storage Blob Data Contributor", calls)
+
+        result, calls = self.run_state_data_role_check(data_role_id="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, "")
+        self.assertIn("Run scripts/Initialize-CnaGitHubSecrets.ps1", result.stdout)
+
+        result, _ = self.run_state_data_role_check(create_rc="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot create one", result.stdout)
+
+    def run_shared_key_disable(self, allowed):
+        require_bash(self)
+        workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
+        step = next(s for s in workflow["jobs"]["cutover"]["steps"] if s.get("id") == "disable_shared_key")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            az = path / "az"
+            az.write_text(
+                '#!/usr/bin/env bash\n'
+                'case "$*" in\n'
+                '  "storage account show"*) echo "$MOCK_ALLOWED" ;;\n'
+                '  "storage account update"*) printf "%s\\n" "$*" >> "$MOCK_CALLS" ;;\n'
+                '  *) exit 99 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            calls = path / "calls"
+            result = subprocess.run(
+                [BASH, "-e", "-o", "pipefail", "-c", step["run"]],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "ENTRA_PROVED": "true",
+                    "PEER_CLEARED": "true",
+                    "TFSTATE_BACKEND_AUTH_MODE": "entra-id",
+                    "BOOTSTRAP_PROOF_ATTEMPT": "1",
+                    "PEER_PROOF_ATTEMPT": "1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
+                    "TFSTATE_RG": "rg-synthetic",
+                    "ARM_SUBSCRIPTION_ID": "sub-synthetic",
+                    "MOCK_ALLOWED": allowed,
+                    "MOCK_CALLS": str(calls),
+                },
+            )
+            return result, calls.read_text() if calls.exists() else ""
+
+    def test_a_repeated_cutover_needs_no_account_write(self):
+        # #157: after the cutover the identity holds the read-only state role.
+        result, calls = self.run_shared_key_disable("false")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(calls, "")
+        result, calls = self.run_shared_key_disable("true")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--allow-shared-key-access false", calls)
 
     def test_fast_redeploy_names_the_follow_up_release(self):
         # #40: 220 is emergency-only and must hand off to a 210 release, even
