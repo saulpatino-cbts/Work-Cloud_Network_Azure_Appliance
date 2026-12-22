@@ -78,10 +78,13 @@ comment-based help at the top of each script — which still has to *describe* t
 option — is never mistaken for code. A `#` inside a line is left alone: it is far more often
 inside a string than starting a trailing comment in these two files.
 
-Standard library only: CI runs this with a bare `python3`.
+Python dependencies are standard-library only. The bootstrap behavior probes
+also require PowerShell Core (`pwsh`), available on the `ubuntu-latest` runner.
 """
 
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -645,6 +648,211 @@ class GatewayBgpDepthOptInTests(unittest.TestCase):
                     "%s must keep %r: the reader needs both what is missing and how to opt in "
                     "(Azure #103)." % (README, phrase),
                 )
+
+
+def run_bootstrap_powershell_functions(function_names, assertions):
+    powershell = shutil.which("pwsh")
+    if powershell is None:
+        raise AssertionError("pwsh is required to exercise bootstrap PowerShell contracts")
+    quoted_path = str(BOOTSTRAP).replace("'", "''")
+    names = ", ".join("'%s'" % name for name in function_names)
+    command = r"""
+$ErrorActionPreference = 'Stop'
+$source = Get-Content -LiteralPath '%s' -Raw
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
+$requestedNames = @(%s)
+$functionNodes = $ast.FindAll({ param($candidate) $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+foreach ($node in $functionNodes) {
+    if ($requestedNames -contains $node.Name) { Invoke-Expression $node.Extent.Text }
+}
+%s
+exit 0
+""" % (quoted_path, names, assertions)
+    return subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+class BootstrapSubscriptionRegistryTests(unittest.TestCase):
+    def assert_powershell_passes(self, function_names, assertions):
+        result = run_bootstrap_powershell_functions(function_names, assertions)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_scoped_subscription_secret_write_uses_the_environment_mapping(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        for required in (
+            "foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments",
+            'Set-GitHubSecret -Name "AZURE_SUBSCRIPTION_ID"',
+            "-Value $subscriptionSecret.SubscriptionId",
+            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, source)
+
+    def test_environment_variable_listing_fails_on_command_error(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 1 }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected the failed variable listing to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'Failed to list variables') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_fails_on_empty_response(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0 }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected the empty variable listing to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'returned an empty response') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_accepts_a_valid_empty_array(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0; return '[]' }
+$names = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($names.Count -ne 0) { throw 'A valid empty variable array should produce no names.' }
+""",
+        )
+
+    def test_environment_variable_listing_rejects_malformed_json(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0; return 'not-json' }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected malformed variable JSON to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'returned malformed JSON') { throw }
+}
+""",
+        )
+
+    def test_current_registration_must_match_selected_subscription(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+$global:PromptIndex = 0
+$global:Warnings = [System.Collections.Generic.List[string]]::new()
+$current = '33333333-3333-4333-8333-333333333333'
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    if ($Name -eq 'CNA_AZURE_SUBSCRIPTION_ID_DEV') {
+        $global:PromptIndex++
+        if ($global:PromptIndex -eq 1) { return '55555555-5555-4555-8555-555555555555' }
+        return $Default
+    }
+    return $Default
+}
+function Write-Warn { param([string]$Message) $global:Warnings.Add($Message) }
+function Write-Info { param([string]$Message) }
+$registry = Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+    -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = '77777777-7777-4777-8777-777777777777' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_DEV'] -ne $current) { throw 'The target registry did not match the selected subscription.' }
+if ($global:Warnings.Count -ne 1 -or $global:PromptIndex -ne 2) { throw 'The mismatched target was not rejected before accepting the selected ID.' }
+""",
+        )
+
+    def test_valid_existing_peer_collision_is_not_prompted_away(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+$global:PromptNames = [System.Collections.Generic.List[string]]::new()
+$current = '33333333-3333-4333-8333-333333333333'
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    $global:PromptNames.Add($Name)
+    return $Default
+}
+function Write-Warn { param([string]$Message) }
+function Write-Info { param([string]$Message) }
+try {
+    Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+        -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = $current } | Out-Null
+    throw 'Expected a valid peer collision to fail.'
+} catch {
+    if ($_.Exception.Message -notmatch 'already registered to the selected dev subscription') { throw }
+}
+if ($global:PromptNames.Count -ne 1 -or $global:PromptNames[0] -ne 'CNA_AZURE_SUBSCRIPTION_ID_DEV') {
+    throw 'The colliding peer registration was offered for replacement.'
+}
+""",
+        )
+
+    def test_invalid_peer_registration_can_be_replaced(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    if ($Name -eq 'CNA_AZURE_SUBSCRIPTION_ID_PROD') { return '55555555-5555-4555-8555-555555555555' }
+    return $Default
+}
+function Write-Warn { param([string]$Message) }
+function Write-Info { param([string]$Message) }
+$current = '33333333-3333-4333-8333-333333333333'
+$registry = Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+    -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = '00000000-0000-0000-0000-000000000000' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_DEV'] -ne $current) { throw 'The target registration changed.' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_PROD'] -ne '55555555-5555-4555-8555-555555555555') {
+    throw 'The invalid peer registration was not replaced.'
+}
+""",
+        )
+
+    def test_environment_listing_collects_later_pages(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironments"],
+            r"""
+$global:LASTEXITCODE = 0
+$global:GHArgs = @()
+function gh {
+    $global:GHArgs = $args
+    $global:LASTEXITCODE = 0
+    return '[{"environments":[{"name":"dev"}]},{"environments":[{"name":"prod"},{"name":"hub"}]}]'
+}
+$names = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if (($names -join ',') -ne 'dev,hub,prod') { throw 'An environment from a later page was omitted.' }
+if ($global:GHArgs -notcontains '--paginate' -or $global:GHArgs -notcontains '--slurp') {
+    throw 'Environment discovery did not request every page.'
+}
+""",
+        )
+
+    def test_subscription_secret_mapping_is_dev_vs_prod_and_hub(self):
+        self.assert_powershell_passes(
+            ["Get-SubscriptionSecretEnvironments"],
+            r"""
+$dev = @(Get-SubscriptionSecretEnvironments -EnvironmentName dev -SubscriptionId '33333333-3333-4333-8333-333333333333')
+$prod = @(Get-SubscriptionSecretEnvironments -EnvironmentName prod -SubscriptionId '55555555-5555-4555-8555-555555555555')
+if ($dev.Count -ne 1 -or $dev[0].EnvironmentName -ne 'dev' -or
+    $dev[0].SubscriptionId -ne '33333333-3333-4333-8333-333333333333') { throw 'Dev secret scope is incorrect.' }
+if ($prod.Count -ne 2 -or ($prod.EnvironmentName -join ',') -ne 'prod,hub' -or
+    @($prod | Where-Object { $_.SubscriptionId -ne '55555555-5555-4555-8555-555555555555' }).Count -ne 0) {
+    throw 'Prod/hub secret scope is incorrect.'
+}
+""",
+        )
 
 
 if __name__ == "__main__":

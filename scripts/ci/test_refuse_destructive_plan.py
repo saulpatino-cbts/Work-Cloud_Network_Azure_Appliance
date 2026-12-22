@@ -319,6 +319,32 @@ class DestructivePlanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("planned_values", result.stderr)
 
+    def test_invalid_plan_marker_types_are_refused(self):
+        for field, values in (
+            ("format_version", (None, "", 1, [], {})),
+            ("planned_values", (None, "", 1, [])),
+            ("resource_changes", (None, "", 1, {})),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    result = self.run_guard_on({**PLAN_MARKERS, field: value})
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(field, result.stderr)
+
+    def test_malformed_resource_changes_are_refused(self):
+        valid = {"address": "resource.example", "type": "resource", "change": {"actions": ["no-op"]}}
+        for change in (
+            None, {}, {**valid, "address": None}, {**valid, "type": ""},
+            {**valid, "change": None}, {**valid, "change": {}},
+            {**valid, "change": {"actions": None}},
+            {**valid, "change": {"actions": []}},
+            {**valid, "change": {"actions": [None]}},
+        ):
+            with self.subTest(change=change):
+                result = self.run_guard_on({**PLAN_MARKERS, "resource_changes": [change]})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("resource_changes", result.stderr)
+
     def test_a_real_plan_with_no_resource_changes_is_accepted(self):
         """A plan over no resources has no `resource_changes` and must still pass."""
         result = self.run_guard_on(dict(PLAN_MARKERS))

@@ -280,6 +280,90 @@ function Read-TextValue {
     }
 }
 
+function Test-NonzeroUuid {
+    param([string]$Value)
+    return (
+        $Value -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -and
+        $Value -ine "00000000-0000-0000-0000-000000000000"
+    )
+}
+
+function Resolve-SubscriptionRegistry {
+    param(
+        [string]$EnvironmentName,
+        [string]$CurrentSubscriptionId,
+        [hashtable]$ExistingVariables
+    )
+
+    if (-not (Test-NonzeroUuid -Value $CurrentSubscriptionId)) {
+        throw "The selected Azure subscription ID must be a nonzero UUID."
+    }
+
+    $currentName = "CNA_AZURE_SUBSCRIPTION_ID_$($EnvironmentName.ToUpperInvariant())"
+    $otherEnvironment = if ($EnvironmentName -eq "prod") { "dev" } else { "prod" }
+    $otherName = "CNA_AZURE_SUBSCRIPTION_ID_$($otherEnvironment.ToUpperInvariant())"
+    $registry = [ordered]@{}
+
+    while ($true) {
+        $candidate = Read-TextValue -Name $currentName `
+            -Prompt "Azure subscription ID registered for $EnvironmentName (must match the selected Azure subscription)" `
+            -Default $CurrentSubscriptionId -Required
+        if (-not (Test-NonzeroUuid -Value $candidate)) {
+            Write-Warn "$currentName must be a nonzero subscription ID (UUID)."
+        } elseif ($candidate -ine $CurrentSubscriptionId) {
+            Write-Warn "$currentName must match the selected Azure subscription."
+        } else {
+            $registry[$currentName] = $CurrentSubscriptionId
+            break
+        }
+    }
+
+    $existingPeer = if ($ExistingVariables.ContainsKey($otherName)) {
+        [string]$ExistingVariables[$otherName]
+    } else {
+        ""
+    }
+    if (Test-NonzeroUuid -Value $existingPeer) {
+        if ($existingPeer -ieq $CurrentSubscriptionId) {
+            throw "$otherName is already registered to the selected $EnvironmentName subscription; refusing to provision or change the peer registration."
+        }
+        Write-Info "Keeping existing $otherName = $existingPeer"
+        $registry[$otherName] = $existingPeer
+        return $registry
+    }
+
+    $peerPrompt = "Azure subscription ID you will use for $otherEnvironment (must be a different subscription from $EnvironmentName)"
+    while ($true) {
+        $candidate = Read-TextValue -Name $otherName -Prompt $peerPrompt -Required
+        if (-not (Test-NonzeroUuid -Value $candidate)) {
+            Write-Warn "$otherName must be a nonzero subscription ID (UUID)."
+        } elseif ($candidate -ieq $CurrentSubscriptionId) {
+            Write-Warn "dev and prod must use different Azure subscriptions."
+        } else {
+            $registry[$otherName] = $candidate
+            break
+        }
+    }
+
+    return $registry
+}
+
+function Get-SubscriptionSecretEnvironments {
+    param(
+        [ValidateSet("dev", "prod")]
+        [string]$EnvironmentName,
+        [string]$SubscriptionId
+    )
+
+    $environmentNames = if ($EnvironmentName -eq "prod") { @("prod", "hub") } else { @("dev") }
+    foreach ($name in $environmentNames) {
+        [pscustomobject]@{
+            EnvironmentName = $name
+            SubscriptionId  = $SubscriptionId
+        }
+    }
+}
+
 function Read-YesNo {
     param(
         [string]$Prompt,
@@ -987,8 +1071,24 @@ function Get-ExistingGitHubVariableValues {
     param([string]$RepoName)
     $values = @{}
     $json = & gh variable list --repo $RepoName --json name,value 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { return $values }
-    foreach ($item in ($json | ConvertFrom-Json)) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list repository variables for '$RepoName'; refusing to continue with an incomplete subscription registry."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "Repository variable listing for '$RepoName' returned an empty response."
+    }
+    try {
+        $items = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+    } catch {
+        throw "Repository variable listing for '$RepoName' returned malformed JSON."
+    }
+    if ($null -eq $items -or $items -isnot [array]) {
+        throw "Repository variable listing for '$RepoName' did not return a JSON array."
+    }
+    foreach ($item in $items) {
+        if ([string]::IsNullOrWhiteSpace([string]$item.name) -or $null -eq $item.value) {
+            throw "Repository variable listing for '$RepoName' contained a malformed entry."
+        }
         $values[$item.name] = [string]$item.value
     }
     return $values
@@ -1006,12 +1106,64 @@ function Get-SafeFederatedCredentialName {
 function Get-GitHubEnvironments {
     param([string]$RepoName)
 
-    $json = & gh api "repos/$RepoName/environments" --jq '.environments[].name' 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
-        return @()
+    $json = & gh api --paginate --slurp "repos/$RepoName/environments" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list GitHub environments for '$RepoName'; refusing to assume they do not exist."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "GitHub environment listing for '$RepoName' returned an empty response."
+    }
+    try {
+        $pages = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+    } catch {
+        throw "GitHub environment listing for '$RepoName' returned malformed JSON."
+    }
+    if ($null -eq $pages -or $pages -isnot [array] -or $pages.Count -eq 0) {
+        throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
     }
 
-    return @($json -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    $names = @()
+    foreach ($page in $pages) {
+        if ($null -eq $page -or $null -eq $page.environments -or $page.environments -isnot [array]) {
+            throw "GitHub environment listing for '$RepoName' contained a page without an environments array."
+        }
+        foreach ($environment in $page.environments) {
+            if ([string]::IsNullOrWhiteSpace([string]$environment.name)) {
+                throw "GitHub environment listing for '$RepoName' contained an entry without a name."
+            }
+            $names += [string]$environment.name
+        }
+    }
+    return @($names | Sort-Object -Unique)
+}
+
+function Get-GitHubEnvironmentVariableNames {
+    param([string]$RepoName, [string]$EnvironmentName)
+
+    $json = & gh variable list --repo $RepoName --env $EnvironmentName --json name 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list variables for GitHub environment '$EnvironmentName'; refusing to continue."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned an empty response."
+    }
+    try {
+        $items = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+    } catch {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned malformed JSON."
+    }
+    if ($null -eq $items -or $items -isnot [array]) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' did not return a JSON array."
+    }
+
+    $names = @()
+    foreach ($item in $items) {
+        if ([string]::IsNullOrWhiteSpace([string]$item.name)) {
+            throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+        }
+        $names += [string]$item.name
+    }
+    return $names
 }
 
 function Confirm-GitHubEnvironment {
@@ -1875,6 +2027,20 @@ if (-not $AppDisplayName) {
 Invoke-Gh -Arguments @("auth", "status")
 $existingSecrets = Get-ExistingGitHubSecretNames -RepoName $Repo
 $existingVariables = Get-ExistingGitHubVariableValues -RepoName $Repo
+$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
+$subscriptionRegistryVariableNames = @(
+    "CNA_AZURE_SUBSCRIPTION_ID_DEV",
+    "CNA_AZURE_SUBSCRIPTION_ID_PROD"
+)
+foreach ($githubEnvironment in @("dev", "prod", "hub")) {
+    if ($githubEnvironments -notcontains $githubEnvironment) { continue }
+    $environmentVariableNames = Get-GitHubEnvironmentVariableNames -RepoName $Repo -EnvironmentName $githubEnvironment
+    foreach ($variableName in $environmentVariableNames) {
+        if ($subscriptionRegistryVariableNames -contains $variableName) {
+            throw "$variableName is set on the '$githubEnvironment' environment. It must be a repository variable only; delete the environment-scoped one (gh variable delete $variableName --repo $Repo --env $githubEnvironment) and re-run."
+        }
+    }
+}
 $legacyDockerHubSecretName = "DOCKERHUB" + "_USERNAME"
 $hadLegacyDockerHubSecret = $existingSecrets.ContainsKey($legacyDockerHubSecretName)
 Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
@@ -1967,17 +2133,29 @@ if (-not $SkipAzureSetup) {
     $account = Initialize-AzLogin
 
     $account = Select-AzSubscription -CurrentAccount $account
+    $selectedSubscriptionId = [string]$account.id
+    if (-not (Test-NonzeroUuid -Value $selectedSubscriptionId)) {
+        throw "The selected Azure account did not contain a valid nonzero subscription UUID."
+    }
     & az account set --subscription $account.id | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to switch to subscription $($account.id)."
     }
     $account = Invoke-AzJson -Arguments @("account", "show")
+    if (-not $account -or [string]$account.id -ine $selectedSubscriptionId) {
+        throw "The active Azure subscription does not match the selected subscription '$selectedSubscriptionId'; refusing to create resources."
+    }
 
     $tenantId = [string]$account.tenantId
     $resolvedSubscriptionId = [string]$account.id
     $resolvedSubscriptionName = [string]$account.name
     Write-Ok "Azure subscription: $($account.name) ($resolvedSubscriptionId)"
     Write-Ok "Azure tenant: $tenantId"
+
+    $subscriptionRegistryValues = Resolve-SubscriptionRegistry `
+        -EnvironmentName $Environment `
+        -CurrentSubscriptionId $resolvedSubscriptionId `
+        -ExistingVariables $existingVariables
 
     # Created here (before the deploy SPs below) rather than at its old spot
     # further down, so the Dev/Prod SP for the environment THIS run targets
@@ -2196,6 +2374,10 @@ if (-not $SkipAzureSetup) {
     $appId = Read-TextValue -Name "AZURE_CLIENT_ID" -Prompt "Azure OIDC app registration client ID" -Required
     $tenantId = Read-TextValue -Name "AZURE_TENANT_ID" -Prompt "Azure tenant ID" -Required
     $resolvedSubscriptionId = Read-TextValue -Name "AZURE_SUBSCRIPTION_ID" -Prompt "Azure subscription ID" -Required
+    $subscriptionRegistryValues = Resolve-SubscriptionRegistry `
+        -EnvironmentName $Environment `
+        -CurrentSubscriptionId $resolvedSubscriptionId `
+        -ExistingVariables $existingVariables
     $resolvedSubscriptionName = Read-TextValue -Name "AZURE_TARGET_SUBSCRIPTION_NAME" -Prompt "Azure subscription name (optional, for human-readable validation)" -Default "none"
     $nextAuthUrlForRedirect = if ($existingVariables.ContainsKey("CNA_NEXTAUTH_URL")) { [string]$existingVariables["CNA_NEXTAUTH_URL"] } else { "none" }
     # Without Azure setup we cannot create the three deploy SPs; fall back to the
@@ -2356,57 +2538,8 @@ if (-not $SkipAzureSetup) {
     }
 }
 
-# AZURE #29: scripts/ci/assert_distinct_azure_subscriptions.sh refuses every
-# mutating run unless BOTH repository variables are set, differ, and the target
-# matches its environment's entry. This run targets one environment, so it
-# registers that one (default: the subscription it just used) and asks for the
-# other only when it is missing; a dev-only client must still name the distinct
-# subscription it intends for prod. Both must be repository-scoped: an
-# environment variable of the same name would shadow the registry the guard
-# compares against, so one is refused here.
-$subscriptionUuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-$subscriptionRegistry = [ordered]@{
-    $Environment = "CNA_AZURE_SUBSCRIPTION_ID_$($Environment.ToUpperInvariant())"
-}
-$otherEnvironment = if ($Environment -eq "prod") { "dev" } else { "prod" }
-$subscriptionRegistry[$otherEnvironment] = "CNA_AZURE_SUBSCRIPTION_ID_$($otherEnvironment.ToUpperInvariant())"
-foreach ($githubEnvironment in @("dev", "prod", "hub")) {
-    $envJson = & gh variable list --repo $Repo --env $githubEnvironment --json name 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($envJson)) { continue }
-    foreach ($item in ($envJson | ConvertFrom-Json)) {
-        if ($subscriptionRegistry.Values -contains [string]$item.name) {
-            throw "$($item.name) is set on the '$githubEnvironment' environment. It must be a repository variable only; delete the environment-scoped one (gh variable delete $($item.name) --repo $Repo --env $githubEnvironment) and re-run."
-        }
-    }
-}
-foreach ($registryEntry in $subscriptionRegistry.GetEnumerator()) {
-    $registryName = $registryEntry.Value
-    $existingRegistryValue = if ($existingVariables.ContainsKey($registryName)) { [string]$existingVariables[$registryName] } else { "" }
-    if ($registryEntry.Key -eq $Environment) {
-        $registryDefault = if (-not [string]::IsNullOrWhiteSpace($resolvedSubscriptionId)) { $resolvedSubscriptionId } else { $existingRegistryValue }
-        $registryPrompt = "Azure subscription ID registered for $($registryEntry.Key)"
-    } elseif ($existingRegistryValue -match $subscriptionUuidPattern) {
-        Write-Info "Keeping existing $registryName = $existingRegistryValue"
-        $variableValues[$registryName] = $existingRegistryValue
-        continue
-    } else {
-        $registryDefault = ""
-        $registryPrompt = "Azure subscription ID you will use for $($registryEntry.Key) (must differ from $Environment; required even if you only deploy $Environment for now)"
-    }
-    while ($true) {
-        $candidate = Read-TextValue -Name $registryName -Prompt $registryPrompt -Default $registryDefault -Required
-        $otherValues = @($subscriptionRegistry.Values | Where-Object { $_ -ne $registryName } | ForEach-Object {
-            if ($variableValues.Contains($_)) { [string]$variableValues[$_] } elseif ($existingVariables.ContainsKey($_)) { [string]$existingVariables[$_] }
-        })
-        if ($candidate -notmatch $subscriptionUuidPattern) {
-            Write-Warn "$registryName must be a subscription ID (UUID)."
-        } elseif ($otherValues -contains $candidate) {
-            Write-Warn "dev and prod must use different Azure subscriptions."
-        } else {
-            $variableValues[$registryName] = $candidate
-            break
-        }
-    }
+foreach ($registryEntry in $subscriptionRegistryValues.GetEnumerator()) {
+    $variableValues[$registryEntry.Key] = [string]$registryEntry.Value
 }
 
 $dockerHubSecretValues = Read-DockerHubSecretValues `
@@ -2461,6 +2594,22 @@ foreach ($envEntry in $envClientIds.GetEnumerator()) {
     if (Set-GitHubSecret -Name "AZURE_CLIENT_ID" -Value $envEntry.Value -RepoName $Repo -EnvironmentName $envEntry.Key) {
         $setSecretCount++
         Write-Ok "Set env secret: AZURE_CLIENT_ID (env:$($envEntry.Key))"
+    }
+}
+
+# Environment jobs resolve this secret in preference to the repository-scoped
+# value. Prod's approval-gated apply runs in `hub`, so it must use the same
+# subscription as the prod environment. Leave the other target environment's
+# secret untouched so a one-environment bootstrap cannot rewrite its identity.
+foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
+    -EnvironmentName $Environment `
+    -SubscriptionId $resolvedSubscriptionId)) {
+    if (Set-GitHubSecret -Name "AZURE_SUBSCRIPTION_ID" `
+        -Value $subscriptionSecret.SubscriptionId `
+        -RepoName $Repo `
+        -EnvironmentName $subscriptionSecret.EnvironmentName) {
+        $setSecretCount++
+        Write-Ok "Set env secret: AZURE_SUBSCRIPTION_ID (env:$($subscriptionSecret.EnvironmentName))"
     }
 }
 

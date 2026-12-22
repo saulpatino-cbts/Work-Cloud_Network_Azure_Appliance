@@ -6331,5 +6331,131 @@ class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class ValidatePrereqsSubscriptionRegistryTests(unittest.TestCase):
+    DEV = "11111111-1111-4111-8111-111111111111"
+    PROD = "22222222-2222-4222-8222-222222222222"
+
+    def test_variable_step_requires_and_validates_both_registry_ids(self):
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        workflow = yaml.safe_load(workflow_text)
+        variable_step = next(
+            step for step in workflow["jobs"]["validate"]["steps"]
+            if step.get("name") == "Check required GitHub Variables"
+        )
+        env = variable_step["env"]
+        self.assertEqual(
+            env["CNA_AZURE_SUBSCRIPTION_ID_DEV"],
+            "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+        )
+        self.assertEqual(
+            env["CNA_AZURE_SUBSCRIPTION_ID_PROD"],
+            "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+        )
+        self.assertIn('check_var "CNA_AZURE_SUBSCRIPTION_ID_DEV"', variable_step["run"])
+        self.assertIn('check_var "CNA_AZURE_SUBSCRIPTION_ID_PROD"', variable_step["run"])
+        self.assertIn("check_subscription_uuid", variable_step["run"])
+        self.assertIn("must be a nonzero Azure subscription UUID", variable_step["run"])
+        self.assertIn("${CNA_AZURE_SUBSCRIPTION_ID_DEV,,}", variable_step["run"])
+        self.assertIn("${CNA_AZURE_SUBSCRIPTION_ID_PROD,,}", variable_step["run"])
+
+    def test_registry_helper_accepts_valid_ids_and_rejects_invalid_ids(self):
+        require_bash(self)
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        run = workflow_text.split("          check_subscription_uuid() {", 1)[1].split("\n          }", 1)[0]
+        function = "check_subscription_uuid() {" + run + "\n}\n"
+        for value, expected in (
+            (self.DEV, 0),
+            (self.PROD, 0),
+            ("", 0),
+            ("none", 1),
+            ("not-a-subscription", 1),
+            ("00000000-0000-0000-0000-000000000000", 1),
+        ):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [BASH, "-e", "-c",
+                     function + 'FAILED=0; check_subscription_uuid fixture "$VALUE"; exit "$FAILED"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={**os.environ, "VALUE": value, "GITHUB_STEP_SUMMARY": "/dev/null"},
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_registry_and_target_uuid_checks_are_fail_closed(self):
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        self.assertIn('"$name" == "AZURE_SUBSCRIPTION_ID"', workflow_text)
+        self.assertIn("must be a nonzero Azure subscription UUID.", workflow_text)
+        self.assertIn("CNA_AZURE_SUBSCRIPTION_ID_DEV and CNA_AZURE_SUBSCRIPTION_ID_PROD must identify distinct", workflow_text)
+
+
+class TeardownDestructiveJobSubscriptionIsolationTests(unittest.TestCase):
+    JOBS = (
+        "delete-resource-group",
+        "cleanup-drift",
+        "purge-soft-deleted",
+        "destroy-backend",
+    )
+    GUARD_NAME = "Verify dev/prod subscription isolation before Azure login"
+
+    def test_destructive_jobs_guard_their_secret_before_login(self):
+        workflow = parsed_workflow("330-teardown.yml")
+        for job_name in self.JOBS:
+            with self.subTest(job=job_name):
+                steps = workflow["jobs"][job_name]["steps"]
+                checkouts = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("uses", "").startswith("actions/checkout@")
+                ]
+                self.assertEqual(len(checkouts), 1, job_name)
+                checkout_index, checkout = checkouts[0]
+                self.assertNotIn("if", checkout, job_name)
+
+                guards = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("name") == self.GUARD_NAME
+                ]
+                self.assertEqual(len(guards), 1, job_name)
+                guard_index, guard = guards[0]
+                self.assertNotIn("if", guard, job_name)
+                self.assertLess(checkout_index, guard_index, job_name)
+
+                logins = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("uses", "").startswith("azure/login@")
+                ]
+                self.assertEqual(len(logins), 1, job_name)
+                login_index, login = logins[0]
+                self.assertLess(guard_index, login_index, job_name)
+                self.assertEqual(
+                    guard["env"]["TARGET_SUBSCRIPTION_ID"],
+                    "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+                )
+                self.assertEqual(
+                    login["with"]["subscription-id"],
+                    guard["env"]["TARGET_SUBSCRIPTION_ID"],
+                )
+                self.assertEqual(
+                    guard["env"]["CNA_AZURE_SUBSCRIPTION_ID_DEV"],
+                    "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+                )
+                self.assertEqual(
+                    guard["env"]["CNA_AZURE_SUBSCRIPTION_ID_PROD"],
+                    "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+                )
+                self.assertIn("source scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertIn(
+                    'assert_distinct_azure_subscriptions \\\n'
+                    '  "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \\\n'
+                    '  "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"',
+                    guard["run"],
+                )
+                self.assertNotIn("bash scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertNotIn("${{ secrets.AZURE_SUBSCRIPTION_ID }}", guard["run"])
+
+
 if __name__ == "__main__":
     unittest.main()

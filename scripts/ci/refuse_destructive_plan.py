@@ -73,7 +73,7 @@ def _load_plan():
     return json.load(sys.stdin)
 
 
-def _missing_plan_keys(plan) -> list[str]:
+def _invalid_plan_keys(plan) -> list[str]:
     # Fail closed on anything that is not a Terraform plan document. Without
     # this the guard reports success on `{}`, `[]`, `null` or a JSON fragment:
     # `resource_changes` is absent, nothing is examined and the apply proceeds.
@@ -88,10 +88,29 @@ def _missing_plan_keys(plan) -> list[str]:
     #     `planned_values` is present in every plan, empty or not.
     #
     # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52).
-    return [
-        key for key in ("format_version", "planned_values")
-        if not isinstance(plan, dict) or key not in plan
-    ]
+    if not isinstance(plan, dict):
+        return ["format_version", "planned_values"]
+    invalid = []
+    if not isinstance(plan.get("format_version"), str) or not plan["format_version"]:
+        invalid.append("format_version")
+    if not isinstance(plan.get("planned_values"), dict):
+        invalid.append("planned_values")
+    if "resource_changes" in plan:
+        changes = plan["resource_changes"]
+        if not isinstance(changes, list) or any(
+            not isinstance(change, dict)
+            or not isinstance(change.get("address"), str)
+            or not change["address"]
+            or not isinstance(change.get("type"), str)
+            or not change["type"]
+            or not isinstance(change.get("change"), dict)
+            or not isinstance(change["change"].get("actions"), list)
+            or not change["change"]["actions"]
+            or not all(isinstance(action, str) and action for action in change["change"]["actions"])
+            for change in changes
+        ):
+            invalid.append("resource_changes")
+    return invalid
 
 
 def _offending_changes(plan, types: set[str], addresses: set[str]) -> list[tuple[str, str, str]]:
@@ -113,11 +132,11 @@ def main() -> int:
     types, addresses, label = targets
 
     plan = _load_plan()
-    missing = _missing_plan_keys(plan)
-    if missing:
+    invalid = _invalid_plan_keys(plan)
+    if invalid:
         print(
             f"::error::{label}: input is not a Terraform plan document "
-            f"(missing {', '.join('`' + key + '`' for key in missing)}). "
+            f"(missing or invalid {', '.join('`' + key + '`' for key in invalid)}). "
             "Refusing rather than reporting a pass on a plan that was never "
             "read — check that `terraform show -json` was given the plan file "
             "(without it, it prints the state instead).",

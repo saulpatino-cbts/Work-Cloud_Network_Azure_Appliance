@@ -82,6 +82,12 @@ jobs:
                 echo "| \`$name\` | $scope | ⚠️ Not set (optional) |" >> "$GITHUB_STEP_SUMMARY"
                 echo "::warning::Optional secret $name not set — needed for: $scope"
               fi
+            elif [[ "$name" == "AZURE_SUBSCRIPTION_ID" &&
+                    ( ! "$value" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ||
+                      "$value" == "00000000-0000-0000-0000-000000000000" ) ]]; then
+              echo "| \`$name\` | $scope | ❌ Invalid UUID |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Secret $name must be a nonzero Azure subscription UUID."
+              FAILED=1
             else
               case "$name" in
                 CNA_POSTGRES_ADMIN_PASSWORD|CNA_NEXTAUTH_SECRET|CNA_CREDENTIAL_ENCRYPTION_KEY)
@@ -132,6 +138,8 @@ jobs:
           CORE_REPO:                 ${{ vars.CORE_REPO }}
           CNA_ENTRA_CLIENT_ID:       ${{ vars.CNA_ENTRA_CLIENT_ID }}
           AZURE_SUBSCRIPTION_ID:         ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV:  ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
           APPLICATION_INSIGHTS_NAME: ${{ vars.APPLICATION_INSIGHTS_NAME }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -184,6 +192,18 @@ jobs:
             fi
           }
 
+          check_subscription_uuid() {
+            local name="$1"
+            local value="$2"
+            local uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+            local zero=00000000-0000-0000-0000-000000000000
+            if [[ -n "$value" && ( ! "$value" =~ $uuid || "$value" == "$zero" ) ]]; then
+              echo "| \`$name\` | \`$value\` | ❌ Invalid UUID |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Variable $name must be a nonzero Azure subscription UUID."
+              FAILED=1
+            fi
+          }
+
           # Core tfstate vars — must be set, must not be placeholders
           check_var "TFSTATE_RESOURCE_GROUP"  "$TFSTATE_RESOURCE_GROUP"
           check_var "TFSTATE_STORAGE_ACCOUNT" "$TFSTATE_STORAGE_ACCOUNT"
@@ -199,6 +219,18 @@ jobs:
           check_var "CORE_REPO"              "$CORE_REPO"
           check_var "CNA_ENTRA_CLIENT_ID"     "$CNA_ENTRA_CLIENT_ID"
           check_secret "AZURE_SUBSCRIPTION_ID" "$AZURE_SUBSCRIPTION_ID"
+          check_var "CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_DEV"
+          check_var "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+          check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_DEV"
+          check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
+          if [[ "$CNA_AZURE_SUBSCRIPTION_ID_DEV" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
+                "$CNA_AZURE_SUBSCRIPTION_ID_PROD" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
+                "${CNA_AZURE_SUBSCRIPTION_ID_DEV,,}" == "${CNA_AZURE_SUBSCRIPTION_ID_PROD,,}" ]]; then
+            echo "| Subscription registry | dev/prod | ❌ Must be distinct |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::CNA_AZURE_SUBSCRIPTION_ID_DEV and CNA_AZURE_SUBSCRIPTION_ID_PROD must identify distinct Azure subscriptions."
+            FAILED=1
+          fi
 
           # T-117: enforce exactly what 230 · Image Update enforces, so a
           # configuration that passes this preflight cannot fail there. Both
