@@ -46,6 +46,8 @@ import json
 import os
 import sys
 
+PLAN_FORMAT_VERSION = "1.2"
+
 
 def _protected_targets() -> tuple[set[str], set[str], str] | None:
     """Read the protected types and addresses, or print why and return None."""
@@ -78,7 +80,8 @@ def _invalid_plan_keys(plan) -> list[str]:
     # this the guard reports success on `{}`, `[]`, `null` or a JSON fragment:
     # `resource_changes` is absent, nothing is examined and the apply proceeds.
     #
-    #   * `format_version` rules out `{}`, `[]`, a scalar and a fragment.
+    #   * `format_version` must match the Terraform plan schema this guard
+    #     understands; unknown versions fail closed.
     #   * `planned_values` rules out a STATE document, which is what
     #     `terraform show -json` prints when the plan-file argument is left
     #     off; it has `format_version` but no `resource_changes`.
@@ -91,10 +94,13 @@ def _invalid_plan_keys(plan) -> list[str]:
     if not isinstance(plan, dict):
         return ["format_version", "planned_values"]
     invalid = []
-    if not isinstance(plan.get("format_version"), str) or not plan["format_version"]:
+    if plan.get("format_version") != PLAN_FORMAT_VERSION:
         invalid.append("format_version")
-    if not isinstance(plan.get("planned_values"), dict):
+    planned_values = plan.get("planned_values")
+    if not isinstance(planned_values, dict):
         invalid.append("planned_values")
+    elif not isinstance(planned_values.get("root_module"), dict):
+        invalid.append("planned_values.root_module")
     if "resource_changes" in plan:
         changes = plan["resource_changes"]
         if not isinstance(changes, list) or not all(_is_valid_change(change) for change in changes):

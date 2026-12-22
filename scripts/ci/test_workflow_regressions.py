@@ -6385,7 +6385,7 @@ TARGET_SUBSCRIPTION_ROUTES = {
 
 
 class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
-    LOGGED_IN = "44444444-4444-4444-8444-444444444444"
+    LOGGED_IN = "ABCDABCD-ABCD-4ABC-8ABC-ABCDEFABCDEF"
 
     def steps(self):
         found = []
@@ -6412,7 +6412,7 @@ class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
             'az() { case "$*" in *"--query id"*) echo "$STUB_SUB_ID" ;; '
             '*"--query name"*) echo stub-subscription ;; *) return 2 ;; esac; }\n'
         )
-        env = dict(os.environ, STUB_SUB_ID=self.LOGGED_IN, VAR_TARGET_SUBSCRIPTION_NAME="")
+        env = dict(os.environ, STUB_SUB_ID=self.LOGGED_IN.lower(), VAR_TARGET_SUBSCRIPTION_NAME="")
         return subprocess.run(
             [BASH, "-e", "-c", stub + body], capture_output=True, text=True, env=env, timeout=30
         )
@@ -6431,7 +6431,10 @@ class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(message, result.stdout + result.stderr)
             with self.subTest(route=label, expected="match"):
-                result = self.run_step(step, self.LOGGED_IN)
+                result = self.run_step(step, self.LOGGED_IN.lower())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with self.subTest(route=label, expected="uppercase GUID"):
+                result = self.run_step(step, self.LOGGED_IN.upper())
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

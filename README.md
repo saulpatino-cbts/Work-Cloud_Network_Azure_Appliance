@@ -630,8 +630,14 @@ when that account is in the subscription being installed, which the installer ch
 (`terraform init -migrate-state`) or the next `210` plan recreates everything. Both checks run
 before the installer creates the GitHub App or any Entra credential, so a refused run leaves
 nothing behind. A pre-#29 shared backend in the dev subscription cannot be adopted by prod, which
-now has its own subscription: use `Separate` and migrate. Install prod before a
-dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
+now has its own subscription: use `Separate` and migrate.
+Existing environment and repository backends must each specify all three values; partial
+configurations are refused rather than filled from another scope or defaults. Before reuse, the
+installer verifies a configured backend's storage account and container in the selected
+subscription and never suffixes an unverified account name. Unverifiable backend settings are
+refused. Choose `Separate` only after migrating the state if you intentionally want to replace
+that location. Install prod before
+a dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
 subscriptions (#29) each normally has its own state account. An install made before that may still
 resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and
 Shared Key is an **account-wide** setting: disabling it affects both. `000` therefore never disables it on the

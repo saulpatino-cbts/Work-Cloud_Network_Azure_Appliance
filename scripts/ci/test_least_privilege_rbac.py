@@ -743,6 +743,11 @@ $defaults = [ordered]@{
     TFSTATE_CONTAINER       = 'tfstate'
 }
 $peerRepo = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-dev-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnadevtfstate'; TFSTATE_CONTAINER = 'tfstate' }
+$partialRepoRefused = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+} catch { $partialRepoRefused = $_.Exception.Message -match 'repository has only some TFSTATE_' }
+if (-not $partialRepoRefused) { throw 'a partial repository backend was accepted' }
 # A pre-#29 dev-then-prod install keeps prod's state in that shared backend:
 # neither adopting it nor silently replacing it with an empty one is safe.
 $refused = $false
@@ -756,13 +761,70 @@ if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-dev-eus2-tfstate' -or $r.TFSTATE_STORA
 $ownRepo = @{ TFSTATE_RESOURCE_GROUP = 'RG-CNA-PROD-EUS2-TFSTATE'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' }
 $r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults
 if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstatex1' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "legacy same-environment backend was not kept: $($r | Out-String)" }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate' -or $r.TFSTATE_CONTAINER -ne 'tfstate') { throw "Separate did not select a new backend for a legacy repository-scoped location: $($r | Out-String)" }
 
-$envValues = @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' }
+$envValues = @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom'; TFSTATE_CONTAINER = 'state' }
 $r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults
-if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-custom' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcustom' -or $r.TFSTATE_CONTAINER -ne 'tfstate') { throw "environment values did not win: $($r | Out-String)" }
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-custom' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcustom' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "environment values did not win: $($r | Out-String)" }
+$r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not select a new environment default: $($r | Out-String)" }
+$partialEnvironment = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' | Out-Null
+} catch { $partialEnvironment = $_.Exception.Message -match 'only some TFSTATE_' }
+if (-not $partialEnvironment) { throw 'a partial environment backend was accepted without a migration choice' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not resolve a partial environment backend to defaults: $($r | Out-String)" }
 
 $r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{} -Defaults $defaults
 if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFSTATE_CONTAINER') { throw 'unexpected keys' }
+""",
+        )
+
+    def test_existing_environment_backend_is_verified_before_it_can_be_reused(self):
+        self.assert_powershell_passes(
+            ["Confirm-ExistingConfiguredTfstateBackend"],
+            r"""
+function Write-Ok { param([string]$Message) }
+$global:StorageRc = 0
+$global:ContainerRc = 0
+$global:ContainerResult = 'true'
+$global:Calls = @()
+function az {
+    $global:Calls += ,($args -join ' ')
+    if ($args -contains 'show') {
+        $global:LASTEXITCODE = $global:StorageRc
+        if ($global:StorageRc -eq 0) { return '/subscriptions/sub-id/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/account' }
+        return ''
+    }
+    if ($args -contains 'exists') {
+        $global:LASTEXITCODE = $global:ContainerRc
+        return $global:ContainerResult
+    }
+    throw "Unexpected Azure command: $args"
+}
+Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId 'sub-id' `
+    -ResourceGroupName rg -StorageAccountName account -ContainerName state
+if ($global:Calls.Count -ne 2) { throw 'Both existing backend resources must be verified.' }
+if (@($global:Calls | Where-Object { $_ -notmatch '--subscription sub-id' }).Count -ne 0) {
+    throw 'Backend verification did not pin the selected subscription.'
+}
+$global:StorageRc = 1
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope 'repository scope' -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'could not be verified in the selected subscription' }
+if (-not $refused) { throw 'An unverified storage account was accepted.' }
+$global:StorageRc = 0
+$global:ContainerResult = 'false'
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'container configured at environment' }
+if (-not $refused) { throw 'An unverified state container was accepted.' }
 """,
         )
 
@@ -772,18 +834,20 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
         # orphaned credentials behind (#153 review N1/N2).
         source = BOOTSTRAP.read_text(encoding="utf-8")
         early = source.index("$tfstateBackendSource = Get-TfstateBackendSource `")
+        verify_backend = source.index('if ($tfstateBackendSource -in @("environment", "repository", "adopted"))')
         adopt = source.index("if ($tfstateBackendSource -eq \"adopted\") {")
         app = source.index("$githubApp = New-GitHubAppViaManifest")
         workload_group = source.index('Write-Step "Ensuring workload resource group"')
         region = source.index('Write-Step "Choosing your Azure region"')
         self.assertLess(region, early, "the default backend name needs the region short code")
         self.assertLess(early, app)
+        self.assertLess(verify_backend, app)
         self.assertLess(adopt, app)
         self.assertLess(adopt, workload_group)
         self.assertIn(
-            "--resource-group $adoptedTfstateGroup --subscription $resolvedSubscriptionId",
-            source[adopt:adopt + 800],
-            "Adopt must prove the account is in the subscription being installed",
+            "Confirm-ExistingConfiguredTfstateBackend",
+            source[verify_backend:adopt],
+            "every existing backend must verify its account and container in the selected subscription",
         )
         self.assertIn("-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup", source)
 
@@ -807,9 +871,9 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
         )
         env_write = source.index("foreach ($tfstateName in (Get-TfstateVariableNames))")
         self.assertIn(
-            "$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -eq \"adopted\") {",
+            "$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -in @(\"adopted\", \"environment\", \"repository\")) {",
             source,
-            "an adopted account must keep its name; Get-AvailableStorageAccountName would rename it",
+            "an adopted or verified configured account must keep its name; Get-AvailableStorageAccountName would rename it",
         )
         self.assertIn("Get-SubscriptionSecretEnvironments", source[env_write - 1500:env_write])
         self.assertIn(

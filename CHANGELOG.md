@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Existing configured backends are validated before reuse.** The installer
+  now rejects incomplete repository or environment backend settings, confirms
+  the selected subscription contains the configured storage account and
+  container, and refuses to suffix or recreate an unverifiable backend.
+- **The destructive-plan guard validates Terraform plan shape and version.**
+  Only format `1.2` with a `planned_values.root_module` object is accepted;
+  unsupported or malformed documents fail closed.
+- **Subscription ID comparisons accept GUID letter-case differences** in the
+  target-subscription checks.
 - **Subscription-name checks follow environment credentials.** The installer
   sets the selected environment's name and disables the ambiguous repository
   fallback; repository-only preflight still checks the subscription ID.

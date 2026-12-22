@@ -33,13 +33,12 @@ param(
     # Entra-only unless the client owner approves an emergency local login.
     [switch]$ProvisionBreakGlassAdmin,
 
-    # Only needed when the repository already holds a TFSTATE_* backend that is
-    # not this environment's derived default and the environment has none of its
-    # own (#29): an install written before the backend was per environment, or a
-    # custom resource group. "Adopt" keeps that backend for this environment, so
-    # its existing state is used; "Separate" creates this environment's own
-    # default backend, which starts EMPTY unless the state is migrated first
-    # (terraform init -migrate-state). With neither, the installer refuses.
+    # Only needed when an existing repository backend is ambiguous, or when
+    # existing environment-scoped backend values should be replaced. "Adopt"
+    # keeps an eligible repository backend for this environment. "Separate"
+    # selects this environment's default backend, which starts EMPTY unless the
+    # state is migrated first (terraform init -migrate-state). Existing complete
+    # environment backends are otherwise verified and retained.
     [ValidateSet("Adopt", "Separate")]
     [string]$ExistingTfstateBackend = "",
 
@@ -1218,10 +1217,38 @@ function Get-TfstateBackendSource {
         [string]$ExistingBackendChoice = ""
     )
 
+    $backendVariableNames = @(Get-TfstateVariableNames)
+    $repositoryBackendValues = @(
+        $backendVariableNames | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$RepositoryValues[$_])
+        }
+    )
+    if ($repositoryBackendValues.Count -gt 0 -and $repositoryBackendValues.Count -ne $backendVariableNames.Count) {
+        throw ("The repository has only some TFSTATE_* values. Set all three repository fallback values, or remove " +
+            "the incomplete repository values before bootstrapping an environment.")
+    }
+
+    $environmentBackendValues = @(
+        $backendVariableNames | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues[$_])
+        }
+    )
+    if ($environmentBackendValues.Count -gt 0) {
+        if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+        if ($environmentBackendValues.Count -ne $backendVariableNames.Count) {
+            throw ("GitHub environment '$EnvironmentName' has only some TFSTATE_* values. " +
+                "Set all three backend values to keep the existing location, or use " +
+                "-ExistingTfstateBackend Separate after migrating its state.")
+        }
+        return "environment"
+    }
+
     $repositoryGroup = [string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"]
-    if (-not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])) { return "environment" }
     if ([string]::IsNullOrWhiteSpace($repositoryGroup)) { return "defaults" }
-    if ($repositoryGroup -ieq $DefaultResourceGroup) { return "repository" }
+    if ($repositoryGroup -ieq $DefaultResourceGroup) {
+        if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+        return "repository"
+    }
     if ($ExistingBackendChoice -eq "Adopt") { return "adopted" }
     if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
     throw ("GitHub environment '$EnvironmentName' has no TFSTATE_* variables of its own, and the repository-level " +
@@ -1259,6 +1286,41 @@ function Resolve-TfstateBackendValues {
         $resolved[$name] = if ([string]::IsNullOrWhiteSpace($value)) { ([string]$Defaults[$name]).Trim() } else { $value.Trim() }
     }
     return $resolved
+}
+
+function Confirm-ExistingConfiguredTfstateBackend {
+    param(
+        [string]$ConfigurationScope,
+        [string]$SubscriptionId,
+        [string]$ResourceGroupName,
+        [string]$StorageAccountName,
+        [string]$ContainerName
+    )
+
+    $storageId = & az storage account show `
+        --name $StorageAccountName `
+        --resource-group $ResourceGroupName `
+        --subscription $SubscriptionId `
+        --query id -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storageId)) {
+        throw ("The existing Terraform backend configured at $ConfigurationScope could not be verified in " +
+            "the selected subscription. Refusing to rename or recreate it; verify its location, or use " +
+            "-ExistingTfstateBackend Separate only after migrating its state (terraform init -migrate-state).")
+    }
+
+    $containerExists = & az storage container-rm exists `
+        --name $ContainerName `
+        --storage-account $StorageAccountName `
+        --resource-group $ResourceGroupName `
+        --subscription $SubscriptionId `
+        --query exists --output tsv
+    if ($LASTEXITCODE -ne 0 -or $containerExists -ne "true") {
+        throw ("The existing Terraform backend container configured at $ConfigurationScope could not be verified. " +
+            "Refusing to create or select a different location; verify its backend, or use " +
+            "-ExistingTfstateBackend Separate only after migrating its state (terraform init -migrate-state).")
+    }
+
+    Write-Ok "Verified the existing Terraform backend at ${ConfigurationScope}: $ResourceGroupName/$StorageAccountName/$ContainerName"
 }
 
 function Get-GitHubEnvironmentVariableNames {
@@ -2278,19 +2340,32 @@ if (-not $SkipAzureSetup) {
         -CurrentSubscriptionId $resolvedSubscriptionId `
         -ExistingVariables $existingVariables
 
-    # Adopt keeps the existing backend only when it really is in the
-    # subscription being installed: azurerm's backend and Confirm-TfstateBackendResources
-    # both resolve it there, so an account left in the PEER's subscription
-    # would be recreated empty under a new name (#29).
+    # Existing configured backends are authoritative only when the complete
+    # location is present and the account/container are visible in the selected
+    # subscription. Otherwise fail before creating identities or resources; do
+    # not silently select a new account for existing state.
+    if ($tfstateBackendSource -in @("environment", "repository", "adopted")) {
+        $existingBackendValues = if ($tfstateBackendSource -eq "environment") {
+            $selectedEnvironmentVariables
+        } else {
+            $existingVariables
+        }
+        $backendConfigurationScope = if ($tfstateBackendSource -eq "environment") {
+            "environment '$Environment'"
+        } else {
+            "repository scope"
+        }
+        Confirm-ExistingConfiguredTfstateBackend `
+            -ConfigurationScope $backendConfigurationScope `
+            -SubscriptionId $resolvedSubscriptionId `
+            -ResourceGroupName ([string]$existingBackendValues["TFSTATE_RESOURCE_GROUP"]) `
+            -StorageAccountName ([string]$existingBackendValues["TFSTATE_STORAGE_ACCOUNT"]) `
+            -ContainerName ([string]$existingBackendValues["TFSTATE_CONTAINER"])
+    }
+
     if ($tfstateBackendSource -eq "adopted") {
         $adoptedTfstateGroup = [string]$existingVariables["TFSTATE_RESOURCE_GROUP"]
         $adoptedTfstateAccount = [string]$existingVariables["TFSTATE_STORAGE_ACCOUNT"]
-        $adoptedTfstateId = & az storage account show --name $adoptedTfstateAccount --resource-group $adoptedTfstateGroup --subscription $resolvedSubscriptionId --query id -o tsv 2>$null
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($adoptedTfstateId)) {
-            throw ("-ExistingTfstateBackend Adopt: storage account '$adoptedTfstateAccount' in '$adoptedTfstateGroup' is not in subscription " +
-                "$resolvedSubscriptionId. A backend in another subscription cannot be adopted; use -ExistingTfstateBackend Separate " +
-                "and migrate this environment's state into the new backend (terraform init -migrate-state) before the next 210.")
-        }
         Write-Ok "Adopting the existing Terraform state backend $adoptedTfstateGroup/$adoptedTfstateAccount"
     }
 } elseif ($tfstateBackendSource -eq "adopted") {
@@ -2733,7 +2808,7 @@ if ([string]::IsNullOrWhiteSpace($bootstrapWorkloadResourceGroup)) {
 }
 $bootstrapTfstateResourceGroup = [string]$variableValues["TFSTATE_RESOURCE_GROUP"]
 $bootstrapTfstateContainer = [string]$variableValues["TFSTATE_CONTAINER"]
-$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -eq "adopted") {
+$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -in @("adopted", "environment", "repository")) {
     # Never rename an adopted account: a "taken" name is the account itself.
     [string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]
 } else {

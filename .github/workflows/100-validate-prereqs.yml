@@ -373,7 +373,7 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "| Expected subscription ID | \`$EXPECTED_SUB_ID\` | ❌ Mismatch |" >> "$GITHUB_STEP_SUMMARY"
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1

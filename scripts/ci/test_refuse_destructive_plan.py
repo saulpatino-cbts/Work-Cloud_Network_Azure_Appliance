@@ -331,6 +331,30 @@ class DestructivePlanTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(field, result.stderr)
 
+    def test_unknown_plan_format_versions_are_refused(self):
+        for version in ("not-a-terraform-plan", "1.3", "2.0"):
+            with self.subTest(version=version):
+                result = self.run_guard_on({**PLAN_MARKERS, "format_version": version})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("format_version", result.stderr)
+
+    def test_planned_values_requires_a_root_module_object(self):
+        documents = [
+            {**PLAN_MARKERS, "planned_values": {}},
+            *(
+                {
+                    **PLAN_MARKERS,
+                    "planned_values": {"root_module": root_module},
+                }
+                for root_module in (None, [], "", 1)
+            ),
+        ]
+        for document in documents:
+            with self.subTest(document=document):
+                result = self.run_guard_on(document)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("planned_values.root_module", result.stderr)
+
     def test_malformed_resource_changes_are_refused(self):
         valid = {"address": "resource.example", "type": "resource", "change": {"actions": ["no-op"]}}
         for change in (
