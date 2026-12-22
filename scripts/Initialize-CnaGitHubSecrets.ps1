@@ -677,11 +677,17 @@ function Set-GitHubVariable {
     param(
         [string]$Name,
         [string]$Value,
-        [string]$RepoName
+        [string]$RepoName,
+        [string]$EnvironmentName = ""
     )
     if ($null -eq $Value) { return $false }
-    if ($PSCmdlet.ShouldProcess($RepoName, "set GitHub variable $Name")) {
-        Invoke-Gh -Arguments @("variable", "set", $Name, "--repo", $RepoName, "--body", $Value)
+    $target = if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { $RepoName } else { "$RepoName environment $EnvironmentName" }
+    if ($PSCmdlet.ShouldProcess($target, "set GitHub variable $Name")) {
+        $arguments = @("variable", "set", $Name, "--repo", $RepoName, "--body", $Value)
+        if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            $arguments += @("--env", $EnvironmentName)
+        }
+        Invoke-Gh -Arguments $arguments
     }
     return $true
 }
@@ -2483,7 +2489,7 @@ $variableDefaults = [ordered]@{
     TFSTATE_RESOURCE_GROUP         = "rg-cna-$Environment-$BootstrapRegionShort-tfstate"
     TFSTATE_STORAGE_ACCOUNT        = $defaultTfstateStorage
     TFSTATE_CONTAINER              = "tfstate"
-    AZURE_TARGET_SUBSCRIPTION_NAME = $(if ([string]::IsNullOrWhiteSpace($resolvedSubscriptionName)) { "none" } else { $resolvedSubscriptionName })
+    AZURE_TARGET_SUBSCRIPTION_NAME = "none"
     CNA_ENTRA_CLIENT_ID            = $appId
     CNA_NEXTAUTH_URL               = $nextAuthUrlForRedirect
     CNA_AI_ENGINE_DEFAULT          = "azure-openai"
@@ -2514,6 +2520,11 @@ foreach ($entry in $variableDefaults.GetEnumerator()) {
     $existingValue = if ($exists) { [string]$existingVariables[$entry.Key] } else { "" }
     $variableValues[$entry.Key] = Get-DesiredTextValue -Name $entry.Key -ExistingValue $existingValue -DefaultValue ([string]$entry.Value)
 }
+
+# A repository-level name cannot identify which environment it was set for.
+# Disable that optional check there; each selected environment gets its own
+# resolved name below, while the repository-level subscription ID remains checked.
+$variableValues["AZURE_TARGET_SUBSCRIPTION_NAME"] = "none"
 
 # CNA_ENTRA_CLIENT_ID is exempt from the keep-existing convention above: this
 # script just resolved (or created) the NextAuth app registration by display
@@ -2634,6 +2645,19 @@ foreach ($entry in $variableValues.GetEnumerator()) {
     if (Set-GitHubVariable -Name $entry.Key -Value $entry.Value -RepoName $Repo) {
         $setVariableCount++
         Write-Ok "Set variable: $($entry.Key) = $($entry.Value)"
+    }
+}
+
+$environmentSubscriptionName = if ([string]::IsNullOrWhiteSpace($resolvedSubscriptionName)) { "none" } else { $resolvedSubscriptionName.Trim() }
+foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
+    -EnvironmentName $Environment `
+    -SubscriptionId $resolvedSubscriptionId)) {
+    if (Set-GitHubVariable -Name "AZURE_TARGET_SUBSCRIPTION_NAME" `
+        -Value $environmentSubscriptionName `
+        -RepoName $Repo `
+        -EnvironmentName $subscriptionSecret.EnvironmentName) {
+        $setVariableCount++
+        Write-Ok "Set env variable: AZURE_TARGET_SUBSCRIPTION_NAME (env:$($subscriptionSecret.EnvironmentName))"
     }
 }
 

@@ -696,6 +696,40 @@ class BootstrapSubscriptionRegistryTests(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertIn(required, source)
 
+    def test_subscription_name_is_scoped_and_repository_fallback_disabled(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertIn('$variableValues["AZURE_TARGET_SUBSCRIPTION_NAME"] = "none"', source)
+        name_write = source.index('Set-GitHubVariable -Name "AZURE_TARGET_SUBSCRIPTION_NAME"')
+        self.assertIn(
+            "Get-SubscriptionSecretEnvironments",
+            source[name_write - 200:name_write],
+        )
+        self.assertIn(
+            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+            source[name_write:name_write + 300],
+        )
+        self.assert_powershell_passes(
+            ["Set-GitHubVariable", "Get-SubscriptionSecretEnvironments"],
+            r"""
+$global:Calls = @()
+function Invoke-Gh { param([string[]]$Arguments) $global:Calls += ,$Arguments }
+foreach ($envName in @('dev', 'prod')) {
+    foreach ($target in (Get-SubscriptionSecretEnvironments -EnvironmentName $envName -SubscriptionId '33333333-3333-4333-8333-333333333333')) {
+        Set-GitHubVariable -Name 'AZURE_TARGET_SUBSCRIPTION_NAME' -Value $envName -RepoName 'owner/repo' -EnvironmentName $target.EnvironmentName | Out-Null
+    }
+}
+if ($global:Calls.Count -ne 3) { throw 'Unexpected environment variable writes.' }
+if (($global:Calls | ForEach-Object { $_[-1] }) -join ',' -ne 'dev,prod,hub') {
+    throw 'Environment variable writes did not follow subscription secret scopes.'
+}
+if (@($global:Calls | Where-Object { $_ -notcontains '--env' }).Count -ne 0) {
+    throw 'Environment name was written at repository scope.'
+}
+Set-GitHubVariable -Name 'EXAMPLE' -Value 'value' -RepoName 'owner/repo' | Out-Null
+if ($global:Calls[-1] -contains '--env') { throw 'Repository variable changed scope.' }
+""",
+        )
+
     def test_environment_variable_listing_fails_on_command_error(self):
         self.assert_powershell_passes(
             ["Get-GitHubEnvironmentVariableNames"],

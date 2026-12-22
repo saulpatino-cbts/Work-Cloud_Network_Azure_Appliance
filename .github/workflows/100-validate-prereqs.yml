@@ -347,6 +347,7 @@ jobs:
           # Passed through `env:` rather than interpolated into the script body, which is
           # this repository's pattern in 210-deploy for the same values.
           REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+          TARGET_SUBSCRIPTION_NAME: ${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}
           SHARED_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_SHARED_PRINCIPAL_OBJECT_ID }}
           DEV_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_DEV_PRINCIPAL_OBJECT_ID }}
           PROD_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_PROD_PRINCIPAL_OBJECT_ID }}
@@ -370,7 +371,7 @@ jobs:
           echo "| Tenant ID | \`$TENANT_ID\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
 
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
-          EXPECTED_SUB_NAME="${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}"
+          EXPECTED_SUB_NAME="$TARGET_SUBSCRIPTION_NAME"
 
           if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
             echo "| Expected subscription ID | \`$EXPECTED_SUB_ID\` | ❌ Mismatch |" >> "$GITHUB_STEP_SUMMARY"

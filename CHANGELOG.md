@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Subscription-name checks follow environment credentials.** The installer
+  sets the selected environment's name and disables the ambiguous repository
+  fallback; repository-only preflight still checks the subscription ID.
 - **Installer custom roles are subscription-qualified.** New role definitions
   have distinct names per subscription; existing role assignments are retained.
 - **`000` verifies subscription isolation in each cutover job.** The peer proof

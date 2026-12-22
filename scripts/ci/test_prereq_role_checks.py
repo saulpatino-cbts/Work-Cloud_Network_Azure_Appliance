@@ -257,6 +257,18 @@ def granted_roles(statements, display_name_fragment, scope_variable):
 
 
 class PrereqRoleCheckTests(unittest.TestCase):
+    def test_subscription_name_is_passed_as_data_not_shell_source(self):
+        text = PREREQS.read_text(encoding="utf-8")
+        self.assertIn(
+            "TARGET_SUBSCRIPTION_NAME: ${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}",
+            text,
+        )
+        self.assertIn('EXPECTED_SUB_NAME="$TARGET_SUBSCRIPTION_NAME"', text)
+        self.assertNotIn(
+            'EXPECTED_SUB_NAME="${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}"',
+            text,
+        )
+
     @classmethod
     def setUpClass(cls):
         assert PREREQS.is_file(), PREREQS
