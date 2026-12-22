@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (README "Terraform state
   backend"). Re-run the bootstrap per environment to apply it. Azure-only: no
   sibling mirror.
+- **The approval-gate golden vectors are checked as a shared file
+  ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
+  mirroring [AWS #203](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/203)).**
+  `scripts/ci/plan_fingerprint_vectors.json` is now the fourteenth entry in
+  `sibling_shared_files.py`. Both appliances retain the same first twenty
+  vectors and add cases that catch ignoring deposed-object ordering and
+  checking only the first folded name for a sentinel collision. The vector
+  tests compare digests without their presentation dashes. The fingerprint
+  algorithm and workflow steps are unchanged.
 - **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,
   and refuses locked resource groups
   ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**

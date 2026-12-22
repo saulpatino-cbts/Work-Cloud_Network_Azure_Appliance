@@ -1,6 +1,6 @@
 """The files this appliance keeps byte-identical with the AWS appliance.
 
-AZURE #124, mirroring AWS #159. Thirteen files in this repository are copies,
+AZURE #124, mirroring AWS #159. Fourteen files in this repository are copies,
 not originals: the same bytes live at the same path in
 <https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance>, and a
 change to one copy that does not land in the other is a silent divergence.
@@ -10,7 +10,7 @@ has guarded that one marker since AZURE #96
 (`test_workflow_regressions.py::test_the_shared_resolver_still_carries_its_byte_identity_marker`)
 and the sibling has guarded its copy since AWS #159 -- but a marker guard
 proves only that the sentence is still there, never that the bytes still
-match, and the other twelve files carry no statement at all.
+match, and the other thirteen files carry no statement at all.
 
 WHAT THIS CATCHES, AND WHAT IT CANNOT
 -------------------------------------
@@ -177,7 +177,11 @@ SHARED_WITH_SIBLING = {
     ),
     "scripts/ci/evaluate_deployment_evidence.py": (
         "9d49-1e36-d9b3-e5dc-1974-6168-3fa9-6940-aba8-a16b-b072-2a82-678b-8aae-1f81-1ee4",
-        "Shared verbatim: the sibling's copy keeps this file's AZURE_MONITOR_HEALTH_THRESHOLD key.",
+        "Cloud-neutral by construction: it reads AZURE_MONITOR_HEALTH_THRESHOLD here.",
+    ),
+    "scripts/ci/plan_fingerprint_vectors.json": (
+        "f8ba-f0c3-b8d3-16d3-07c8-0e44-64a2-376e-84b2-1eae-3527-b7f5-b2f6-04cd-d277-89f2",
+        "Approval-gate golden vectors: both plan_fingerprint.py copies must produce them (AWS #171, AZURE #132).",
     ),
     "scripts/ci/resolve_rollback_target.py": (
         "d42d-d9a0-cff6-1932-2d9b-52ac-5e8a-650f-1a9f-f42f-2733-4a55-11ff-aa44-d739-51a4",
@@ -192,7 +196,7 @@ SHARED_WITH_SIBLING = {
         "The test of the shared documentation-model guard below.",
     ),
     "scripts/ci/test_verify_image_signature.sh": (
-        "4342-14e4-bdf8-78e2-7fcd-e101-a1b4-7331-6ae3-4767-e884-835b-391a-dfb4-8ab1-a4ca",
+        "ad24-a3d4-430c-8d57-18fb-1a92-c5c8-8a20-a12e-e5ae-9615-76d1-19ce-8e70-4248-f75f",
         "CHANGELOG (T-114): the verifier and its test script are byte-identical.",
     ),
     "scripts/ci/update_apply_evidence.py": (
@@ -204,7 +208,7 @@ SHARED_WITH_SIBLING = {
         "230-image-update calls it 'one shared guard'; three workflows inherit it.",
     ),
     "scripts/ci/verify_image_signature.sh": (
-        "e700-c5cb-0107-b5bc-239f-b3c8-c799-c81f-5bd0-6d39-0a51-18e5-8a44-5179-55d2-ddae",
+        "1e60-5963-4027-afd5-9880-a5a8-c3e4-d8ba-0e87-f0c8-8d6c-4a98-6194-14ce-4c99-f04c",
         "Its own header: shared across both appliances -- keep byte-identical.",
     ),
     "scripts/validate_documentation_model.py": (
@@ -226,7 +230,7 @@ SHARED_WITH_SIBLING = {
 #: both be byte-identical with the sibling, which they must not be: they carry
 #: this cloud's login, backend and redeploy command.
 #:
-#: The other twelve shared files have no self-declaration and cannot grow one.
+#: The other thirteen shared files have no self-declaration and cannot grow one.
 #: Adding a marker line to this copy alone would break the very byte-identity
 #: the marker announces; adding it to both at once is a paired edit that moves
 #: both digests, which is a change for its own pull request, not this one.
