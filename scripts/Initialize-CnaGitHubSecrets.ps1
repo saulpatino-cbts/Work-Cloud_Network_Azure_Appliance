@@ -33,12 +33,13 @@ param(
     # Entra-only unless the client owner approves an emergency local login.
     [switch]$ProvisionBreakGlassAdmin,
 
-    # Only needed when an existing repository backend is ambiguous, or when
-    # existing environment-scoped backend values should be replaced. "Adopt"
-    # keeps an eligible repository backend for this environment. "Separate"
-    # selects this environment's default backend, which starts EMPTY unless the
-    # state is migrated first (terraform init -migrate-state). Existing complete
-    # environment backends are otherwise verified and retained.
+    # Only needed when this environment has no TFSTATE_* values of its own and
+    # the repository backend is not its derived default (ambiguous). "Adopt"
+    # keeps that repository backend if it is in the subscription being
+    # installed. "Separate" creates this environment's default backend, which
+    # starts EMPTY: migrate the state into it (terraform init -migrate-state)
+    # after this run and before the next 210. An environment's own backend is
+    # always verified and kept; Separate refuses to replace it.
     [ValidateSet("Adopt", "Separate")]
     [string]$ExistingTfstateBackend = "",
 
