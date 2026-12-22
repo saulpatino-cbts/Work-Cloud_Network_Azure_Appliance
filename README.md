@@ -630,7 +630,9 @@ for a dev run, `dev` for a prod run), so that environment's own `TFSTATE_*` vari
 them. If the peer environment keeps its state in a different account (or resolves none), it is
 cleared without an Azure call. If it shares the account, it must resolve `TFSTATE_USE_AZUREAD_AUTH`
 to `true` and its identity must pass the same Entra ID round trip on its container, or Shared Key
-is left enabled. Before step 4, set the variable to `true` at repository level (or in **every**
+is left enabled. Before each Azure login, the peer proof (when it shares the account) and cutover
+check their own environment's subscription secret against the distinct dev/prod subscription
+registry. Before step 4, set the variable to `true` at repository level (or in **every**
 environment that shares the account, `hub` included), and confirm every sharing environment's
 identity holds the grant — `Initialize-CnaGitHubSecrets.ps1` grants only the environment named by
 its `-Environment`, so step 0 is one run per environment. The grant check counts only direct (not

@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`000` verifies subscription isolation in each cutover job.** The peer proof
+  and cutover now validate their own environment's subscription secret against
+  the distinct dev/prod registry before signing in; a non-sharing peer still
+  clears without a login or peer subscription secret.
 - **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,
   and refuses locked resource groups
   ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**

@@ -855,5 +855,89 @@ if ($prod.Count -ne 2 -or ($prod.EnvironmentName -join ',') -ne 'prod,hub' -or
         )
 
 
+class BootstrapJsonArrayCompatibilityTests(unittest.TestCase):
+    def assert_powershell_passes(self, function_names, assertions):
+        result = run_bootstrap_powershell_functions(function_names, assertions)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_strict_array_functions_do_not_use_ps51_incompatible_noenumerate(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertNotIn("ConvertFrom-Json -NoEnumerate", source)
+
+    def test_repository_variable_listing_handles_empty_singleton_and_multiple_arrays(self):
+        self.assert_powershell_passes(
+            ["Get-ExistingGitHubVariableValues"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[]'
+$empty = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($empty.Count -ne 0) { throw 'Empty repository variable array was not handled.' }
+$global:Json = '[{"name":"ONE","value":"single"}]'
+$single = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($single.Count -ne 1 -or $single['ONE'] -ne 'single') { throw 'Singleton repository variable array was not handled.' }
+$global:Json = '[{"name":"ONE","value":"one"},{"name":"TWO","value":"two"}]'
+$multiple = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($multiple.Count -ne 2 -or $multiple['ONE'] -ne 'one' -or $multiple['TWO'] -ne 'two') {
+    throw 'Multiple repository variable array was not handled.'
+}
+$global:Json = '[null]'
+try {
+    Get-ExistingGitHubVariableValues -RepoName 'owner/repo' | Out-Null
+    throw 'Null repository variable entry was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed entry') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_handles_empty_singleton_and_multiple_arrays(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[]'
+$empty = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($empty.Count -ne 0) { throw 'Empty environment variable array was not handled.' }
+$global:Json = '[{"name":"ONE"}]'
+$single = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($single.Count -ne 1 -or $single[0] -ne 'ONE') { throw 'Singleton environment variable array was not handled.' }
+$global:Json = '[{"name":"ONE"},{"name":"TWO"}]'
+$multiple = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($multiple.Count -ne 2 -or ($multiple -join ',') -ne 'ONE,TWO') { throw 'Multiple environment variable array was not handled.' }
+$global:Json = '[null]'
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Null environment variable entry was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed entry') { throw }
+}
+""",
+        )
+
+    def test_environment_listing_handles_singleton_and_multiple_pages_and_rejects_null(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironments"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[{"environments":[{"name":"dev"}]}]'
+$single = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if ($single.Count -ne 1 -or $single[0] -ne 'dev') { throw 'Singleton environment page was not handled.' }
+$global:Json = '[{"environments":[{"name":"dev"}]},{"environments":[{"name":"prod"},{"name":"hub"}]}]'
+$multiple = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if ($multiple.Count -ne 3 -or ($multiple -join ',') -ne 'dev,hub,prod') { throw 'Multiple environment pages were not handled.' }
+$global:Json = '[null]'
+try {
+    Get-GitHubEnvironments -RepoName 'owner/repo' | Out-Null
+    throw 'Null environment page was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed page') { throw }
+}
+""",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

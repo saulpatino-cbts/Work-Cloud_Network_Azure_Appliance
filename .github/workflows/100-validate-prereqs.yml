@@ -350,6 +350,8 @@ jobs:
           SHARED_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_SHARED_PRINCIPAL_OBJECT_ID }}
           DEV_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_DEV_PRINCIPAL_OBJECT_ID }}
           PROD_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_PROD_PRINCIPAL_OBJECT_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Azure Access Check" >> "$GITHUB_STEP_SUMMARY"
@@ -431,13 +433,20 @@ jobs:
               echo "::warning::$label was not checked: the bootstrap has not published this principal's object id yet. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 to publish it and enable this check. This is not a finding about the installation."
               return 0
             fi
-            local found
-            found=$(az role assignment list \
+            local found subscription_id="${scope#/subscriptions/}"
+            subscription_id="${subscription_id%%/*}"
+            if ! found=$(az role assignment list \
+              --subscription "$subscription_id" \
               --assignee-object-id "$object_id" \
               --role "$role" \
               --scope "$scope" \
               --fill-principal-name false \
-              --query "[0].roleDefinitionName" -o tsv 2>/dev/null || echo "")
+              --query "[0].roleDefinitionName" -o tsv); then
+              echo "| $label | ❌ Query failed | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$label: Azure role assignment lookup failed at $scope. See the Azure CLI error above; ensure the shared identity has Microsoft.Authorization/roleAssignments/read at this subscription."
+              ACCESS_FAILED=1
+              return 0
+            fi
             if [[ -n "$found" ]]; then
               echo "| $label | Assigned | ✅ |" >> "$GITHUB_STEP_SUMMARY"
               return 0
@@ -468,7 +477,10 @@ jobs:
           # Access Administrator: without it Terraform cannot create the role
           # assignments its managed identities need and 210 apply fails with
           # AuthorizationFailed. Fatal when the object id is published, because
-          # a published id means that environment was bootstrapped.
+          # a published id means that environment was bootstrapped. Dev and prod
+          # are separate subscriptions, so each lookup must use the repository's
+          # registered subscription for that environment, not the login's current
+          # subscription.
           if [[ -z "$REGION_SHORT" || "$REGION_SHORT" == "none" ]]; then
             echo "| Deploy identity · workload RG roles | ⚠️ AZURE_REGION_SHORT unset | |" >> "$GITHUB_STEP_SUMMARY"
             echo "::warning::AZURE_REGION_SHORT is not set, so the workload resource group names cannot be derived and the deploy identities' resource-group roles were not checked."
@@ -477,12 +489,14 @@ jobs:
               # rg-cna-<env>-<region short> is how 000, 210, 220, 330, 350, 360 and
               # the bootstrap all name it; scripts/ci/test_prereq_role_checks.py
               # asserts this prefix still matches the bootstrap's.
-              WORKLOAD_SCOPE="/subscriptions/$SUB_ID/resourceGroups/rg-cna-${ENV_NAME}-${REGION_SHORT}"
               if [[ "$ENV_NAME" == "prod" ]]; then
                 ENV_OBJECT_ID="$PROD_PRINCIPAL_OBJECT_ID"
+                ENV_SUBSCRIPTION_ID="$CNA_AZURE_SUBSCRIPTION_ID_PROD"
               else
                 ENV_OBJECT_ID="$DEV_PRINCIPAL_OBJECT_ID"
+                ENV_SUBSCRIPTION_ID="$CNA_AZURE_SUBSCRIPTION_ID_DEV"
               fi
+              WORKLOAD_SCOPE="/subscriptions/$ENV_SUBSCRIPTION_ID/resourceGroups/rg-cna-${ENV_NAME}-${REGION_SHORT}"
               check_role_assignment \
                 "Deploy identity ($ENV_NAME) · Role Based Access Control Administrator (workload RG)" \
                 "$ENV_OBJECT_ID" \

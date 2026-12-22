@@ -1078,13 +1078,17 @@ function Get-ExistingGitHubVariableValues {
         throw "Repository variable listing for '$RepoName' returned an empty response."
     }
     try {
-        $items = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
     } catch {
         throw "Repository variable listing for '$RepoName' returned malformed JSON."
     }
-    if ($null -eq $items -or $items -isnot [array]) {
+    if (-not $text.TrimStart().StartsWith("[")) {
         throw "Repository variable listing for '$RepoName' did not return a JSON array."
     }
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "Repository variable listing for '$RepoName' contained a malformed entry."
+    } else { @($parsed) }
     foreach ($item in $items) {
         if ([string]::IsNullOrWhiteSpace([string]$item.name) -or $null -eq $item.value) {
             throw "Repository variable listing for '$RepoName' contained a malformed entry."
@@ -1114,11 +1118,18 @@ function Get-GitHubEnvironments {
         throw "GitHub environment listing for '$RepoName' returned an empty response."
     }
     try {
-        $pages = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
     } catch {
         throw "GitHub environment listing for '$RepoName' returned malformed JSON."
     }
-    if ($null -eq $pages -or $pages -isnot [array] -or $pages.Count -eq 0) {
+    if (-not $text.TrimStart().StartsWith("[")) {
+        throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
+    }
+    $pages = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "GitHub environment listing for '$RepoName' contained a malformed page."
+    } else { @($parsed) }
+    if ($pages.Count -eq 0) {
         throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
     }
 
@@ -1148,13 +1159,17 @@ function Get-GitHubEnvironmentVariableNames {
         throw "Variable listing for GitHub environment '$EnvironmentName' returned an empty response."
     }
     try {
-        $items = ($json -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
     } catch {
         throw "Variable listing for GitHub environment '$EnvironmentName' returned malformed JSON."
     }
-    if ($null -eq $items -or $items -isnot [array]) {
+    if (-not $text.TrimStart().StartsWith("[")) {
         throw "Variable listing for GitHub environment '$EnvironmentName' did not return a JSON array."
     }
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+    } else { @($parsed) }
 
     $names = @()
     foreach ($item in $items) {

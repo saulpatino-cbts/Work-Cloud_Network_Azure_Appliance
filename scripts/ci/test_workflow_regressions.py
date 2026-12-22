@@ -5890,6 +5890,95 @@ class PeerEnvironmentProofTests(unittest.TestCase):
         self.assertIn('TFSTATE_CONTAINER="$PEER_TFSTATE_CONTAINER"', steps[probe]["run"])
 
 
+class BootstrapCutoverSubscriptionIsolationTests(unittest.TestCase):
+    DEV = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    PROD = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    GUARD = "Verify dev/prod subscription isolation before Azure login"
+
+    def test_each_job_checks_its_own_environment_before_login(self):
+        jobs = _bootstrap_jobs()
+        for name, environment, next_step in (
+            ("prove_peer_environment", "${{ inputs.environment == 'prod' && 'dev' || 'prod' }}",
+             "Decide whether the peer environment shares the state account"),
+            ("cutover", "${{ inputs.environment }}", "Refuse proofs from an earlier run attempt"),
+        ):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                guards = [(i, s) for i, s in enumerate(steps) if s.get("name") == self.GUARD]
+                self.assertEqual(len(guards), 1)
+                index, guard = guards[0]
+                checkout = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@"), "checkout")
+                login = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("azure/login@"), "login")
+                following = _step_index(steps, lambda s: s.get("name") == next_step, next_step)
+                self.assertNotIn("if", steps[checkout])
+                self.assertLess(checkout, index)
+                self.assertLess(index, login)
+                self.assertEqual(guard["env"], {
+                    "ENVIRONMENT": environment,
+                    "TARGET_SUBSCRIPTION_ID": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+                    "CNA_AZURE_SUBSCRIPTION_ID_DEV": "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+                    "CNA_AZURE_SUBSCRIPTION_ID_PROD": "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+                })
+                self.assertEqual(steps[login]["with"]["subscription-id"], guard["env"]["TARGET_SUBSCRIPTION_ID"])
+                self.assertIn("source scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertIn(
+                    'assert_distinct_azure_subscriptions \\\n'
+                    '  "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \\\n'
+                    '  "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"',
+                    guard["run"],
+                )
+                if name == "prove_peer_environment":
+                    self.assertLess(following, index)
+                    self.assertEqual(_expr(guard["if"]), "${{steps.share.outputs.shares=='true'}}")
+                    self.assertEqual(_expr(guard["if"]), _expr(steps[login]["if"]))
+                    cleared = _step_index(steps, lambda s: s.get("id") == "cleared", "cleared")
+                    self.assertLess(index, cleared)
+                    self.assertNotIn("if", steps[cleared])
+                else:
+                    self.assertNotIn("if", guard)
+                    self.assertLess(index, following)
+
+    def test_peer_share_decision_selects_guard_and_login_only_for_sharing_peer(self):
+        require_bash(self)
+        steps = _bootstrap_jobs()["prove_peer_environment"]["steps"]
+        share = next(s for s in steps if s.get("id") == "share")
+        for account, expected in (("", "false"), ("otheraccount", "false"), ("targetaccount", "true")):
+            with self.subTest(account=account):
+                result = subprocess.run(
+                    [BASH, "-e", "-c", share["run"]],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "GITHUB_WORKSPACE": str(ROOT), "GITHUB_OUTPUT": "/dev/stdout",
+                         "PEER_ENVIRONMENT": "hub", "TARGET_STORAGE_ACCOUNT": "targetaccount",
+                         "PEER_TFSTATE_STORAGE_ACCOUNT": account, "PEER_TFSTATE_CONTAINER": "tfstate",
+                         "TFSTATE_USE_AZUREAD_AUTH": "true"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"shares={expected}", result.stdout)
+
+    def test_guards_fail_closed_for_invalid_registries_and_wrong_targets(self):
+        require_bash(self)
+        for name in ("prove_peer_environment", "cutover"):
+            guard = next(s for s in _bootstrap_jobs()[name]["steps"] if s.get("name") == self.GUARD)
+            for environment, target, dev, prod, success in (
+                ("dev", self.DEV, self.DEV, self.PROD, True),
+                ("prod", self.PROD.upper(), self.DEV, self.PROD, True),
+                ("dev", self.PROD, self.DEV, self.PROD, False),
+                ("prod", self.DEV, self.DEV, self.PROD, False),
+                ("prod", self.PROD, "", self.PROD, False),
+                ("dev", self.DEV, self.DEV, self.DEV, False),
+                ("dev", self.DEV, self.DEV, self.DEV.upper(), False),
+                ("dev", "00000000-0000-0000-0000-000000000000", self.DEV, self.PROD, False),
+            ):
+                with self.subTest(job=name, environment=environment, target=target, dev=dev, prod=prod):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", guard["run"]],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "ENVIRONMENT": environment, "TARGET_SUBSCRIPTION_ID": target,
+                             "CNA_AZURE_SUBSCRIPTION_ID_DEV": dev, "CNA_AZURE_SUBSCRIPTION_ID_PROD": prod},
+                    )
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+
 class StateConsumersQuietTests(unittest.TestCase):
     """The cutover refuses while another state-consuming run is active."""
 
