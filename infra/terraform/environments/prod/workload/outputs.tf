@@ -144,3 +144,8 @@ output "local_admin_password" {
   value       = var.local_admin_password
   sensitive   = true
 }
+
+output "foundry_residency" {
+  description = "Residency evidence for Terraform-managed Foundry resources; null in BYO mode."
+  value       = one(module.ai[*].residency)
+}

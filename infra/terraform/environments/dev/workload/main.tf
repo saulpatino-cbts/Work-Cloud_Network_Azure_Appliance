@@ -222,8 +222,9 @@ module "ai" {
   name_prefix         = local.name_prefix
   tags                = local.tags
 
-  environment      = var.environment
-  foundry_location = var.foundry_location
+  environment                = var.environment
+  foundry_location           = var.foundry_location
+  foundry_allow_cross_region = var.foundry_allow_cross_region
   # Existing installations must supply their current names before upgrading.
   foundry_account_name = local.foundry_account_name
   foundry_project_name = local.foundry_project_name
@@ -234,8 +235,11 @@ module "ai" {
   # deployments (every AI call 404s/503s). Declared here so redeploys keep it.
   # An existing account's name comes from FOUNDRY_ACCOUNT_NAME; empty derives
   # <prefix>-aif for a greenfield install. Never a literal here.
-  chat_deployment_enabled = true
-  chat_deployment_name    = var.azure_openai_deployment
+  chat_deployment_enabled  = true
+  chat_deployment_name     = var.azure_openai_deployment
+  chat_deployment_sku_name = var.foundry_chat_deployment_sku
+  chat_model_name          = var.foundry_chat_model_name
+  chat_model_version       = var.foundry_chat_model_version
 }
 
 # Adding count re-addresses every resource in the module (module.ai ->

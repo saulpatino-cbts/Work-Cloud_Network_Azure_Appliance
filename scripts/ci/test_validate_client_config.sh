@@ -19,6 +19,8 @@ export CNA_NEXTAUTH_SECRET=synthetic-test-only-synthetic-test-only
 export CNA_CREDENTIAL_ENCRYPTION_KEY
 CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%032d' 0 | base64 | tr -d '\r\n')"
 export GH_APP_ID=123 GH_APP_PRIVATE_KEY=synthetic-test-only AI_MODE=saas FOUNDRY_LOCATION=westeurope
+export FOUNDRY_CHAT_MODEL_NAME=gpt-5.1 FOUNDRY_CHAT_MODEL_VERSION=2025-11-13
+unset AZURE_FIREWALL_SKU_TIER FOUNDRY_ALLOW_CROSS_REGION FOUNDRY_CHAT_DEPLOYMENT_SKU
 unset LOCAL_ADMIN_PASSWORD
 ENV_FILE="$(mktemp)"
 CATALOG_DIR="$(mktemp -d)"
@@ -82,6 +84,15 @@ expect_failure "signing identity from another workflow" env IMAGE_SIGNING_IDENTI
 expect_failure "signing identity disagrees with the core coordinates" env CORE_OWNER=upstream CORE_REPO=other-core bash "$GUARD" refresh
 env CORE_OWNER=upstream CORE_REPO=core bash "$GUARD" refresh
 expect_failure "unknown environment" env ENVIRONMENT=../prod bash "$GUARD" teardown
+expect_failure "missing Foundry region" env FOUNDRY_LOCATION= bash "$GUARD" deploy
+expect_failure "implicit cross-region" env FOUNDRY_LOCATION=swedencentral bash "$GUARD" deploy
+expect_failure "invalid residency approval" env FOUNDRY_ALLOW_CROSS_REGION=yes bash "$GUARD" deploy
+expect_failure "unsupported model deployment SKU" env FOUNDRY_CHAT_DEPLOYMENT_SKU=ProvisionedManaged bash "$GUARD" deploy
+expect_failure "missing explicit Standard model" env FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" deploy
+expect_failure "embedding model selected for chat" env FOUNDRY_CHAT_MODEL_NAME=text-embedding-3-small FOUNDRY_CHAT_MODEL_VERSION=1 bash "$GUARD" deploy
+expect_failure "half-pinned model" env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" deploy
+expect_failure "invalid firewall tier" env AZURE_FIREWALL_SKU_TIER=Basic bash "$GUARD" deploy
+env FOUNDRY_LOCATION=swedencentral FOUNDRY_ALLOW_CROSS_REGION=true bash "$GUARD" deploy
 expect_failure "prod feature branch" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate GITHUB_REF=refs/heads/feature bash "$GUARD" refresh
 env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
 expect_failure "empty BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='[]' bash "$GUARD" deploy
@@ -94,10 +105,44 @@ env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"
 mkdir -p "$CATALOG_DIR/.deployment-catalog/dev"
 printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 expect_failure "existing Foundry names required" env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME= FOUNDRY_PROJECT_NAME= bash "$GUARD" deploy
+expect_failure "implicit cross-region drift" env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=client-existing-account \
+    FOUNDRY_PROJECT_NAME=client-existing-project FOUNDRY_LOCATION=swedencentral bash "$GUARD" drift
+printf '{"api_image":"docker.io/example/cna:api-sha-0123456","web_image":"docker.io/example/cna:web-sha-0123456"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
+expect_failure "legacy SaaS drift without a chat model" env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=client-existing-account \
+    FOUNDRY_PROJECT_NAME=client-existing-project FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" drift
+env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=client-existing-account \
+    FOUNDRY_PROJECT_NAME=client-existing-project GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
+grep -Fxq 'AI_MODE=saas' "$ENV_FILE"
+printf '{"ai_mode":"unknown"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
+expect_failure "invalid recorded drift mode" env GITHUB_WORKSPACE="$CATALOG_DIR" bash "$GUARD" drift
+printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME=cna-dev-eus2-aif FOUNDRY_PROJECT_NAME=client-existing-project bash "$GUARD" deploy
+: > "$ENV_FILE"
 GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_location=westeurope' "$ENV_FILE"
 grep -Fxq 'TF_VAR_region_short=weu' "$ENV_FILE"
+grep -Fxq 'TF_VAR_firewall_sku_tier=Standard' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_allow_cross_region=false' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_chat_deployment_sku=Standard' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_chat_model_version=2025-11-13' "$ENV_FILE"
+env AZURE_FIREWALL_SKU_TIER=Premium FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_LOCATION=eastus2 \
+    FOUNDRY_ALLOW_CROSS_REGION=true FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= \
+    GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
+grep -Fxq 'TF_VAR_firewall_sku_tier=Premium' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_allow_cross_region=true' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_chat_deployment_sku=GlobalStandard' "$ENV_FILE"
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-6.1-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-09-29 bash "$GUARD" deploy
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-6.1-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-09-29 GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
+grep -Fxq 'TF_VAR_foundry_chat_model_name=gpt-6.1-sol' "$ENV_FILE"
+grep -Fxq 'TF_VAR_foundry_chat_model_version=2026-09-29' "$ENV_FILE"
+env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-5.6-sol \
+    FOUNDRY_CHAT_MODEL_VERSION=2026-07-09 bash "$GUARD" deploy
+expect_failure "multiline model in BYO" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
+    FOUNDRY_CHAT_MODEL_NAME=$'test\nTF_VAR_unrelated=true' bash "$GUARD" deploy
+env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
+    FOUNDRY_LOCATION= FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" deploy
 AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_byo_ai_providers=["openai"]' "$ENV_FILE"
 if grep -Fq 'synthetic-test-only' "$ENV_FILE"; then

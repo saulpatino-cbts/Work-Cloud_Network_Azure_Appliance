@@ -90,7 +90,34 @@ if [[ "$MODE" == refresh || "$MODE" == deploy ]]; then
     bash "$CORE_SOURCE_GUARD" ||
     fail "IMAGE_SIGNING_IDENTITY must be the upstream core's ${CORE_SIGNING_WORKFLOW_FILE} workflow on ${CORE_SIGNING_REF} for the CORE_OWNER/CORE_REPO upstream producer, and nothing else."
 fi
+validate_foundry_residency() {
+  required FOUNDRY_LOCATION
+  [[ "$FOUNDRY_LOCATION" =~ ^[a-z0-9]+$ ]] || fail "FOUNDRY_LOCATION must be a client-approved Azure region."
+  [[ "$FOUNDRY_LOCATION" == "$AZURE_LOCATION" || "$foundry_allow_cross_region" == true ]] ||
+    fail "FOUNDRY_LOCATION must match AZURE_LOCATION unless FOUNDRY_ALLOW_CROSS_REGION=true is explicitly approved."
+  if [[ "$foundry_chat_deployment_sku" == Standard ]]; then
+    required FOUNDRY_CHAT_MODEL_NAME
+    required FOUNDRY_CHAT_MODEL_VERSION
+  fi
+}
+
 if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
+  firewall_sku_tier="${AZURE_FIREWALL_SKU_TIER:-Standard}"
+  foundry_allow_cross_region="${FOUNDRY_ALLOW_CROSS_REGION:-false}"
+  foundry_chat_deployment_sku="${FOUNDRY_CHAT_DEPLOYMENT_SKU:-Standard}"
+  case "$firewall_sku_tier" in Standard|Premium) ;; *) fail "AZURE_FIREWALL_SKU_TIER must be Standard or Premium." ;; esac
+  case "$foundry_allow_cross_region" in true|false) ;; *) fail "FOUNDRY_ALLOW_CROSS_REGION must be true or false." ;; esac
+  case "$foundry_chat_deployment_sku" in
+    Standard|DataZoneStandard|GlobalStandard) ;;
+    *) fail "FOUNDRY_CHAT_DEPLOYMENT_SKU must be Standard, DataZoneStandard or GlobalStandard." ;;
+  esac
+  if [[ -n "${FOUNDRY_CHAT_MODEL_NAME:-}${FOUNDRY_CHAT_MODEL_VERSION:-}" ]]; then
+    required FOUNDRY_CHAT_MODEL_NAME
+    required FOUNDRY_CHAT_MODEL_VERSION
+    [[ "$FOUNDRY_CHAT_MODEL_NAME" =~ ^gpt-(4(o(-mini)?|\.[0-9]+(-mini|-nano)?)|5(\.[0-9]+)?(-chat|-mini|-nano|-sol)?|6(\.[0-9]+)?-sol)$ &&
+       "$FOUNDRY_CHAT_MODEL_VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] ||
+      fail "Specify a supported GPT chat model and pinned version for the selected Foundry region and deployment SKU."
+  fi
   printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -se '
     length == 1 and (.[0] | type == "array" and length == (unique | length)
     and all(.[]; . == "anthropic" or . == "openai"))
@@ -102,9 +129,20 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
     fi
   done
   catalog="${GITHUB_WORKSPACE:-.}/.deployment-catalog/${ENVIRONMENT}/latest.json"
-  if [[ -f "$catalog" ]] && [[ "$(jq -er '.ai_mode' "$catalog")" == saas ]]; then
-    required FOUNDRY_ACCOUNT_NAME
-    required FOUNDRY_PROJECT_NAME
+  drift_ai_mode=saas
+  if [[ -f "$catalog" ]]; then
+    recorded_ai_mode="$(jq -ser '
+      if length != 1 or (.[0] | type) != "object" then error("expected one catalog record")
+      elif .[0].ai_mode == null then "saas"
+      elif (.[0].ai_mode == "saas" or .[0].ai_mode == "byo-api") then .[0].ai_mode
+      else error("invalid catalog ai_mode") end
+    ' "$catalog")" || fail "Invalid deployment catalog record; refusing to infer its AI mode."
+    if [[ "$recorded_ai_mode" == saas ]]; then
+      required FOUNDRY_ACCOUNT_NAME
+      required FOUNDRY_PROJECT_NAME
+      if [[ "$MODE" == drift ]]; then validate_foundry_residency; fi
+    fi
+    drift_ai_mode="$recorded_ai_mode"
   fi
 fi
 if [[ "$MODE" == deploy ]]; then
@@ -128,8 +166,7 @@ if [[ "$MODE" == deploy ]]; then
   fi
   case "${AI_MODE:-}" in
     saas)
-      required FOUNDRY_LOCATION
-      [[ "$FOUNDRY_LOCATION" =~ ^[a-z0-9]+$ ]] || fail "FOUNDRY_LOCATION must be a client-approved Azure region."
+      validate_foundry_residency
       ;;
     byo-api)
       printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -e '
@@ -151,6 +188,11 @@ if [[ "${2:-}" == --export ]]; then
   done
   printf 'TF_VAR_tenant_id=%s\nTF_VAR_location=%s\nTF_VAR_region_short=%s\n' "$ARM_TENANT_ID" "$AZURE_LOCATION" "$AZURE_REGION_SHORT" >> "$GITHUB_ENV"
   printf 'TF_VAR_foundry_location=%s\nTF_VAR_foundry_account_name=%s\nTF_VAR_foundry_project_name=%s\n' "${FOUNDRY_LOCATION:-}" "${FOUNDRY_ACCOUNT_NAME:-}" "${FOUNDRY_PROJECT_NAME:-}" >> "$GITHUB_ENV"
+  printf 'TF_VAR_firewall_sku_tier=%s\nTF_VAR_foundry_allow_cross_region=%s\nTF_VAR_foundry_chat_deployment_sku=%s\n' "$firewall_sku_tier" "$foundry_allow_cross_region" "$foundry_chat_deployment_sku" >> "$GITHUB_ENV"
+  if [[ "$MODE" == drift ]]; then printf 'AI_MODE=%s\n' "$drift_ai_mode" >> "$GITHUB_ENV"; fi
+  for setting in FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION; do
+    if [[ -n "${!setting:-}" ]]; then printf 'TF_VAR_%s=%s\n' "${setting,,}" "${!setting}" >> "$GITHUB_ENV"; fi
+  done
   printf 'TF_VAR_byo_ai_providers=%s\n' "$(printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -c .)" >> "$GITHUB_ENV"
 fi
 echo "Client configuration validated (${MODE}); no cloud operations performed."

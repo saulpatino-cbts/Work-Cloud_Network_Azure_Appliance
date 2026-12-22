@@ -4,7 +4,7 @@ variable "resource_group_name" {
 }
 
 variable "location" {
-  description = "Azure location for App Insights, matching the workload resource group."
+  description = "Azure region of the workload resource group."
   type        = string
 }
 
@@ -26,9 +26,21 @@ variable "tags" {
 }
 
 variable "foundry_location" {
-  description = "Azure region for Microsoft Foundry resources."
+  description = "Explicit client-approved Azure region for Microsoft Foundry resources."
   type        = string
-  default     = "eastus2"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]+$", var.foundry_location))
+    error_message = "Select an explicit Foundry region using its canonical Azure region identifier."
+  }
+}
+
+variable "foundry_allow_cross_region" {
+  description = "Acknowledge a Foundry account outside the workload region after reviewing client residency requirements."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "foundry_account_name" {
@@ -55,21 +67,35 @@ variable "chat_deployment_name" {
 }
 
 variable "chat_model_name" {
-  description = "Underlying OpenAI model for the chat deployment. gpt-4.1 and all *-chat variants are in Deprecating state as of 2026-07; gpt-5.4 is GA with GlobalStandard quota in this subscription."
+  description = "Client-approved OpenAI model for the selected region and SKU. Required with chat_model_version for Standard; broader SKUs can retain the legacy pin."
   type        = string
-  default     = "gpt-5.4"
+  default     = null
 }
 
 variable "chat_model_version" {
-  description = "Model version for the chat deployment. gpt-5.4 2026-03-05 is GA (inference supported through 2027-03)."
+  description = "Pinned model version. Supply together with chat_model_name."
   type        = string
-  default     = "2026-03-05"
+  default     = null
 }
 
 variable "chat_deployment_sku_name" {
-  description = "Deployment SKU/type: Standard, GlobalStandard, DataZoneStandard, ProvisionedManaged."
+  description = "Standard restricts inference to the Foundry geography; explicitly select DataZoneStandard or GlobalStandard only after client approval."
   type        = string
-  default     = "GlobalStandard"
+  default     = "Standard"
+  nullable    = false
+
+  validation {
+    condition     = contains(["Standard", "DataZoneStandard", "GlobalStandard"], var.chat_deployment_sku_name)
+    error_message = "Select Standard, DataZoneStandard, or GlobalStandard."
+  }
+
+  validation {
+    condition = !var.chat_deployment_enabled || (
+      (var.chat_model_name == null && var.chat_model_version == null && var.chat_deployment_sku_name != "Standard") ||
+      (can(regex("^gpt-(4(o(-mini)?|\\.[0-9]+(-mini|-nano)?)|5(\\.[0-9]+)?(-chat|-mini|-nano|-sol)?|6(\\.[0-9]+)?-sol)$", var.chat_model_name)) && can(regex("^[a-zA-Z0-9][a-zA-Z0-9.-]*$", var.chat_model_version)))
+    )
+    error_message = "Standard requires a supported GPT chat model and version in the Foundry region. For other SKUs, supply both or neither."
+  }
 }
 
 variable "chat_deployment_capacity" {

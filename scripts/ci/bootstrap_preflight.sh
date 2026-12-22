@@ -13,9 +13,9 @@
 #   environment-scoped extras are named below with the reason. A check_secret
 #   or check_var line it cannot parse is a gap, never silently skipped.
 # * --ai-mode (default saas, 210's default) selects the AI variables 210 needs:
-#   FOUNDRY_LOCATION for saas, CNA_BYO_AI_PROVIDERS and CNA_AI_ENGINE_DEFAULT
-#   for byo-api. When this clone's .deployment-catalog records the environment
-#   as saas, FOUNDRY_ACCOUNT_NAME and FOUNDRY_PROJECT_NAME are required too.
+#   FOUNDRY_LOCATION and the default Standard model pair for saas,
+#   CNA_BYO_AI_PROVIDERS and CNA_AI_ENGINE_DEFAULT for byo-api. Existing or
+#   legacy SaaS catalog records also require the Foundry account and project names.
 # * --client-id (the deploy identity's application id, which is not a secret)
 #   adds a read-only `az` check that the GitHub OIDC federated credential the
 #   environment's jobs log in with exists, and tells "missing" apart from
@@ -116,16 +116,19 @@ derive_prerequisites() {
   done < "$PREREQS_WORKFLOW" | sort -u
 }
 
-# The ai_mode this clone's catalog records for $1, or nothing when there is no
-# record (a first deploy) or it cannot be read.
+# No record means first deploy. An unreadable record must not look like one.
 recorded_ai_mode() {
   local catalog="${PREFLIGHT_ROOT}/.deployment-catalog/$1/latest.json"
   [[ -f "$catalog" ]] || return 0
   if ! command -v jq > /dev/null 2>&1; then
-    echo "note: jq is not installed; the ai_mode recorded in ${catalog#"$PREFLIGHT_ROOT"/} was not read" >&2
-    return 0
+    return 1
   fi
-  jq -er '.ai_mode // empty' "$catalog" 2>/dev/null || true
+  jq -ser '
+    if length != 1 or (.[0] | type) != "object" then error("expected one catalog record")
+    elif .[0].ai_mode == null then "saas"
+    elif (.[0].ai_mode == "saas" or .[0].ai_mode == "byo-api") then .[0].ai_mode
+    else error("invalid catalog ai_mode") end
+  ' "$catalog" 2>/dev/null
 }
 
 contains() {
@@ -223,11 +226,23 @@ check_github() {
     saas) ai_variables=(FOUNDRY_LOCATION) ;;
     byo-api) ai_variables=(CNA_BYO_AI_PROVIDERS CNA_AI_ENGINE_DEFAULT) ;;
   esac
+  if contains FOUNDRY_CHAT_MODEL_NAME "${env_variables[@]}" "${repo_variables[@]}" ||
+     contains FOUNDRY_CHAT_MODEL_VERSION "${env_variables[@]}" "${repo_variables[@]}"; then
+    ai_variables+=(FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION)
+  elif [[ "$ai_mode" == saas ]]; then
+    if contains FOUNDRY_CHAT_DEPLOYMENT_SKU "${env_variables[@]}" "${repo_variables[@]}"; then
+      echo "note: FOUNDRY_CHAT_DEPLOYMENT_SKU value not read; Standard (including a blank SKU) requires FOUNDRY_CHAT_MODEL_NAME and FOUNDRY_CHAT_MODEL_VERSION"
+    else
+      ai_variables+=(FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION)
+    fi
+  fi
   for name in "${ai_variables[@]}"; do
     contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
       gap "variable ${name} is not visible to environment '${deploy_env}' (210 with ai_mode=${ai_mode} for ${environment} needs it)"
   done
-  recorded="$(recorded_ai_mode "$environment")"
+  if ! recorded="$(recorded_ai_mode "$environment")"; then
+    gap "cannot read the recorded AI mode in .deployment-catalog/${environment}/latest.json (install jq and verify the catalog record is valid)"
+  fi
   if [[ "$recorded" == saas ]]; then
     for name in FOUNDRY_ACCOUNT_NAME FOUNDRY_PROJECT_NAME; do
       contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||

@@ -52,6 +52,29 @@ run "saas_closes_public_byo_egress" {
     condition     = length(local.byo_ai_provider_fqdns) == 0
     error_message = "saas must not open public BYO provider endpoints."
   }
+  assert {
+    condition     = azurerm_firewall.egress.sku_tier == "Standard" && azurerm_firewall_policy.egress.sku == "Standard"
+    error_message = "A fresh platform should default both egress resources to Standard."
+  }
+}
+
+run "explicit_premium_matches_policy" {
+  command = plan
+  variables {
+    firewall_sku_tier = "Premium"
+  }
+  assert {
+    condition     = azurerm_firewall.egress.sku_tier == "Premium" && azurerm_firewall_policy.egress.sku == "Premium"
+    error_message = "An existing Premium install should be able to retain both tiers."
+  }
+}
+
+run "invalid_firewall_tier_rejected" {
+  command = plan
+  variables {
+    firewall_sku_tier = "Basic"
+  }
+  expect_failures = [var.firewall_sku_tier]
 }
 
 run "openai_only_uses_exact_host_and_https" {

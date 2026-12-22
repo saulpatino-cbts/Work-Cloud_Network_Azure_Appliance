@@ -276,7 +276,8 @@ a new producer or registry needs a separately reviewed signing/provenance contra
 
 1. Select the client's subscription, tenant, region and non-overlapping VNet/subnet CIDRs. Review
    both platform roots' CIDR defaults before planning. Confirm service/model quota, supported
-   Foundry model/version/region, data residency and recurring Firewall/Front Door/database costs.
+   Foundry region, [supported GPT chat model and pinned version](#configuration),
+   deployment SKU, data residency and recurring Firewall/Front Door/database costs.
    The deploy identity does not register providers. An authorized subscription administrator
    registers and waits for `Registered` for Microsoft.App, Microsoft.Network, Microsoft.Storage,
    Microsoft.KeyVault, Microsoft.DBforPostgreSQL, Microsoft.CognitiveServices,
@@ -493,12 +494,14 @@ schedule secure credential re-entry; rehearse recovery with the client's Securit
 R-006's historical plan artifacts require owner deletion and coordinated rotation even after this
 change; no past exposure has been removed by editing YAML.
 
-Keep break-glass unset unless the client's Security owner approves its storage, access, recovery,
+Use Entra-only appliance administration by default. Keep break-glass unset unless the client's Security owner approves its storage, access, recovery,
 monitoring and use. Configuring a hash passes it to Terraform and the migrator; it does not resolve
 the core's local-admin re-seeding/demotion policy. Removing a secret or rolling an image back is
 not proof that an already-seeded account or session is revoked. Confirm revocation in the app
 with the core owner before treating break-glass as disabled.
 
+Use `saas` for new client deployments until Security and the Core owner approve the BYO key
+lifecycle, save-time probe and runtime enforcement ([Core R-011](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)).
 In `byo-api`, only the explicitly selected providers' exact API FQDNs are added to the platform
 HTTPS egress rules. No wildcard or arbitrary hostname is accepted. API keys are entered only on
 the app's AI Engine page by an authorized admin, never in Terraform, workflow inputs, repo
@@ -720,12 +723,14 @@ deliberately before any teardown.
 0. **Local preflight (optional, read-only)** — from a clone, with `gh` logged in:
    `bash scripts/ci/bootstrap_preflight.sh <owner>/<repo> <dev|prod> [--ai-mode saas|byo-api] [--client-id <deploy-app-uuid>]`
    (bash 4.4 or later).
-   It lists every gap `000`, `100` and `210` would hit — missing GitHub environments, `hub`
+   It lists configuration gaps before `000`, `100` and `210` — missing GitHub environments, `hub`
    without required reviewers, secret and variable **names** missing at repository or environment
    scope (it never reads a value), `AZURE_CLIENT_ID` not environment-scoped, and the AI variables
-   `210` needs for `--ai-mode` (default `saas`: `FOUNDRY_LOCATION`; `byo-api`:
-   `CNA_BYO_AI_PROVIDERS`, `CNA_AI_ENGINE_DEFAULT`; plus `FOUNDRY_ACCOUNT_NAME` and
-   `FOUNDRY_PROJECT_NAME` when `.deployment-catalog/<env>/latest.json` records `saas`) — and exits `1`
+   `210` needs for `--ai-mode` (default `saas`: `FOUNDRY_LOCATION` and the model name/version
+   for default Standard; `byo-api`: `CNA_BYO_AI_PROVIDERS`, `CNA_AI_ENGINE_DEFAULT`). If a SKU
+   variable is present without model settings, the preflight cannot tell whether that SKU
+   requires them. Existing SaaS catalog records, including legacy records with no `ai_mode`,
+   also require `FOUNDRY_ACCOUNT_NAME` and `FOUNDRY_PROJECT_NAME`. The preflight exits `1`
    with all of them rather than stopping at the first. The required names are read from
    `100-validate-prereqs.yml`, not kept in a second list; a line there it cannot parse is reported
    as a gap rather than skipped. With `--client-id` and `az` logged in it
@@ -853,11 +858,55 @@ Configuration comes from three places, in this order of authority:
 | Variable | `FOUNDRY_PROJECT_ENDPOINT`, `FOUNDRY_RECOMMENDATION_AGENT_NAME`, `CNA_AZURE_MCP_ENDPOINT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_DRAWIO_MCP_URL` | Optional AI / MCP integrations. `FOUNDRY_RECOMMENDATION_AGENT_NAME` is the agent's **name** in the Microsoft Foundry portal, not an `asst_...` id: the core's `azure-ai-projects` 2.x client has no lookup that accepts an id ([#106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106), [core #228](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/228)). The old `FOUNDRY_RECOMMENDATION_AGENT_ID` is still read when the new name is unset, so a deploy that has not been renamed yet still works — provided its value is already a name. |
 | Variable | `CNA_AI_ENGINE_DEFAULT` | Tie-break engine when both BYO keys exist (`anthropic` \| `openai`); ignored in `saas` |
 | Variable | `CNA_BYO_AI_PROVIDERS`, `FOUNDRY_LOCATION`, `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` | Approved public BYO providers or client Foundry region/names; see client checklist |
+| Variable | `FOUNDRY_ALLOW_CROSS_REGION`, `FOUNDRY_CHAT_DEPLOYMENT_SKU`, `FOUNDRY_CHAT_MODEL_NAME`, `FOUNDRY_CHAT_MODEL_VERSION` | SaaS placement and model processing controls; see below |
+| Variable | `AZURE_FIREWALL_SKU_TIER` | `Standard` for new environments by default; set `Premium` before planning an upgrade of an existing Premium firewall and policy |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address Azure Monitor alerts are sent to. Unset, the action group is still created and every alert still points at it — the alerts fire and are visible in Azure Monitor, nobody is emailed. Set, `210` and both drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform adds it as an email receiver; unlike AWS SNS there is no confirmation step, so delivery starts at the first apply. Use a monitored role or distribution address, never an individual's: the value appears in CI logs and in the plan |
 | Secret | `LOCAL_ADMIN_PASSWORD` | Leave unset (Entra-only, #38); optional owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |
+
+**Foundry placement and processing.** Set `FOUNDRY_LOCATION` explicitly to `AZURE_LOCATION`
+for SaaS. Set `FOUNDRY_ALLOW_CROSS_REGION=true` only after reviewing the client's residency
+requirements and approving the different region. `FOUNDRY_CHAT_DEPLOYMENT_SKU` defaults to
+`Standard`, which limits inference processing to the resource's Azure geography, not a single
+region. Choose a supported GPT chat model and version explicitly for the region and SKU.
+The local guards accept `gpt-6-sol` and `gpt-6.1-sol` pins, but do not check live availability.
+Azure automatic version upgrades are disabled; the client owner must plan updates before
+model retirement. `DataZoneStandard` allows
+processing within a Microsoft-defined data zone; `GlobalStandard` allows processing wherever
+Microsoft deploys the model. Choose either broader SKU only with the client's approval.
+See Microsoft's [deployment types](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
+and [model availability](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability).
+Before upgrading, explicitly pin the approved region, SKU, model and version already in use.
+Do not change the region or model SKU to get a plan through: either can require replacement.
+The SaaS run summary reports the Terraform-managed placement, SKU, model and version, not the details of
+any out-of-band deployment.
+
+**Retired-model upgrade cutover.** Do not change a live `model` block and rely on ordinary `210`
+release approval to replace it: AzureRM can force replacement of `azurerm_cognitive_deployment`,
+and the deploy guard blocks that replacement for protected Foundry resources. Use a board issue and
+a separate, human-reviewed migration with a maintenance window:
+1. Confirm the replacement model/version and quota in the exact approved region and SKU; verify
+   the deployment by name with a representative signed-image inference test.
+2. Create or import the replacement deployment under the stable Terraform address only after the
+   old deployment, account, project and runtime configuration have been backed up and a rollback
+   deployment or prior model pin has been retained.
+3. Switch the application's `AZURE_OPENAI_DEPLOYMENT` alias only after the replacement passes the
+   health and inference checks, and leave the old deployment available until rollback is no longer
+   needed.
+4. Update the explicit Terraform model/version variables and run a normal `210` plan. The normal
+   release may proceed only if the plan is in-place or otherwise contains no protected Foundry
+   destruction/replacement; never disable or weaken the destructive-plan guard.
+5. Re-run the signed-image inference test after cutover, update the catalog/run evidence, and retire
+   the old deployment only after the retained rollback window closes.
+
+**Edge and egress tiers.** Keep Front Door Premium: Standard lacks the Private Link
+origin this appliance uses. Azure Firewall Standard supports the declared network and
+FQDN application rules; Premium is available by explicit configuration when the client
+needs it. A NAT Gateway is not a substitute for filtering. Terraform blocks firewall
+policy replacement; use a separate, reviewed migration for a tier change on an existing
+environment. Check the client's actual rates and expected usage before deployment.
 
 The core's `.env.example` is the complete inventory of every runtime variable the images read.
 

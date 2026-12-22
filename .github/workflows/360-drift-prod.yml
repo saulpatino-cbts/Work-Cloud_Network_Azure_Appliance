@@ -48,7 +48,12 @@ jobs:
           TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
           AZURE_REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
           AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+          AZURE_FIREWALL_SKU_TIER: ${{ vars.AZURE_FIREWALL_SKU_TIER }}
           FOUNDRY_LOCATION: ${{ vars.FOUNDRY_LOCATION }}
+          FOUNDRY_ALLOW_CROSS_REGION: ${{ vars.FOUNDRY_ALLOW_CROSS_REGION }}
+          FOUNDRY_CHAT_DEPLOYMENT_SKU: ${{ vars.FOUNDRY_CHAT_DEPLOYMENT_SKU }}
+          FOUNDRY_CHAT_MODEL_NAME: ${{ vars.FOUNDRY_CHAT_MODEL_NAME }}
+          FOUNDRY_CHAT_MODEL_VERSION: ${{ vars.FOUNDRY_CHAT_MODEL_VERSION }}
           FOUNDRY_ACCOUNT_NAME: ${{ vars.FOUNDRY_ACCOUNT_NAME }}
           FOUNDRY_PROJECT_NAME: ${{ vars.FOUNDRY_PROJECT_NAME }}
           CNA_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS || '[]' }}
@@ -117,11 +122,10 @@ jobs:
       - name: Terraform drift plan (platform)
         working-directory: infra/terraform/environments/prod/platform
         run: |
-          AI_MODE=$(jq -r '.ai_mode // "saas"' "$GITHUB_WORKSPACE/.deployment-catalog/prod/latest.json" 2>/dev/null || echo saas)
           # -detailed-exitcode: 0 = clean, 2 = drift (warn), anything else = the
           # plan itself failed and must fail the job, never be read as "no drift".
           EXIT=0
-          terraform plan -detailed-exitcode -var="ai_mode=${AI_MODE:-saas}" || EXIT=$?
+          terraform plan -detailed-exitcode -var="ai_mode=${AI_MODE:?Missing validated AI mode}" || EXIT=$?
           if [ "$EXIT" -eq 2 ]; then
             echo "::warning::Drift detected in prod/platform state."
           elif [ "$EXIT" -ne 0 ]; then
@@ -313,7 +317,6 @@ jobs:
               exit 1
             fi
           done
-          AI_MODE=$(catalog_value '.ai_mode' "saas")
           AI_ENGINE_DEFAULT=$(optional_var "${{ vars.CNA_AI_ENGINE_DEFAULT }}")
           if [ "$AI_MODE" = "byo-api" ]; then
             case "$AI_ENGINE_DEFAULT" in anthropic|openai) ;; *) AI_ENGINE_DEFAULT="anthropic" ;; esac

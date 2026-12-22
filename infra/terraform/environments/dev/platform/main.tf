@@ -335,8 +335,14 @@ resource "azurerm_firewall_policy" "egress" {
   name                = "${local.name_prefix}-afwp"
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
-  sku                 = "Premium"
+  sku                 = var.firewall_sku_tier
   tags                = local.tags
+
+  # AzureRM 4.81.0 replaces the policy on SKU change. Keep Premium explicitly
+  # on upgrades; do not detach or replace the egress policy in a routine release.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "azurerm_firewall" "egress" {
@@ -344,7 +350,7 @@ resource "azurerm_firewall" "egress" {
   location            = azurerm_resource_group.this.location
   resource_group_name = azurerm_resource_group.this.name
   sku_name            = "AZFW_VNet"
-  sku_tier            = "Premium"
+  sku_tier            = var.firewall_sku_tier
   firewall_policy_id  = azurerm_firewall_policy.egress.id
   tags                = local.tags
 

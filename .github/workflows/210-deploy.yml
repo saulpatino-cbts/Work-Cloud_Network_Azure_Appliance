@@ -216,7 +216,12 @@ jobs:
           TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
           AZURE_REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
           AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+          AZURE_FIREWALL_SKU_TIER: ${{ vars.AZURE_FIREWALL_SKU_TIER }}
           FOUNDRY_LOCATION: ${{ vars.FOUNDRY_LOCATION }}
+          FOUNDRY_ALLOW_CROSS_REGION: ${{ vars.FOUNDRY_ALLOW_CROSS_REGION }}
+          FOUNDRY_CHAT_DEPLOYMENT_SKU: ${{ vars.FOUNDRY_CHAT_DEPLOYMENT_SKU }}
+          FOUNDRY_CHAT_MODEL_NAME: ${{ vars.FOUNDRY_CHAT_MODEL_NAME }}
+          FOUNDRY_CHAT_MODEL_VERSION: ${{ vars.FOUNDRY_CHAT_MODEL_VERSION }}
           FOUNDRY_ACCOUNT_NAME: ${{ vars.FOUNDRY_ACCOUNT_NAME }}
           FOUNDRY_PROJECT_NAME: ${{ vars.FOUNDRY_PROJECT_NAME }}
           CNA_ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
@@ -2031,6 +2036,18 @@ jobs:
           echo "database_server_name=$(terraform output -raw database_server_name)" >> "$GITHUB_OUTPUT"
           echo "database_server_fqdn=$(terraform output -raw database_server_fqdn)" >> "$GITHUB_OUTPUT"
           echo "database_subnet_prefix=$(terraform output -raw database_subnet_prefix)" >> "$GITHUB_OUTPUT"
+
+      - name: Record Terraform-managed Foundry residency
+        if: inputs.ai_mode == 'saas'
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: |
+          residency="$(terraform output -json foundry_residency)"
+          {
+            echo '### Terraform-managed Foundry residency'
+            echo '```json'
+            printf '%s\n' "$residency"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Runs even when the apply fails: a partial apply can still have created
       # the Front Door origin, whose AFD-managed private endpoint request then
