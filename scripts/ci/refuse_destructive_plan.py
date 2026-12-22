@@ -97,20 +97,25 @@ def _invalid_plan_keys(plan) -> list[str]:
         invalid.append("planned_values")
     if "resource_changes" in plan:
         changes = plan["resource_changes"]
-        if not isinstance(changes, list) or any(
-            not isinstance(change, dict)
-            or not isinstance(change.get("address"), str)
-            or not change["address"]
-            or not isinstance(change.get("type"), str)
-            or not change["type"]
-            or not isinstance(change.get("change"), dict)
-            or not isinstance(change["change"].get("actions"), list)
-            or not change["change"]["actions"]
-            or not all(isinstance(action, str) and action for action in change["change"]["actions"])
-            for change in changes
-        ):
+        if not isinstance(changes, list) or not all(_is_valid_change(change) for change in changes):
             invalid.append("resource_changes")
     return invalid
+
+
+def _is_nonempty_string(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_valid_change(change) -> bool:
+    # One `resource_changes` entry: a non-empty address and type, and a
+    # non-empty list of non-empty action strings. Anything else fails closed.
+    if not isinstance(change, dict):
+        return False
+    if not (_is_nonempty_string(change.get("address")) and _is_nonempty_string(change.get("type"))):
+        return False
+    body = change.get("change")
+    actions = body.get("actions") if isinstance(body, dict) else None
+    return isinstance(actions, list) and bool(actions) and all(_is_nonempty_string(a) for a in actions)
 
 
 def _offending_changes(plan, types: set[str], addresses: set[str]) -> list[tuple[str, str, str]]:
