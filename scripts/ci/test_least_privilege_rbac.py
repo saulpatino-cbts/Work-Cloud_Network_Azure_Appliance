@@ -695,13 +695,28 @@ class StateAccountRoleTests(unittest.TestCase):
     def test_the_helper_writes_and_enforces_not_actions(self):
         self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
         self.assertRegex(self.text, r"exists without required NotActions")
+        self.assertRegex(self.text, r"exists with actions outside its definition")
+
+    def test_the_legacy_removal_is_confirmed_not_assumed(self):
+        self.assertRegex(
+            self.text,
+            r"Could not confirm that Storage Account Contributor was removed",
+            "Remove-CnaRoleAssignmentIfExists returns silently on a list failure; the "
+            "state-account call must confirm the delete-capable role is gone (Azure #41).",
+        )
 
     def test_storage_account_contributor_is_never_assigned_only_removed(self):
-        assigned = [
-            line.strip()
-            for line in self.lines
-            if re.search(r'--role\s+"Storage Account Contributor"', line)
-        ]
+        assigned = []
+        for index, line in enumerate(self.lines):
+            if not re.search(r'--role\s+"Storage Account Contributor"', line):
+                continue
+            # Attribute the flag to the nearest preceding `az role assignment <verb>`.
+            for previous in reversed(self.lines[max(0, index - 8):index]):
+                verb = re.search(r"az role assignment (\w+)", previous)
+                if verb:
+                    if verb.group(1) == "create":
+                        assigned.append(line.strip())
+                    break
         self.assertEqual(
             assigned,
             [],
@@ -724,7 +739,14 @@ class StateAccountRoleTests(unittest.TestCase):
 
     def test_the_readme_documents_the_separate_destroy_grant(self):
         readme = README.read_text(encoding="utf-8")
-        for phrase in ("CNA Terraform State Operator", "destroy_tfstate_backend", "Never grant it permanently"):
+        for phrase in (
+            "CNA Terraform State Operator",
+            "destroy_tfstate_backend",
+            "Never grant it permanently",
+            # The container data role still carries containers/delete; the README must not
+            # claim a protection the grants do not deliver.
+            "What #41 does not yet remove",
+        ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, readme)
 

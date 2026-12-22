@@ -1545,13 +1545,20 @@ function Confirm-CnaCustomRole {
     $existing = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].roleName" -o tsv 2>$null
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existing)) {
         # An existing definition is not rewritten, so a role whose exclusions
-        # were dropped by hand must stop the run rather than be assigned.
+        # were dropped by hand, or whose actions were widened, must stop the run
+        # rather than be assigned.
         if ($NotActions.Count -gt 0) {
             $existingNotActions = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].permissions[0].notActions" -o tsv 2>$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to read NotActions of custom role '$Name'." }
             $missing = @($NotActions | Where-Object { @($existingNotActions) -notcontains $_ })
             if ($missing.Count -gt 0) {
                 throw "Custom role '$Name' exists without required NotActions: $($missing -join ', '). Restore them before re-running."
+            }
+            $existingActions = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].permissions[0].actions" -o tsv 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to read Actions of custom role '$Name'." }
+            $extra = @(@($existingActions) | Where-Object { $_ -and $Actions -notcontains $_ })
+            if ($extra.Count -gt 0) {
+                throw "Custom role '$Name' exists with actions outside its definition: $($extra -join ', '). Restore it before re-running."
             }
         }
         Write-Ok "Custom role exists: $Name"
@@ -1803,10 +1810,13 @@ function Confirm-TfstateBackendResources {
     # AuthorizationFailed). The role scoped to just this account is
     # "CNA Terraform State Operator": the built-in Storage Account Contributor
     # (Microsoft.Storage/storageAccounts/*, which includes listKeys for Shared
-    # Key mode and the blob-service writes workflow 000 makes) MINUS the two
-    # control-plane deletes. Dev and prod normally share this account, so with
-    # the built-in role either environment's identity could delete the other's
-    # state (#41). Deleting the backend (330 destroy_tfstate_backend) is
+    # Key mode and the blob-service writes workflow 000 makes) MINUS account
+    # delete and container delete. Dev and prod normally share this account, so
+    # with the built-in role either environment's identity could delete the
+    # other's state account (#41). The container-delete exclusion takes full
+    # effect only once the Storage Blob Data Contributor below is narrowed too:
+    # that built-in role also carries blobServices/containers/delete (tracked
+    # in the #41 follow-up). Deleting the backend (330 destroy_tfstate_backend) is
     # therefore NOT a steady-state right: it needs a separate, time-limited
     # grant made by an operator for that run (README "Terraform state backend").
     #
@@ -1818,7 +1828,7 @@ function Confirm-TfstateBackendResources {
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($envObjectId)) {
             $stateRoleName = $script:CnaStateOperatorRoleName
             Confirm-CnaCustomRole -Name $stateRoleName `
-                -Description "CNA environment deploy identity on the Terraform state storage account: Storage Account Contributor without account or container deletion." `
+                -Description "CNA environment deploy identity on the Terraform state storage account: Storage Account Contributor without storageAccounts/delete or blobServices/containers/delete." `
                 -Actions $script:CnaStateOperatorActions `
                 -NotActions $script:CnaStateOperatorNotActions `
                 -SubscriptionScope "/subscriptions/$SubscriptionId"
@@ -1832,22 +1842,41 @@ function Confirm-TfstateBackendResources {
             if ($LASTEXITCODE -ne 0) { throw "Failed to list role assignments on '$StorageAccountName' for the environment deploy SP." }
             if ($envAssignmentCount -eq "0") {
                 if ($PSCmdlet.ShouldProcess($StorageAccountName, "assign $stateRoleName to environment deploy SP")) {
-                    & az role assignment create `
-                        --role $stateRoleName `
-                        --assignee-object-id $envObjectId `
-                        --assignee-principal-type ServicePrincipal `
-                        --scope $storageId `
-                        --subscription $SubscriptionId `
-                        --output none
-                    if ($LASTEXITCODE -ne 0) { throw "Failed to assign $stateRoleName on '$StorageAccountName' to the environment deploy SP." }
+                    # A custom role created moments ago can take a while to
+                    # resolve by name; retry, still failing before the legacy
+                    # role is removed.
+                    $assigned = $false
+                    for ($attempt = 1; $attempt -le 6 -and -not $assigned; $attempt++) {
+                        & az role assignment create `
+                            --role $stateRoleName `
+                            --assignee-object-id $envObjectId `
+                            --assignee-principal-type ServicePrincipal `
+                            --scope $storageId `
+                            --subscription $SubscriptionId `
+                            --output none
+                        if ($LASTEXITCODE -eq 0) { $assigned = $true } elseif ($attempt -lt 6) { Start-Sleep -Seconds 10 }
+                    }
+                    if (-not $assigned) { throw "Failed to assign $stateRoleName on '$StorageAccountName' to the environment deploy SP." }
                 }
                 Write-Ok "Assigned $stateRoleName on tfstate storage to environment deploy SP"
             } else {
                 Write-Ok "Environment deploy SP already has $stateRoleName on tfstate storage"
             }
             # Only after the replacement exists: drop the built-in role an
-            # earlier version granted, which still carries the deletes.
+            # earlier version granted, which still carries account deletion,
+            # and confirm it is gone rather than trusting a silent list failure.
             Remove-CnaRoleAssignmentIfExists -AssigneeAppId $EnvClientId -RoleName "Storage Account Contributor" -Scope $storageId
+            if (-not $WhatIfPreference) {
+                $legacyCount = & az role assignment list `
+                    --assignee $EnvClientId `
+                    --role "Storage Account Contributor" `
+                    --scope $storageId `
+                    --query "length(@)" `
+                    --output tsv 2>$null
+                if ($LASTEXITCODE -ne 0 -or $legacyCount -ne "0") {
+                    throw "Could not confirm that Storage Account Contributor was removed from the environment deploy SP on '$StorageAccountName'. It still allows deleting the shared state account; remove it before relying on #41."
+                }
+            }
 
             $envBlobAssignmentCount = & az role assignment list `
                 --assignee-object-id $envObjectId `
