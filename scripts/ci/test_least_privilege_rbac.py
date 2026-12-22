@@ -796,6 +796,137 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
 """,
         )
 
+    def test_production_backend_resolves_prod_and_hub_together(self):
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Get-TfstateEnvironmentNames", "Resolve-TfstateEnvironmentValues"],
+            r"""
+$complete = @{
+    TFSTATE_RESOURCE_GROUP = 'rg-production'
+    TFSTATE_STORAGE_ACCOUNT = 'stproduction'
+    TFSTATE_CONTAINER = 'state'
+}
+$scopes = [ordered]@{ prod = @{}; hub = $complete }
+$resolved = Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $scopes
+if ($resolved.TFSTATE_STORAGE_ACCOUNT -ne 'stproduction') {
+    throw 'A backend configured only in hub was not resolved for production.'
+}
+$scopes.prod = $complete
+$resolved = Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $scopes
+if ($resolved.TFSTATE_RESOURCE_GROUP -ne 'rg-production') {
+    throw 'Matching prod/hub backend values were not accepted.'
+}
+$conflict = [ordered]@{
+    prod = $complete
+    hub = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-other'
+        TFSTATE_STORAGE_ACCOUNT = 'stproduction'
+        TFSTATE_CONTAINER = 'state'
+    }
+}
+$refused = $false
+try { Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $conflict | Out-Null }
+catch { $refused = $_.Exception.Message -match 'conflicting TFSTATE_' -and $_.Exception.Message -match 'prod.*hub' }
+if (-not $refused) { throw 'Conflicting prod/hub backend values were accepted.' }
+$partial = [ordered]@{
+    prod = @{ TFSTATE_STORAGE_ACCOUNT = 'stproduction' }
+    hub = @{}
+}
+$refused = $false
+try { Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $partial | Out-Null }
+catch { $refused = $_.Exception.Message -match "environment 'prod' has only some TFSTATE_" }
+if (-not $refused) { throw 'Partial production backend settings were accepted.' }
+$names = @(Get-TfstateEnvironmentNames -EnvironmentName prod)
+if (($names -join ',') -ne 'prod,hub') { throw 'Prod does not resolve both production scopes.' }
+$devNames = @(Get-TfstateEnvironmentNames -EnvironmentName dev)
+if (($devNames -join ',') -ne 'dev') { throw 'Dev unexpectedly resolved production scopes.' }
+""",
+        )
+
+    def test_production_backend_writes_roll_back_a_partial_sync(self):
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Set-SynchronizedTfstateEnvironmentVariables"],
+            r"""
+$values = @{
+    TFSTATE_RESOURCE_GROUP = 'rg-new'
+    TFSTATE_STORAGE_ACCOUNT = 'stnew'
+    TFSTATE_CONTAINER = 'state-new'
+}
+$existing = [ordered]@{
+    prod = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-old'
+        TFSTATE_STORAGE_ACCOUNT = 'stold'
+        TFSTATE_CONTAINER = 'state-old'
+    }
+    hub = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-old'
+        TFSTATE_STORAGE_ACCOUNT = 'stold'
+        TFSTATE_CONTAINER = 'state-old'
+    }
+}
+$global:Writes = @()
+$global:FailOnce = $true
+$global:FailAtRepository = $false
+function Set-GitHubVariable {
+    param([string]$Name, [string]$Value, [string]$RepoName, [string]$EnvironmentName)
+    if ($global:FailAtRepository -and [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+        $global:FailAtRepository = $false
+        throw 'simulated repository write failure'
+    }
+    if ($global:FailOnce -and $EnvironmentName -eq 'hub' -and $Name -eq 'TFSTATE_RESOURCE_GROUP') {
+        $global:FailOnce = $false
+        throw 'simulated write failure'
+    }
+    $global:Writes += "$EnvironmentName/$Name=$Value"
+    return $true
+}
+function Remove-GitHubVariable {
+    param([string]$Name, [string]$RepoName, [string]$EnvironmentName)
+    $global:Writes += "delete:$EnvironmentName/$Name"
+    return $true
+}
+$refused = $false
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existing `
+        -RepoName owner/repo | Out-Null
+} catch { $refused = $_.Exception.Message -match 'synchronize Terraform backend variables' }
+if (-not $refused) { throw 'A failed synchronized write did not stop setup.' }
+$rollbacks = @($global:Writes | Select-Object -Skip 3)
+if ($rollbacks.Count -ne 3 -or ($rollbacks -join ',') -notmatch 'prod/TFSTATE_CONTAINER=state-old') {
+    throw "Completed production writes were not rolled back: $($global:Writes -join ',')"
+}
+$existingWithoutPrevious = [ordered]@{ prod = @{}; hub = @{} }
+$global:Writes = @()
+$global:FailOnce = $true
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existingWithoutPrevious `
+        -RepoName owner/repo | Out-Null
+} catch {}
+if (@($global:Writes | Where-Object { $_ -like 'delete:prod/*' }).Count -ne 3) {
+    throw "Newly created production variables were not removed during rollback: $($global:Writes -join ',')"
+}
+$global:Writes = @()
+$global:FailOnce = $false
+$global:FailAtRepository = $true
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existingWithoutPrevious `
+        -ExistingRepositoryValues @{} `
+        -RepoName owner/repo | Out-Null
+} catch {}
+if (@($global:Writes | Where-Object { $_ -like 'delete:prod/*' -or $_ -like 'delete:hub/*' }).Count -ne 6) {
+    throw "Environment writes were not rolled back after a repository write failed: $($global:Writes -join ',')"
+}
+""",
+        )
+
     def test_existing_environment_backend_is_verified_before_it_can_be_reused(self):
         self.assert_powershell_passes(
             ["Confirm-ExistingConfiguredTfstateBackend"],
@@ -877,14 +1008,29 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
         self.assertIn(
             'if ($tfstateBackendSource -eq "environment") {\n            $selectedEnvironmentVariables\n        } else {\n            $existingVariables\n        }',
             source[verify:verify + 600],
-            "an environment backend must be verified from the environment's own values",
+            "an environment backend must be verified from the synchronized environment values",
+        )
+        self.assertIn(
+            "foreach ($tfstateEnvironmentName in (Get-TfstateEnvironmentNames -EnvironmentName $Environment))",
+            source,
+            "prod must read both prod and hub before resolving or writing either scope",
+        )
+        self.assertIn(
+            "Resolve-TfstateEnvironmentValues `",
+            source,
+            "environment-scoped backend copies must be reconciled before use",
         )
 
     def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
         source = BOOTSTRAP.read_text(encoding="utf-8")
         self.assertIn("Resolve-TfstateBackendValues `", source)
         self.assertIn(
-            "if ((Get-TfstateVariableNames) -contains $entry.Key -and $existingVariables.ContainsKey($entry.Key))",
+            "if ((Get-TfstateVariableNames) -contains $entry.Key)",
+            source,
+            "repository TFSTATE_* values must be synchronized through the rollback transaction",
+        )
+        self.assertIn(
+            'Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"',
             source,
             "an existing repository TFSTATE_* value may name the peer's backend and must not be overwritten",
         )
@@ -898,16 +1044,21 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
             source,
             "Windows PowerShell 5.1 unrolls a one-page listing; .Count needs the re-wrap",
         )
-        env_write = source.index("foreach ($tfstateName in (Get-TfstateVariableNames))")
+        env_write = source.index("Set-SynchronizedTfstateEnvironmentVariables `")
         self.assertIn(
             "$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -in @(\"adopted\", \"environment\", \"repository\")) {",
             source,
             "an adopted or verified configured account must keep its name; Get-AvailableStorageAccountName would rename it",
         )
-        self.assertIn("Get-SubscriptionSecretEnvironments", source[env_write - 1500:env_write])
+        self.assertIn("$environmentSubscriptionTargets = @(Get-SubscriptionSecretEnvironments", source[env_write - 1800:env_write])
         self.assertIn(
-            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+            "-EnvironmentNames @($environmentSubscriptionTargets.EnvironmentName)",
             source[env_write:env_write + 400],
+        )
+        self.assertIn(
+            "-ExistingRepositoryValues $existingVariables",
+            source[env_write:env_write + 600],
+            "repository fallback writes must participate in the synchronization rollback",
         )
 
     def test_environment_variable_listing_fails_on_command_error(self):

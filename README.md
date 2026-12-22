@@ -633,10 +633,11 @@ before the installer creates the GitHub App or any Entra credential, so a refuse
 nothing behind. A pre-#29 shared backend in the dev subscription cannot be adopted by prod, which
 now has its own subscription: use `Separate` and migrate.
 Existing environment and repository backends must each specify all three values; partial
-configurations are refused rather than filled from another scope or defaults. Before reuse, the
-installer verifies a configured backend's storage account and container in the selected
-subscription and never suffixes an unverified account name. Unverifiable backend settings are
-refused: if the backend was never created or was torn down (`330` with
+configurations are refused rather than filled from another scope or defaults. Production resolves
+the `prod` and `hub` copies together and refuses conflicting locations before writing either scope.
+Before reuse, the installer verifies a configured backend's storage account and container in the
+selected subscription and never suffixes an unverified account name. Unverifiable backend settings
+are refused: if the backend was never created or was torn down (`330` with
 `destroy_tfstate_backend`), dispatch `000` with those values or delete the `TFSTATE_*` variables
 and re-run. `Separate` never replaces a backend an environment already has; to move one, delete
 that environment's `TFSTATE_*` variables, re-run, and migrate the state before the next `210`. With `-SkipAzureSetup` nothing is checked in Azure: environment and repository

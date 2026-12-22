@@ -702,6 +702,90 @@ function Set-GitHubVariable {
     return $true
 }
 
+function Remove-GitHubVariable {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$Name,
+        [string]$RepoName,
+        [string]$EnvironmentName = ""
+    )
+
+    $target = if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { $RepoName } else { "$RepoName environment $EnvironmentName" }
+    if ($PSCmdlet.ShouldProcess($target, "delete GitHub variable $Name")) {
+        $arguments = @("variable", "delete", $Name, "--repo", $RepoName)
+        if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            $arguments += @("--env", $EnvironmentName)
+        }
+        Invoke-Gh -Arguments $arguments
+    }
+    return $true
+}
+
+function Set-SynchronizedTfstateEnvironmentVariables {
+    param(
+        [string[]]$EnvironmentNames,
+        [System.Collections.IDictionary]$Values,
+        [System.Collections.IDictionary]$ExistingVariableSets,
+        [System.Collections.IDictionary]$ExistingRepositoryValues = @{},
+        [string]$RepoName
+    )
+
+    $applied = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($environmentName in $EnvironmentNames) {
+            foreach ($name in (Get-TfstateVariableNames)) {
+                Set-GitHubVariable `
+                    -Name $name `
+                    -Value ([string]$Values[$name]) `
+                    -RepoName $RepoName `
+                    -EnvironmentName $environmentName | Out-Null
+                $applied.Add([pscustomobject]@{ EnvironmentName = $environmentName; Name = $name })
+            }
+        }
+        foreach ($name in (Get-TfstateVariableNames)) {
+            if ($ExistingRepositoryValues.ContainsKey($name)) { continue }
+            Set-GitHubVariable `
+                -Name $name `
+                -Value ([string]$Values[$name]) `
+                -RepoName $RepoName | Out-Null
+            $applied.Add([pscustomobject]@{ EnvironmentName = ""; Name = $name })
+        }
+    } catch {
+        $failure = $_
+        $rollbackErrors = [System.Collections.Generic.List[string]]::new()
+        for ($index = $applied.Count - 1; $index -ge 0; $index--) {
+            $change = $applied[$index]
+            try {
+                $previousValues = if ([string]::IsNullOrWhiteSpace($change.EnvironmentName)) {
+                    $ExistingRepositoryValues
+                } else {
+                    $ExistingVariableSets[$change.EnvironmentName]
+                }
+                if ($null -ne $previousValues -and $previousValues.ContainsKey($change.Name)) {
+                    Set-GitHubVariable `
+                        -Name $change.Name `
+                        -Value ([string]$previousValues[$change.Name]) `
+                        -RepoName $RepoName `
+                        -EnvironmentName $change.EnvironmentName | Out-Null
+                } else {
+                    Remove-GitHubVariable `
+                        -Name $change.Name `
+                        -RepoName $RepoName `
+                        -EnvironmentName $change.EnvironmentName | Out-Null
+                }
+            } catch {
+                $rollbackErrors.Add("$($change.EnvironmentName)/$($change.Name): $($_.Exception.Message)")
+            }
+        }
+        $message = "Failed to synchronize Terraform backend variables across environments: $($failure.Exception.Message)"
+        if ($rollbackErrors.Count -gt 0) {
+            $message += " Rollback also failed for: $($rollbackErrors -join '; ')."
+        }
+        throw $message
+    }
+    return $applied.Count
+}
+
 function New-GitHubAppViaManifest {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1208,6 +1292,55 @@ function Get-GitHubEnvironmentVariableValues {
 # backend and make the next 210 plan recreate the estate, so the operator must
 # choose -ExistingTfstateBackend Adopt (keep it) or Separate (new, empty).
 function Get-TfstateVariableNames { @("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER") }
+
+function Get-TfstateEnvironmentNames {
+    param(
+        [ValidateSet("dev", "prod")]
+        [string]$EnvironmentName
+    )
+
+    if ($EnvironmentName -eq "prod") { return @("prod", "hub") }
+    return @($EnvironmentName)
+}
+
+function Resolve-TfstateEnvironmentValues {
+    param(
+        [string]$EnvironmentName,
+        [System.Collections.IDictionary]$VariableSets
+    )
+
+    $backendVariableNames = @(Get-TfstateVariableNames)
+    $resolved = @{}
+    $resolvedScope = ""
+    foreach ($scope in $VariableSets.Keys) {
+        $scopeValues = $VariableSets[$scope]
+        $configuredNames = @(
+            $backendVariableNames | Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$scopeValues[$_])
+            }
+        )
+        if ($configuredNames.Count -eq 0) { continue }
+        if ($configuredNames.Count -ne $backendVariableNames.Count) {
+            throw ("GitHub environment '$scope' has only some TFSTATE_* values. " +
+                "Set all three backend values in '$scope', or delete the partial values before bootstrapping " +
+                "$EnvironmentName.")
+        }
+        foreach ($name in $backendVariableNames) {
+            $scopeValue = ([string]$scopeValues[$name]).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($resolvedScope) -and
+                $scopeValue -cne ([string]$resolved[$name]).Trim()) {
+                throw ("GitHub environments '$resolvedScope' and '$scope' have conflicting TFSTATE_* values for " +
+                    "'$name' ('$($resolved[$name])' != '$scopeValue'). Synchronize the prod and hub backend before " +
+                    "bootstrapping $EnvironmentName; production deployment must not switch state locations.")
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedScope)) {
+                $resolved[$name] = $scopeValue
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedScope)) { $resolvedScope = [string]$scope }
+    }
+    return $resolved
+}
 
 function Get-TfstateBackendSource {
     param(
@@ -2313,11 +2446,17 @@ Write-Ok "Region: $BootstrapLocation (short code: $BootstrapRegionShort)"
 # Decide where this environment's Terraform state lives BEFORE anything that
 # cannot be undone (the GitHub App, Entra secrets, role assignments): an
 # ambiguous repository backend must stop the run while stopping is free (#29).
-$selectedEnvironmentVariables = if ($githubEnvironments -contains $Environment) {
-    Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $Environment
-} else {
-    @{}
+$selectedEnvironmentVariableSets = [ordered]@{}
+foreach ($tfstateEnvironmentName in (Get-TfstateEnvironmentNames -EnvironmentName $Environment)) {
+    $selectedEnvironmentVariableSets[$tfstateEnvironmentName] = if ($githubEnvironments -contains $tfstateEnvironmentName) {
+        Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $tfstateEnvironmentName
+    } else {
+        @{}
+    }
 }
+$selectedEnvironmentVariables = Resolve-TfstateEnvironmentValues `
+    -EnvironmentName $Environment `
+    -VariableSets $selectedEnvironmentVariableSets
 $tfstateBackendSource = Get-TfstateBackendSource `
     -EnvironmentValues $selectedEnvironmentVariables `
     -RepositoryValues $existingVariables `
@@ -2377,7 +2516,11 @@ if (-not $SkipAzureSetup) {
             $existingVariables
         }
         $backendConfigurationScope = if ($tfstateBackendSource -eq "environment") {
-            "environment '$Environment'"
+            if ($Environment -eq "prod") {
+                "production environments 'prod' and 'hub'"
+            } else {
+                "environment '$Environment'"
+            }
         } else {
             "repository scope"
         }
@@ -2904,8 +3047,10 @@ foreach ($entry in $variableValues.GetEnumerator()) {
     # The repository copy of the backend location is only a fallback for jobs
     # without `environment:` (workflow 100). Never overwrite one that exists:
     # it may name the peer environment's backend.
-    if ((Get-TfstateVariableNames) -contains $entry.Key -and $existingVariables.ContainsKey($entry.Key)) {
-        Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"
+    if ((Get-TfstateVariableNames) -contains $entry.Key) {
+        if ($existingVariables.ContainsKey($entry.Key)) {
+            Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"
+        }
         continue
     }
     if (Set-GitHubVariable -Name $entry.Key -Value $entry.Value -RepoName $Repo) {
@@ -2915,9 +3060,10 @@ foreach ($entry in $variableValues.GetEnumerator()) {
 }
 
 $environmentSubscriptionName = if ([string]::IsNullOrWhiteSpace($resolvedSubscriptionName)) { "none" } else { $resolvedSubscriptionName.Trim() }
-foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
+$environmentSubscriptionTargets = @(Get-SubscriptionSecretEnvironments `
     -EnvironmentName $Environment `
-    -SubscriptionId $resolvedSubscriptionId)) {
+    -SubscriptionId $resolvedSubscriptionId)
+foreach ($subscriptionSecret in $environmentSubscriptionTargets) {
     if (Set-GitHubVariable -Name "AZURE_TARGET_SUBSCRIPTION_NAME" `
         -Value $environmentSubscriptionName `
         -RepoName $Repo `
@@ -2925,14 +3071,17 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
         $setVariableCount++
         Write-Ok "Set env variable: AZURE_TARGET_SUBSCRIPTION_NAME (env:$($subscriptionSecret.EnvironmentName))"
     }
+}
+$synchronizedTfstateVariableCount = Set-SynchronizedTfstateEnvironmentVariables `
+    -EnvironmentNames @($environmentSubscriptionTargets.EnvironmentName) `
+    -Values $variableValues `
+    -ExistingVariableSets $selectedEnvironmentVariableSets `
+    -ExistingRepositoryValues $existingVariables `
+    -RepoName $Repo
+$setVariableCount += $synchronizedTfstateVariableCount
+foreach ($environmentName in @($environmentSubscriptionTargets.EnvironmentName)) {
     foreach ($tfstateName in (Get-TfstateVariableNames)) {
-        if (Set-GitHubVariable -Name $tfstateName `
-            -Value ([string]$variableValues[$tfstateName]) `
-            -RepoName $Repo `
-            -EnvironmentName $subscriptionSecret.EnvironmentName) {
-            $setVariableCount++
-            Write-Ok "Set env variable: $tfstateName (env:$($subscriptionSecret.EnvironmentName))"
-        }
+        Write-Ok "Synchronized env variable: $tfstateName (env:$environmentName)"
     }
 }
 
