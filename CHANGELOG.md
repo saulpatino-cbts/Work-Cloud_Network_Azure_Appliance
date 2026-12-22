@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Installer custom roles are subscription-qualified.** New role definitions
+  have distinct names per subscription; existing role assignments are retained.
 - **`000` verifies subscription isolation in each cutover job.** The peer proof
   and cutover now validate their own environment's subscription secret against
   the distinct dev/prod registry before signing in; a non-sharing peer still

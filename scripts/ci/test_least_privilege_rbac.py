@@ -855,6 +855,22 @@ if ($prod.Count -ne 2 -or ($prod.EnvironmentName -join ',') -ne 'prod,hub' -or
         )
 
 
+class BootstrapCustomRoleSubscriptionTests(unittest.TestCase):
+    def test_role_names_include_normalized_subscription_and_are_reused_for_assignment(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        for variable, prefix in (
+            ("cnaCustomRoleName", "CNA Terraform Workload Extras"),
+            ("cnaTaRoleName", "CNA Traffic Analytics Enabler"),
+        ):
+            self.assertIn(
+                f'${variable} = "{prefix} $($resolvedSubscriptionId.ToLowerInvariant())"',
+                source,
+            )
+            self.assertIn(f"Confirm-CnaCustomRole -Name ${variable}", source)
+        self.assertIn("        $cnaCustomRoleName,", source)
+        self.assertIn("-Roles @($cnaTaRoleName) -Scope $subscriptionScope", source)
+
+
 class BootstrapJsonArrayCompatibilityTests(unittest.TestCase):
     def assert_powershell_passes(self, function_names, assertions):
         result = run_bootstrap_powershell_functions(function_names, assertions)

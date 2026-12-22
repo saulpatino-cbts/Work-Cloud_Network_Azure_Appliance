@@ -2254,7 +2254,7 @@ if (-not $SkipAzureSetup) {
     # appliance RG. The condition narrows it to the four roles Terraform
     # actually assigns ($script:CnaTerraformAssignableRoles) for both the create
     # and the delete action.
-    $cnaCustomRoleName = "CNA Terraform Workload Extras"
+    $cnaCustomRoleName = "CNA Terraform Workload Extras $($resolvedSubscriptionId.ToLowerInvariant())"
     Confirm-CnaCustomRole -Name $cnaCustomRoleName `
         -Description "PostgreSQL Flexible Server control plane + workload RG tag updates for CNA Terraform deploy identities. Azure has no built-in role granular to PostgreSQL Flexible Server management." `
         -Actions @(
@@ -2313,7 +2313,7 @@ if (-not $SkipAzureSetup) {
     New-DeployServicePrincipal -DisplayName "CNA Assessment Tool - $envDisplayName" `
         -Roles @("Reader") -Scope $subscriptionScope | Out-Null
 
-    $cnaTaRoleName = "CNA Traffic Analytics Enabler"
+    $cnaTaRoleName = "CNA Traffic Analytics Enabler $($resolvedSubscriptionId.ToLowerInvariant())"
     Confirm-CnaCustomRole -Name $cnaTaRoleName `
         -Description "Non-read actions Traffic Analytics enablement requires at subscription scope; Reader supplies the reads. See learn.microsoft.com/azure/network-watcher/rbac-permissions#traffic-analytics." `
         -Actions @(
