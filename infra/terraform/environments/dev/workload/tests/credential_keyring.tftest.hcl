@@ -789,6 +789,9 @@ run "saas_api_carries_no_keyring" {
     byo_ai_providers                    = []
     ai_engine_default                   = "azure-openai"
     foundry_location                    = "swedencentral"
+    foundry_allow_cross_region          = true
+    foundry_chat_model_name             = "gpt-4o-mini"
+    foundry_chat_model_version          = "2024-07-18"
     credential_encryption_keys_previous = var.fixture_retired_a
   }
   assert {

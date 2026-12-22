@@ -99,13 +99,70 @@ def _keys(value: str | None) -> set[str]:
     return {key.strip() for key in value.split(",") if key.strip()}
 
 
+def _after_value(change: dict | None) -> str | None:
+    """The value the apply leaves: none for a pure delete, else the planned value."""
+    if change is None:
+        return None
+    actions = set(change.get("actions") or [])
+    if "delete" in actions and "create" not in actions:
+        return None
+    return _value(change.get("after"))
+
+
+def _unreadable(current: dict, previous: dict | None, current_after_unknown: bool, previous_after_unknown: bool) -> list[str]:
+    # Fail closed on a secret that exists but whose value the plan does not
+    # carry: reading it as "no key" would let rule 1 or rule 2 pass vacuously.
+    unreadable = []
+    if _malformed(current.get("before")):
+        unreadable.append("the current key as stored in Key Vault")
+    if previous is not None and _malformed(previous.get("before")):
+        unreadable.append("the previous-keys list as stored in Key Vault")
+    # A pure delete has a null `after`, which is not malformed.
+    if not current_after_unknown and _malformed(current.get("after")):
+        unreadable.append("the current key this apply writes")
+    if previous is not None and not previous_after_unknown and _malformed(previous.get("after")):
+        unreadable.append("the previous-keys list this apply writes")
+    return unreadable
+
+
+def _rule_one(label: str, current_before: str | None, current_after: str | None, previous_after: set[str]) -> list[str]:
+    """The outgoing current key is kept as a retired key."""
+    if current_before is None or current_before == current_after or current_before in previous_after:
+        return []
+    return [
+        f"{label}: this plan replaces or removes the credential key currently stored in Key Vault "
+        "(cna-credential-encryption-key) without keeping it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. "
+        "Either CNA_CREDENTIAL_ENCRYPTION_KEY is out of sync with the vault for this environment, or the "
+        "previous-keys list was emptied in the same deploy that changes the current key. Applying would make "
+        f"stored credentials unreadable. Nothing is applied. {RUNBOOK}"
+    ]
+
+
+def _rule_two(label: str, current: dict, previous: dict | None, dropped: set[str], confirmed_version: str) -> list[str]:
+    """A retired key leaves the list only after re-encryption."""
+    if not dropped:
+        return []
+    current_version = (current.get("before") or {}).get("version") or ""
+    previous_version = ((previous or {}).get("before") or {}).get("version") or ""
+    if not current_version or not previous_version:
+        return [
+            f"{label}: this plan retires a credential key but the keyring version it replaces is not "
+            f"recorded in the plan, so the retirement cannot be confirmed. Nothing is applied. {RUNBOOK}"
+        ]
+    if confirmed_version.strip() == f"{current_version}+{previous_version}":
+        return []
+    state = "is not set" if not confirmed_version.strip() else "does not match the keyring version this apply replaces"
+    return [
+        f"{label}: this plan removes a retired key from CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS, but "
+        f"CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION {state}. Set that variable on this environment "
+        "to the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under, and only after a dry run in "
+        f"this environment exited 0 with stale=0 and failed=0. Nothing is applied. {RUNBOOK}"
+    ]
+
+
 def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
-    errors: list[str] = []
     current = _find(plan, CURRENT)
     previous = _find(plan, PREVIOUS)
-
-    current_actions = set((current or {}).get("actions") or [])
-    previous_actions = set((previous or {}).get("actions") or [])
 
     if current is None:
         # The workload configuration always declares the current key; a plan
@@ -113,36 +170,15 @@ def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
         return [f"{label}: the plan has no {CURRENT}; refusing rather than guessing."]
 
     current_before = _value(current.get("before"))
-    current_after = None if "delete" in current_actions and "create" not in current_actions else _value(current.get("after"))
+    current_after = _after_value(current)
     current_after_unknown = _unknown(current, "value")
 
     # The previous-keys list as it is now and as the apply leaves it.
-    if previous is None:
-        previous_before_value = None
-        previous_after_value = None
-        previous_after_unknown = False
-    else:
-        previous_before_value = _value(previous.get("before"))
-        if "delete" in previous_actions and "create" not in previous_actions:
-            previous_after_value = None
-        else:
-            previous_after_value = _value(previous.get("after"))
-        previous_after_unknown = _unknown(previous, "value")
-    previous_before = _keys(previous_before_value)
-    previous_after = _keys(previous_after_value)
+    previous_before = _keys(_value((previous or {}).get("before")))
+    previous_after = _keys(_after_value(previous))
+    previous_after_unknown = _unknown(previous, "value")
 
-    # Fail closed on a secret that exists but whose value the plan does not
-    # carry: reading it as "no key" would let rule 1 or rule 2 pass vacuously.
-    unreadable = []
-    if current.get("before") is not None and _malformed(current.get("before")):
-        unreadable.append("the current key as stored in Key Vault")
-    if previous is not None and previous.get("before") is not None and _malformed(previous.get("before")):
-        unreadable.append("the previous-keys list as stored in Key Vault")
-    # A pure delete has a null `after`, which is not malformed.
-    if not current_after_unknown and _malformed(current.get("after")):
-        unreadable.append("the current key this apply writes")
-    if previous is not None and not previous_after_unknown and _malformed(previous.get("after")):
-        unreadable.append("the previous-keys list this apply writes")
+    unreadable = _unreadable(current, previous, current_after_unknown, previous_after_unknown)
     if unreadable:
         return [
             f"{label}: the plan records " + " and ".join(unreadable) + " without a readable value, so it cannot be "
@@ -155,39 +191,10 @@ def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
             f"for a lost key. Credential keys come only from GitHub secrets and are always known. {RUNBOOK}"
         ]
 
-    # Rule 1: the outgoing current key is kept as a retired key.
-    if current_before is not None and current_before != current_after:
-        if current_before not in previous_after:
-            errors.append(
-                f"{label}: this plan replaces or removes the credential key currently stored in Key Vault "
-                "(cna-credential-encryption-key) without keeping it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. "
-                "Either CNA_CREDENTIAL_ENCRYPTION_KEY is out of sync with the vault for this environment, or the "
-                "previous-keys list was emptied in the same deploy that changes the current key. Applying would make "
-                f"stored credentials unreadable. Nothing is applied. {RUNBOOK}"
-            )
-
-    # Rule 2: a retired key leaves the list only after re-encryption.
     dropped = previous_before - previous_after - ({current_after} if current_after else set())
-    if dropped:
-        current_version = (current.get("before") or {}).get("version") or ""
-        previous_version = ((previous or {}).get("before") or {}).get("version") or ""
-        expected = f"{current_version}+{previous_version}"
-        if not current_version or not previous_version:
-            errors.append(
-                f"{label}: this plan retires a credential key but the keyring version it replaces is not "
-                f"recorded in the plan, so the retirement cannot be confirmed. Nothing is applied. {RUNBOOK}"
-            )
-        elif confirmed_version.strip() != expected:
-            state = "is not set" if not confirmed_version.strip() else "does not match the keyring version this apply replaces"
-            errors.append(
-                f"{label}: this plan removes a retired key from CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS, but "
-                f"CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION {state}. Set that variable on this environment "
-                "to the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under, and only after a dry run in "
-                f"this environment exited 0 with stale=0 and failed=0. Nothing is applied. {RUNBOOK}"
-            )
-
-    return errors
-
+    return _rule_one(label, current_before, current_after, previous_after) + _rule_two(
+        label, current, previous, dropped, confirmed_version
+    )
 
 def main() -> int:
     label = os.environ.get("PLAN_LABEL", "workload plan")

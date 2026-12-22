@@ -68,11 +68,7 @@ PREVIOUS_GITHUB_NAME = "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
 
 def root_code(root):
     """Every code line of every Terraform file directly in `root`."""
-    lines = []
-    for path in terraform_files():
-        if Path(path).parent == Path(root):
-            lines.extend(code_lines(path))
-    return lines
+    return [line for path in terraform_files() if Path(path).parent == Path(root) for line in code_lines(path)]
 
 
 def squash(lines):
@@ -88,11 +84,7 @@ def module_block(lines, name):
 
 
 def compute_code():
-    lines = []
-    for path in terraform_files():
-        if Path(path).parent == COMPUTE:
-            lines.extend(code_lines(path))
-    return lines
+    return root_code(COMPUTE)
 
 
 class WorkloadRootTests(unittest.TestCase):
@@ -216,10 +208,7 @@ class WorkloadRootTests(unittest.TestCase):
 
 class RuntimeModuleTests(unittest.TestCase):
     def test_secret_exists_only_when_configured(self):
-        lines = []
-        for path in terraform_files():
-            if Path(path).parent == RUNTIME:
-                lines.extend(code_lines(path))
+        lines = root_code(RUNTIME)
         body = block_body(
             lines,
             r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_keys_previous"\s*\{',
@@ -233,10 +222,7 @@ class RuntimeModuleTests(unittest.TestCase):
 
 
     def test_current_key_value_is_managed_and_guarded(self):
-        lines = []
-        for path in terraform_files():
-            if Path(path).parent == RUNTIME:
-                lines.extend(code_lines(path))
+        lines = root_code(RUNTIME)
         body = block_body(
             lines,
             r'^\s*resource\s+"azurerm_key_vault_secret"\s+"credential_encryption_key"\s*\{',
@@ -262,10 +248,7 @@ class RuntimeModuleTests(unittest.TestCase):
         self.assertIn('data "azurerm_key_vault_secret" "credential_encryption_key_live"', whole)
 
     def test_key_change_carries_the_pinned_expiry(self):
-        lines = []
-        for path in terraform_files():
-            if Path(path).parent == RUNTIME:
-                lines.extend(code_lines(path))
+        lines = root_code(RUNTIME)
         whole = squash(lines)
         self.assertIn('data "azapi_resource_list" "credential_key_expiry"', whole)
         # Current key: pinned when it changes or does not exist yet ("exists
