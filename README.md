@@ -638,9 +638,8 @@ installer verifies a configured backend's storage account and container in the s
 subscription and never suffixes an unverified account name. Unverifiable backend settings are
 refused: if the backend was never created or was torn down (`330` with
 `destroy_tfstate_backend`), dispatch `000` with those values or delete the `TFSTATE_*` variables
-and re-run. `Separate` never replaces an environment's own backend other than its derived default;
-to move it, delete that environment's `TFSTATE_*` variables, re-run, and migrate the state before
-the next `210`. With `-SkipAzureSetup` nothing is checked in Azure: environment and repository
+and re-run. `Separate` never replaces a backend an environment already has; to move one, delete
+that environment's `TFSTATE_*` variables, re-run, and migrate the state before the next `210`. With `-SkipAzureSetup` nothing is checked in Azure: environment and repository
 backends are kept as configured (and `000` later signs in to the target subscription), while
 `Adopt` is refused. Install prod before
 a dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate

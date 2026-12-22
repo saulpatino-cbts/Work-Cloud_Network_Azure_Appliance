@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   container, and refuses to suffix or recreate an unverifiable backend (the
   error names the remedy: dispatch `000` with those values when the backend was
   never created or was torn down, or delete the variables and re-run).
-  `Separate` never replaces an environment's own non-default backend. With
+  `Separate` never replaces a backend an environment already has. With
   `-SkipAzureSetup` nothing is checked in Azure and configured backends are
   kept; `Adopt` is refused there.
 - **The destructive-plan guard validates Terraform plan shape and version.**

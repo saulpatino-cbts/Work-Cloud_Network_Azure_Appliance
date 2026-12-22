@@ -1235,14 +1235,14 @@ function Get-TfstateBackendSource {
     )
     if ($environmentBackendValues.Count -gt 0) {
         if ($ExistingBackendChoice -eq "Separate") {
-            # Re-running Separate against the environment's own default backend
-            # is idempotent. Anything else would silently drop a backend that may
-            # hold this environment's state, so name it and stop.
-            $environmentGroup = [string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"]
-            if ([string]::IsNullOrWhiteSpace($environmentGroup) -or $environmentGroup -ieq $DefaultResourceGroup) { return "defaults" }
+            # Separate only decides an AMBIGUOUS repository backend. Applied to an
+            # environment's own backend it would silently drop a location that may
+            # hold that environment's state (even a default-looking one can carry
+            # a custom account or container), so name it and stop.
             throw ("-ExistingTfstateBackend Separate would replace GitHub environment '$EnvironmentName' backend " +
-                "'$environmentGroup/$([string]$EnvironmentValues["TFSTATE_STORAGE_ACCOUNT"])/$([string]$EnvironmentValues["TFSTATE_CONTAINER"])' " +
-                "and leave any state in it behind. If that is intended, delete that environment's TFSTATE_* variables " +
+                "'$([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])/$([string]$EnvironmentValues["TFSTATE_STORAGE_ACCOUNT"])/$([string]$EnvironmentValues["TFSTATE_CONTAINER"])' " +
+                "and leave any state in it behind. To keep it, re-run without -ExistingTfstateBackend (it is verified " +
+                "and reused). To replace it, delete that environment's TFSTATE_* variables " +
                 "(gh variable delete <name> --env $EnvironmentName) and re-run, then migrate its state into the new " +
                 "backend (terraform init -migrate-state) after this run and before the next 210.")
         }
@@ -1309,6 +1309,11 @@ function Confirm-ExistingConfiguredTfstateBackend {
         [string]$ContainerName
     )
 
+    # Repository TFSTATE_* values are also the fallback for jobs without
+    # `environment:` (100) and possibly for the peer environment.
+    $repositoryNote = if ($ConfigurationScope -eq "repository scope") {
+        " (they are the repository fallback: check the peer environment does not rely on them first)"
+    } else { "" }
     $storageId = & az storage account show `
         --name $StorageAccountName `
         --resource-group $ResourceGroupName `
@@ -1319,7 +1324,7 @@ function Confirm-ExistingConfiguredTfstateBackend {
             "($ResourceGroupName/$StorageAccountName) could not be found in subscription $SubscriptionId; refusing to " +
             "rename or recreate it. " +
             "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
-            "values to create it, or delete these TFSTATE_* variables and re-run. If it holds state in another " +
+            "values to create it, or delete these TFSTATE_* variables and re-run$repositoryNote. If it holds state in another " +
             "subscription, delete these variables, re-run, and migrate that state into the new backend " +
             "(terraform init -migrate-state) before the next 210.")
     }
@@ -1335,7 +1340,7 @@ function Confirm-ExistingConfiguredTfstateBackend {
             "($ResourceGroupName/$StorageAccountName/$ContainerName) could not be found; refusing to select a " +
             "different location. " +
             "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
-            "values to create it, or delete these TFSTATE_* variables and re-run. If it holds state in another " +
+            "values to create it, or delete these TFSTATE_* variables and re-run$repositoryNote. If it holds state in another " +
             "subscription, delete these variables, re-run, and migrate that state into the new backend " +
             "(terraform init -migrate-state) before the next 210.")
     }

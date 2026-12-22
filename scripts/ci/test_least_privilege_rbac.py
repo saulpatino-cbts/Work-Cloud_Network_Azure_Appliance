@@ -774,16 +774,22 @@ try {
     Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
 } catch { $replaceRefused = $_.Exception.Message -match 'would replace GitHub environment' -and $_.Exception.Message -match 'rg-custom/stcustom/state' }
 if (-not $replaceRefused) { throw 'Separate replaced a custom environment backend without naming it' }
-$defaultEnv = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-prod-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstate'; TFSTATE_CONTAINER = 'tfstate' }
-$r = Resolve-TfstateBackendValues -EnvironmentValues $defaultEnv -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
-if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "re-running Separate on the environment default was not idempotent: $($r | Out-String)" }
+# Even inside the default resource group the account or container may be custom.
+foreach ($existingEnv in @(
+    @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-prod-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' },
+    @{ TFSTATE_STORAGE_ACCOUNT = 'stcustom' }
+)) {
+    $replaceRefused = $false
+    try {
+        Resolve-TfstateBackendValues -EnvironmentValues $existingEnv -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+    } catch { $replaceRefused = $_.Exception.Message -match 'would replace GitHub environment' }
+    if (-not $replaceRefused) { throw "Separate replaced an existing environment backend: $($existingEnv | Out-String)" }
+}
 $partialEnvironment = $false
 try {
     Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' | Out-Null
 } catch { $partialEnvironment = $_.Exception.Message -match 'only some TFSTATE_' }
 if (-not $partialEnvironment) { throw 'a partial environment backend was accepted without a migration choice' }
-$r = Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
-if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not resolve a partial environment backend to defaults: $($r | Out-String)" }
 
 $r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{} -Defaults $defaults
 if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFSTATE_CONTAINER') { throw 'unexpected keys' }
