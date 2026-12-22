@@ -767,14 +767,22 @@ if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate' -or $r.TFSTATE_CONTAINER -
 $envValues = @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom'; TFSTATE_CONTAINER = 'state' }
 $r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults
 if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-custom' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcustom' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "environment values did not win: $($r | Out-String)" }
-$r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
-if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not select a new environment default: $($r | Out-String)" }
+# Separate must not silently drop an environment's own custom backend: it may
+# hold that environment's state (#153 review F1). Name it and stop.
+$replaceRefused = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+} catch { $replaceRefused = $_.Exception.Message -match 'would replace GitHub environment' -and $_.Exception.Message -match 'rg-custom/stcustom/state' }
+if (-not $replaceRefused) { throw 'Separate replaced a custom environment backend without naming it' }
+$defaultEnv = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-prod-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstate'; TFSTATE_CONTAINER = 'tfstate' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues $defaultEnv -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "re-running Separate on the environment default was not idempotent: $($r | Out-String)" }
 $partialEnvironment = $false
 try {
     Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' | Out-Null
 } catch { $partialEnvironment = $_.Exception.Message -match 'only some TFSTATE_' }
 if (-not $partialEnvironment) { throw 'a partial environment backend was accepted without a migration choice' }
-$r = Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
 if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not resolve a partial environment backend to defaults: $($r | Out-String)" }
 
 $r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{} -Defaults $defaults
@@ -815,7 +823,7 @@ $refused = $false
 try {
     Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope 'repository scope' -SubscriptionId sub-id `
         -ResourceGroupName rg -StorageAccountName account -ContainerName state
-} catch { $refused = $_.Exception.Message -match 'could not be verified in the selected subscription' }
+} catch { $refused = $_.Exception.Message -match 'could not be found in subscription sub-id' -and $_.Exception.Message -match 'dispatch 000' }
 if (-not $refused) { throw 'An unverified storage account was accepted.' }
 $global:StorageRc = 0
 $global:ContainerResult = 'false'
@@ -825,6 +833,14 @@ try {
         -ResourceGroupName rg -StorageAccountName account -ContainerName state
 } catch { $refused = $_.Exception.Message -match 'container configured at environment' }
 if (-not $refused) { throw 'An unverified state container was accepted.' }
+$global:ContainerResult = 'true'
+$global:ContainerRc = 1
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'container configured at environment' }
+if (-not $refused) { throw 'A failed container lookup was accepted.' }
 """,
         )
 
@@ -850,6 +866,13 @@ if (-not $refused) { throw 'An unverified state container was accepted.' }
             "every existing backend must verify its account and container in the selected subscription",
         )
         self.assertIn("-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup", source)
+        verify = source.index("    if ($tfstateBackendSource -in @(\"environment\", \"repository\", \"adopted\")) {")
+        self.assertLess(verify, app)
+        self.assertIn(
+            'if ($tfstateBackendSource -eq "environment") {\n            $selectedEnvironmentVariables\n        } else {\n            $existingVariables\n        }',
+            source[verify:verify + 600],
+            "an environment backend must be verified from the environment's own values",
+        )
 
     def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
         source = BOOTSTRAP.read_text(encoding="utf-8")

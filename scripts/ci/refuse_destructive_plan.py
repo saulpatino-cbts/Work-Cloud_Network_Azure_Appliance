@@ -90,7 +90,8 @@ def _invalid_plan_keys(plan) -> list[str]:
     #     resources are all unchanged still lists them with a `no-op` action).
     #     `planned_values` is present in every plan, empty or not.
     #
-    # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52).
+    # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52);
+    # this appliance's pinned v1.17.3 emits the same format_version, 1.2.
     if not isinstance(plan, dict):
         return ["format_version", "planned_values"]
     invalid = []

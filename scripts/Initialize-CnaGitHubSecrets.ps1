@@ -1234,11 +1234,22 @@ function Get-TfstateBackendSource {
         }
     )
     if ($environmentBackendValues.Count -gt 0) {
-        if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+        if ($ExistingBackendChoice -eq "Separate") {
+            # Re-running Separate against the environment's own default backend
+            # is idempotent. Anything else would silently drop a backend that may
+            # hold this environment's state, so name it and stop.
+            $environmentGroup = [string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"]
+            if ([string]::IsNullOrWhiteSpace($environmentGroup) -or $environmentGroup -ieq $DefaultResourceGroup) { return "defaults" }
+            throw ("-ExistingTfstateBackend Separate would replace GitHub environment '$EnvironmentName' backend " +
+                "'$environmentGroup/$([string]$EnvironmentValues["TFSTATE_STORAGE_ACCOUNT"])/$([string]$EnvironmentValues["TFSTATE_CONTAINER"])' " +
+                "and leave any state in it behind. If that is intended, delete that environment's TFSTATE_* variables " +
+                "(gh variable delete <name> --env $EnvironmentName) and re-run, then migrate its state into the new " +
+                "backend (terraform init -migrate-state) after this run and before the next 210.")
+        }
         if ($environmentBackendValues.Count -ne $backendVariableNames.Count) {
             throw ("GitHub environment '$EnvironmentName' has only some TFSTATE_* values. " +
-                "Set all three backend values to keep the existing location, or use " +
-                "-ExistingTfstateBackend Separate after migrating its state.")
+                "Set all three backend values to keep the existing location, or delete them " +
+                "(gh variable delete <name> --env $EnvironmentName) to let the installer choose one.")
         }
         return "environment"
     }
@@ -1256,7 +1267,8 @@ function Get-TfstateBackendSource {
         "It may hold this environment's existing Terraform state (an install from before the backend was per " +
         "environment) or be a custom choice. Re-run with -ExistingTfstateBackend Adopt to keep using it, or " +
         "-ExistingTfstateBackend Separate to create this environment's own backend; Separate starts from EMPTY " +
-        "state, so migrate the state first (terraform init -migrate-state) or the next 210 plan recreates everything.")
+        "state, so migrate the state into it (terraform init -migrate-state) after this run and before the next 210, " +
+        "or that plan recreates everything.")
 }
 
 function Resolve-TfstateBackendValues {
@@ -1303,9 +1315,13 @@ function Confirm-ExistingConfiguredTfstateBackend {
         --subscription $SubscriptionId `
         --query id -o tsv 2>$null
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storageId)) {
-        throw ("The existing Terraform backend configured at $ConfigurationScope could not be verified in " +
-            "the selected subscription. Refusing to rename or recreate it; verify its location, or use " +
-            "-ExistingTfstateBackend Separate only after migrating its state (terraform init -migrate-state).")
+        throw ("The existing Terraform backend configured at $ConfigurationScope " +
+            "($ResourceGroupName/$StorageAccountName) could not be found in subscription $SubscriptionId; refusing to " +
+            "rename or recreate it. " +
+            "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
+            "values to create it, or delete these TFSTATE_* variables and re-run. If it holds state in another " +
+            "subscription, delete these variables, re-run, and migrate that state into the new backend " +
+            "(terraform init -migrate-state) before the next 210.")
     }
 
     $containerExists = & az storage container-rm exists `
@@ -1315,9 +1331,13 @@ function Confirm-ExistingConfiguredTfstateBackend {
         --subscription $SubscriptionId `
         --query exists --output tsv
     if ($LASTEXITCODE -ne 0 -or $containerExists -ne "true") {
-        throw ("The existing Terraform backend container configured at $ConfigurationScope could not be verified. " +
-            "Refusing to create or select a different location; verify its backend, or use " +
-            "-ExistingTfstateBackend Separate only after migrating its state (terraform init -migrate-state).")
+        throw ("The existing Terraform backend container configured at $ConfigurationScope " +
+            "($ResourceGroupName/$StorageAccountName/$ContainerName) could not be found; refusing to select a " +
+            "different location. " +
+            "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
+            "values to create it, or delete these TFSTATE_* variables and re-run. If it holds state in another " +
+            "subscription, delete these variables, re-run, and migrate that state into the new backend " +
+            "(terraform init -migrate-state) before the next 210.")
     }
 
     Write-Ok "Verified the existing Terraform backend at ${ConfigurationScope}: $ResourceGroupName/$StorageAccountName/$ContainerName"

@@ -15,7 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Existing configured backends are validated before reuse.** The installer
   now rejects incomplete repository or environment backend settings, confirms
   the selected subscription contains the configured storage account and
-  container, and refuses to suffix or recreate an unverifiable backend.
+  container, and refuses to suffix or recreate an unverifiable backend (the
+  error names the remedy: dispatch `000` with those values when the backend was
+  never created or was torn down, or delete the variables and re-run).
+  `Separate` never replaces an environment's own non-default backend. With
+  `-SkipAzureSetup` nothing is checked in Azure and configured backends are
+  kept; `Adopt` is refused there.
 - **The destructive-plan guard validates Terraform plan shape and version.**
   Only format `1.2` with a `planned_values.root_module` object is accepted;
   unsupported or malformed documents fail closed.
@@ -194,8 +199,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only when the account is in the subscription being installed, which is
   checked, so prod in its own subscription cannot adopt a dev-subscription
   backend) or `Separate` (create this environment's own
-  backend, which starts empty — migrate first with
-  `terraform init -migrate-state`, or the next `210` plan recreates the
+  backend, which starts empty — migrate into it with
+  `terraform init -migrate-state` after that run, or the next `210` plan recreates the
   estate). Silently falling back to the defaults would have done exactly that.
   Both checks run before the GitHub App, Entra secret or any role assignment
   is created, so a refused run leaves no orphaned credentials, and an adopted

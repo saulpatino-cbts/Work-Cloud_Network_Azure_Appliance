@@ -626,8 +626,9 @@ fallback for jobs without `environment:`. When that environment has no backend o
 repository copy is not its derived default, the installer refuses until you choose:
 `-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it) — only
 when that account is in the subscription being installed, which the installer checks (so not with `-SkipAzureSetup`) — while
-`Separate` creates this environment's own, empty backend — migrate the state first
-(`terraform init -migrate-state`) or the next `210` plan recreates everything. Both checks run
+`Separate` creates this environment's own, empty backend — migrate the state into it
+(`terraform init -migrate-state`) after that run and before the next `210`, or that plan recreates
+everything. Both checks run
 before the installer creates the GitHub App or any Entra credential, so a refused run leaves
 nothing behind. A pre-#29 shared backend in the dev subscription cannot be adopted by prod, which
 now has its own subscription: use `Separate` and migrate.
@@ -635,8 +636,13 @@ Existing environment and repository backends must each specify all three values;
 configurations are refused rather than filled from another scope or defaults. Before reuse, the
 installer verifies a configured backend's storage account and container in the selected
 subscription and never suffixes an unverified account name. Unverifiable backend settings are
-refused. Choose `Separate` only after migrating the state if you intentionally want to replace
-that location. Install prod before
+refused: if the backend was never created or was torn down (`330` with
+`destroy_tfstate_backend`), dispatch `000` with those values or delete the `TFSTATE_*` variables
+and re-run. `Separate` never replaces an environment's own backend other than its derived default;
+to move it, delete that environment's `TFSTATE_*` variables, re-run, and migrate the state before
+the next `210`. With `-SkipAzureSetup` nothing is checked in Azure: environment and repository
+backends are kept as configured (and `000` later signs in to the target subscription), while
+`Adopt` is refused. Install prod before
 a dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
 subscriptions (#29) each normally has its own state account. An install made before that may still
 resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and
