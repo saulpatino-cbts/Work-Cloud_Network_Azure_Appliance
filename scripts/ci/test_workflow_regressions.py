@@ -774,6 +774,9 @@ class WorkflowRegressionTests(unittest.TestCase):
         days); `update_rc` / `show_rc` (fake exit codes); `update_noop` (an
         update that does not change the state).
         """
+        unknown = set(mock) - {"retention", "current", "update_rc", "show_rc", "update_noop"}
+        if unknown:
+            raise TypeError("run_state_soft_delete: unknown keyword(s) %s" % sorted(unknown))
         retention = mock.get("retention")
         current = mock.get("current")
         require_bash(self)
