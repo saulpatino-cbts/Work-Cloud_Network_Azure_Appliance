@@ -633,9 +633,27 @@ deletes every version), `localUsers/*`, `regenerateKey`, or the data actions
 state blobs and the Entra probe removes its probe blob; with versioning on, a deleted blob becomes
 a previous version, and deleting a previous version needs `deleteBlobVersion`
 ([Microsoft Learn, blob versioning](https://learn.microsoft.com/azure/storage/blobs/versioning-overview),
-checked 2026-12-22). While Shared Key is enabled, the account key still gives full data-plane
-access; versions and soft-deleted blobs then remain recoverable for the soft-delete window, because
-the key cannot shorten it. That residual risk ends at the Shared Key cutover below.
+checked 2026-12-22).
+
+**What stays open until the cutover and step 5 (owner residual, #157).** While Shared Key is
+enabled, Shared Key mode needs `listKeys`, and the account key is full data-plane access: Set Blob
+Service Properties through the data plane can switch blob soft-delete off, after which the key can
+delete the current blobs and every version
+([Set Blob Service Properties](https://learn.microsoft.com/rest/api/storageservices/set-blob-service-properties),
+checked 2026-12-22). Versioning and container soft-delete are control-plane settings the key cannot
+change, but a key holder can still remove the state for good. The Shared Key role also keeps
+`storageAccounts/write`, which can change the account's network rules or customer-managed-key
+settings (locking state out or making it unreadable). So **no purge path is closed until Shared Key
+is disabled (step 4) and the bootstrap has been re-run (step 5)**. After step 5 the environment
+identities hold no `listKeys`, no account write and no version delete. A `000` run whose identity
+still holds CNA Terraform State Operator or Storage Account Contributor after the cutover warns
+"step 5 pending". Out of scope here: the repository-level CI identity (subscription Contributor, see
+above) and any human or group holding Owner or Storage Blob Data Owner.
+
+**Upgrading from #41.** An environment bootstrapped by #41 has a wildcard `CNA Terraform State
+Operator` (`storageAccounts/*` minus two deletes). The bootstrap recognises that exact definition
+and narrows it in place to the allow-list above (`az role definition update`), so its existing
+assignments shrink with it. Any other difference is still refused.
 
 Re-running the bootstrap reads `allowSharedKeyAccess` (and stops if it cannot), defines the roles,
 or **refuses** an existing definition that differs from the source, assigns the two roles, and only

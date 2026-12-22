@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **No steady-state grant can purge the shared Terraform state
+- **Steady-state purge rights on the shared Terraform state are removed by
+  the Shared Key cutover
   ([#157](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/157)).**
   Builds on #41. The environment deploy identity's state roles are now
   explicit allow-lists: `CNA Terraform State Operator` (account read,
@@ -29,7 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recognises the data role by role-definition ID, never assigns the built-in
   data role, and skips the account write when Shared Key is already off.
   Re-run the bootstrap per environment, and again after the Shared Key
-  cutover. Azure-only; the AWS appliance is notified, not mirrored.
+  cutover. Until both, the Shared Key role's `listKeys` (the key can switch
+  blob soft-delete off through the data plane and delete versions) and
+  account write remain; `000` warns "step 5 pending" if the Shared Key role
+  outlives the cutover. A #41 wildcard definition is narrowed in place.
+  `000`'s protection check now fails on an unreadable account instead of
+  reporting it unprotected. Azure-only; the AWS appliance is notified, not mirrored.
 - **The deploy identity can no longer delete the shared Terraform state
   account
   ([#41](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/41)).**

@@ -1570,6 +1570,25 @@ $script:CnaStateLegacyRoleNames = @(
     "Storage Account Contributor",
     "Storage Blob Data Contributor"
 )
+# The definition #41 (PR #158) gave "CNA Terraform State Operator": the
+# built-in Storage Account Contributor's actions minus account and container
+# delete. A definition of EXACTLY this shape is narrowed in place to the
+# allow-list above; any other difference is refused as drift.
+$script:CnaSupersededStateOperatorActions = @(
+    "Microsoft.Authorization/*/read",
+    "Microsoft.Insights/alertRules/*",
+    "Microsoft.Insights/diagnosticSettings/*",
+    "Microsoft.Network/virtualNetworks/subnets/joinViaServiceEndpoint/action",
+    "Microsoft.ResourceHealth/availabilityStatuses/read",
+    "Microsoft.Resources/deployments/*",
+    "Microsoft.Resources/subscriptions/resourceGroups/read",
+    "Microsoft.Storage/storageAccounts/*",
+    "Microsoft.Support/*"
+)
+$script:CnaSupersededStateOperatorNotActions = @(
+    "Microsoft.Storage/storageAccounts/delete",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/delete"
+)
 
 function Confirm-CnaCustomRole {
     # Idempotently creates a custom RBAC role definition for permissions that
@@ -1908,6 +1927,46 @@ function Confirm-TfstateBlobProtection {
     Write-Ok "Enabled versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete on '$StorageAccountName'"
 }
 
+function Update-CnaSupersededStateOperatorRole {
+    # Narrows the #158 definition of "CNA Terraform State Operator" to the
+    # current allow-list, in place, so its existing assignments shrink rather
+    # than the run stopping on drift. Matches only that exact shape; anything
+    # else is left for Confirm-CnaCustomRole -Exact to refuse.
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([string]$SubscriptionScope)
+    $name = $script:CnaStateOperatorRoleName
+    $raw = & az role definition list --name $name --scope $SubscriptionScope --custom-role-only true --query "[0]" --output json
+    if ($LASTEXITCODE -ne 0) { throw "Failed to read custom role '$name'." }
+    $text = ($raw -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($text) -or $text -eq "null") { return }
+    $definition = $text | ConvertFrom-Json
+    $permission = @($definition.permissions)[0]
+    $sameSet = {
+        param($left, $right)
+        $l = @($left | Where-Object { $_ } | Sort-Object -Unique)
+        $r = @($right | Where-Object { $_ } | Sort-Object -Unique)
+        return (($l -join "`n") -ceq ($r -join "`n"))
+    }
+    $isSuperseded = (& $sameSet $permission.actions $script:CnaSupersededStateOperatorActions) -and
+        (& $sameSet $permission.notActions $script:CnaSupersededStateOperatorNotActions) -and
+        @($permission.dataActions).Count -eq 0 -and @($permission.notDataActions).Count -eq 0
+    if (-not $isSuperseded) { return }
+    $permission.actions = @($script:CnaStateOperatorActions)
+    $permission.notActions = @()
+    $definitionFile = [System.IO.Path]::GetTempFileName()
+    try {
+        Set-Content -Path $definitionFile -Value ($definition | ConvertTo-Json -Depth 8) -Encoding UTF8 -WhatIf:$false
+        if ($PSCmdlet.ShouldProcess($name, "narrow the #158 definition to the #157 allow-list")) {
+            & az role definition update --role-definition $definitionFile --output none
+            if ($LASTEXITCODE -ne 0) { throw "Failed to narrow custom role '$name' from its #158 definition." }
+        }
+        Write-Ok "Narrowed custom role '$name' from its #158 definition to the #157 allow-list"
+    }
+    finally {
+        Remove-Item -Path $definitionFile -Force -ErrorAction SilentlyContinue -WhatIf:$false
+    }
+}
+
 function Confirm-TfstateBackendResources {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -2075,6 +2134,7 @@ function Confirm-TfstateBackendResources {
             }
             Write-Ok "State account '$StorageAccountName' is in $authMode mode; the environment deploy SP gets '$stateRoleName'"
 
+            Update-CnaSupersededStateOperatorRole -SubscriptionScope $subscriptionScope
             Confirm-CnaCustomRole -Name $stateRoleName `
                 -Description "CNA environment deploy identity on the Terraform state storage account ($authMode mode). No delete, no blob-service or lifecycle write (#41, #157)." `
                 -Actions $stateRoleActions `

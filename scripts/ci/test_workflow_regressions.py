@@ -765,7 +765,7 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
 
-    def run_state_soft_delete(self, *, retention=None, current=None, update_rc="0", update_noop=False):
+    def run_state_soft_delete(self, *, retention=None, current=None, update_rc="0", update_noop=False, show_rc="0"):
         """Run the 000 blob-protection step against a stateful fake `az`.
 
         `current` is the account's state before the step, as the tsv the step
@@ -797,7 +797,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                 '    [[ -n "$MOCK_UPDATE_NOOP" ]] && exit 0\n'
                 '    printf "true\\ttrue\\t%s\\ttrue\\t%s\\n" "$(flag --delete-retention-days "$@")" '
                 '"$(flag --container-delete-retention-days "$@")" > "$MOCK_STATE" ;;\n'
-                '  *"blob-service-properties show"*) cat "$MOCK_STATE" ;;\n'
+                '  *"blob-service-properties show"*) [[ "$MOCK_SHOW_RC" == 0 ]] || exit "$MOCK_SHOW_RC"; cat "$MOCK_STATE" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
                 encoding="utf-8",
             )
@@ -807,7 +807,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             days = retention if retention is not None else "30"
             state.write_text((current or "true\ttrue\t30\ttrue\t30") + "\n", encoding="utf-8")
             result = subprocess.run(
-                [BASH, "-e", "-o", "pipefail", "-c", script],
+                [BASH, "-e", "-c", script],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -821,9 +821,18 @@ class WorkflowRegressionTests(unittest.TestCase):
                     "MOCK_CALLS": str(calls),
                     "MOCK_UPDATE_RC": update_rc,
                     "MOCK_UPDATE_NOOP": "1" if update_noop else "",
+                    "MOCK_SHOW_RC": show_rc,
                 },
             )
             return result, calls.read_text() if calls.exists() else ""
+
+    def test_a_failed_protection_read_is_reported_as_one(self):
+        # GitHub runs the step with `bash -e` and no pipefail (the harness
+        # mirrors that), so the step must not let `tr` hide a failed read.
+        result, calls = self.run_state_soft_delete(show_rc="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not read the blob-service properties", result.stdout)
+        self.assertEqual(calls, "")
 
     def test_state_backend_soft_delete_defaults_to_thirty_days(self):
         # #35: blob and container soft-delete protect the state backend.
@@ -952,6 +961,91 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertIn("--role %s" % self.DATA_ROLE_GUID, calls)
         self.assertIn("--scope /subscriptions/sub-synthetic/rg/st/blobServices/default/containers/tfstate", calls)
         self.assertNotIn("Storage Blob Data Contributor", calls)
+
+    SHARED_KEY_ROLE_GUID = "a1a2a3a4-1111-4222-8333-944455556666"
+    STORAGE_ACCOUNT_CONTRIBUTOR_GUID = "17d1049b-9a84-46fb-8f53-869881c3d3ab"
+
+    def run_post_cutover_role_check(self, *, shared_key="false", held="", list_rc="0"):
+        require_bash(self)
+        workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
+        step = next(
+            s for s in workflow["jobs"]["bootstrap"]["steps"]
+            if s.get("name") == "Flag a write-capable state role left after the Shared Key cutover"
+        )
+        self.assertEqual(step["env"]["BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID"], self.STORAGE_ACCOUNT_CONTRIBUTOR_GUID)
+        script = (
+            step["run"]
+            .replace("${{ secrets.AZURE_SUBSCRIPTION_ID }}", "sub-synthetic")
+            .replace("${{ secrets.AZURE_CLIENT_ID }}", "client-synthetic")
+        )
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            az = path / "az"
+            az.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "%s\\n" "$*" >> "$MOCK_CALLS"\n'
+                'case "$*" in\n'
+                '  "storage account show"*) printf "/subscriptions/sub-synthetic/rg/st\\n%s\\n" "$MOCK_SHARED_KEY" ;;\n'
+                '  "ad sp show"*) echo "oid-synthetic" ;;\n'
+                '  "role definition list"*) echo "$MOCK_SHARED_KEY_ROLE_ID" ;;\n'
+                '  "role assignment list"*) [[ "$MOCK_LIST_RC" == 0 ]] || exit "$MOCK_LIST_RC"; printf "%b" "$MOCK_HELD" ;;\n'
+                '  *) exit 99 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            az.chmod(0o755)
+            calls = path / "calls"
+            summary = path / "summary"
+            result = subprocess.run(
+                [BASH, "-e", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                    "SHARED_KEY_STATE_ROLE_NAME": step["env"]["SHARED_KEY_STATE_ROLE_NAME"],
+                    "BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID": step["env"]["BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID"],
+                    "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
+                    "TFSTATE_RG": "rg-synthetic",
+                    "MOCK_SHARED_KEY": shared_key,
+                    "MOCK_SHARED_KEY_ROLE_ID": self.SHARED_KEY_ROLE_GUID,
+                    "MOCK_HELD": held,
+                    "MOCK_LIST_RC": list_rc,
+                    "MOCK_CALLS": str(calls),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                },
+            )
+            return result, calls.read_text() if calls.exists() else ""
+
+    def test_a_shared_key_state_role_left_after_the_cutover_is_flagged(self):
+        # #157 review F2: a skipped step 5 leaves storageAccounts/write behind.
+        held = "/providers/Microsoft.Authorization/roleDefinitions/%s\\n" % self.SHARED_KEY_ROLE_GUID.upper()
+        result, calls = self.run_post_cutover_role_check(held=held)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("::warning::Shared Key is disabled", result.stdout)
+        self.assertIn("CNA Terraform State Operator", result.stdout)
+        self.assertIn("step 5", result.stdout)
+        self.assertIn("--include-inherited", calls)
+        held = "/providers/Microsoft.Authorization/roleDefinitions/%s\\n" % self.STORAGE_ACCOUNT_CONTRIBUTOR_GUID
+        result, _ = self.run_post_cutover_role_check(held=held)
+        self.assertIn("still holds: Storage Account Contributor", result.stdout)
+
+    def test_the_post_cutover_check_is_quiet_when_step_five_was_done(self):
+        held = "/providers/Microsoft.Authorization/roleDefinitions/0f0e0d0c-1111-4222-8333-944455556666\\n"
+        result, _ = self.run_post_cutover_role_check(held=held)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_the_post_cutover_check_only_reads_and_skips_before_the_cutover(self):
+        result, calls = self.run_post_cutover_role_check(shared_key="true")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("role assignment list", calls)
+        result, calls = self.run_post_cutover_role_check(list_rc="1")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("::warning::Could not list", result.stdout)
+        for verb in ("create", "delete", "update", "set"):
+            self.assertNotRegex(calls, r"(?m)^\S+ \S+ %s\b" % verb)
 
         result, calls = self.run_state_data_role_check(data_role_id="")
         self.assertNotEqual(result.returncode, 0)
@@ -5986,7 +6080,8 @@ class EntraProbeBehaviourTests(unittest.TestCase):
         self.assertEqual(leftover, [])
         self.assertNotIn("::warning::", result.stdout)
         self.assertNotIn("could not be removed", result.stdout)
-        self.assertIn("Storage Blob Data Contributor", result.stdout)
+        self.assertIn("CNA Terraform State Data Operator", result.stdout)
+        self.assertNotIn("Storage Blob Data Contributor", result.stdout)
 
     def test_persistent_cleanup_failure_is_surfaced_and_fails(self):
         result, calls, leftover = self.probe("delete_fails")

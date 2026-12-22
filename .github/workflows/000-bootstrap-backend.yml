@@ -344,6 +344,9 @@ jobs:
         env:
           TFSTATE_SOFT_DELETE_RETENTION_DAYS: ${{ vars.TFSTATE_SOFT_DELETE_RETENTION_DAYS || '30' }}
         run: |
+          # GitHub runs this with `bash -e` and no pipefail; without it a failed
+          # `az ... show` below would be hidden by `tr` and read as "unprotected".
+          set -o pipefail
           if ! [[ "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" =~ ^[1-9][0-9]{0,2}$ ]] \
             || (( 10#$TFSTATE_SOFT_DELETE_RETENTION_DAYS > 365 )); then
             echo "::error::TFSTATE_SOFT_DELETE_RETENTION_DAYS must be an integer from 1 to 365; got '$TFSTATE_SOFT_DELETE_RETENTION_DAYS'."
@@ -615,6 +618,63 @@ jobs:
             exit 1
           fi
           echo "proved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Flag a write-capable state role left after the Shared Key cutover
+        # #157 step 5: once allowSharedKeyAccess is false, the installer gives
+        # this identity the read-only "(Entra ID)" state role and removes the
+        # Shared Key one, which holds storageAccounts/write (it could change
+        # encryption, network rules or blob-service properties). Nothing else
+        # notices a skipped step 5, so this run says so. It only reads, and
+        # warns rather than fails: the deployment still works.
+        env:
+          SHARED_KEY_STATE_ROLE_NAME: CNA Terraform State Operator
+          BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID: 17d1049b-9a84-46fb-8f53-869881c3d3ab
+        run: |
+          SUBSCRIPTION_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
+          ALLOWED=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query "[id, allowSharedKeyAccess]" --output tsv) || {
+            echo "::warning::Could not read '${TFSTATE_STORAGE_ACCOUNT}'; the post-cutover role check did not run."
+            exit 0
+          }
+          STORAGE_ID=$(printf '%s\n' "$ALLOWED" | sed -n 1p)
+          SHARED_KEY=$(printf '%s\n' "$ALLOWED" | sed -n 2p)
+          if [[ "$SHARED_KEY" != "false" ]]; then
+            echo "Shared Key is still allowed on '${TFSTATE_STORAGE_ACCOUNT}'; the Shared Key state role is expected until the cutover."
+            exit 0
+          fi
+          CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv) || CLIENT_OID=""
+          SHARED_KEY_ROLE_ID=$(az role definition list \
+            --name "$SHARED_KEY_STATE_ROLE_NAME" \
+            --custom-role-only true \
+            --scope "/subscriptions/$SUBSCRIPTION_ID" \
+            --query "[0].name" --output tsv) || SHARED_KEY_ROLE_ID=""
+          if [[ -z "$CLIENT_OID" ]] || ! HELD=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$STORAGE_ID" \
+            --include-inherited \
+            --query "[].roleDefinitionId" --output tsv); then
+            echo "::warning::Could not list this identity's roles on '${TFSTATE_STORAGE_ACCOUNT}'; the post-cutover role check did not run."
+            exit 0
+          fi
+          LEFT=()
+          while IFS= read -r id; do
+            guid="${id##*/}"
+            guid="${guid,,}"
+            if [[ -n "$SHARED_KEY_ROLE_ID" && "$guid" == "${SHARED_KEY_ROLE_ID,,}" ]]; then
+              LEFT+=("$SHARED_KEY_STATE_ROLE_NAME")
+            elif [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
+              LEFT+=("Storage Account Contributor")
+            fi
+          done <<< "$HELD"
+          if (( ${#LEFT[@]} > 0 )); then
+            echo "::warning::Shared Key is disabled on '${TFSTATE_STORAGE_ACCOUNT}', but this identity still holds: ${LEFT[*]}. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment (README, Terraform state backend, step 5) to replace it with the read-only Entra ID state role."
+            echo "Post-cutover step 5 pending: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No write-capable state role remains on '${TFSTATE_STORAGE_ACCOUNT}' for this identity."
+          fi
 
       - name: Summary
         run: |

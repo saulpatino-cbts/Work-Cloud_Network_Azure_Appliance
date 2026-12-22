@@ -829,11 +829,18 @@ function az {
             $S.definitions[$d.Name] = @{ actions = @($d.Actions); notActions = @($d.NotActions); dataActions = @($d.DataActions); notDataActions = @($d.NotDataActions); scopes = @($d.AssignableScopes) }
             return
         }
+        '^role definition update' {
+            $d = Get-Content (Get-Flag $a '--role-definition') -Raw | ConvertFrom-Json -AsHashtable
+            $p = @($d.permissions)[0]
+            $S.definitions[$d.roleName] = @{ actions = @($p.actions); notActions = @($p.notActions); dataActions = @($p.dataActions); notDataActions = @($p.notDataActions); scopes = @($d.assignableScopes) }
+            return
+        }
         '^role definition list' {
             $name = Get-Flag $a '--name'
             if (-not $S.definitions.ContainsKey($name)) { return }
             $d = $S.definitions[$name]
             switch -Regex ($query) {
+                '^\[0\]$' { return (ConvertTo-Json -Depth 6 -Compress -InputObject @{ roleName = $name; permissions = @(@{ actions = @($d.actions); notActions = @($d.notActions); dataActions = @($d.dataActions); notDataActions = @($d.notDataActions) }); assignableScopes = @($d.scopes) }) }
                 'roleName' { return $name }
                 'notDataActions' { return (@{ notData = @($d.notDataActions).Count; scopes = (@($d.scopes) -join ',') } | ConvertTo-Json -Compress) }
                 'notActions' { return @($d.notActions) }
@@ -973,6 +980,47 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
              ("CNA Terraform State Data Operator", CONTAINER_ID)},
         )
 
+    SUPERSEDED = {
+        "actions": [
+            "Microsoft.Authorization/*/read",
+            "Microsoft.Insights/alertRules/*",
+            "Microsoft.Insights/diagnosticSettings/*",
+            "Microsoft.Network/virtualNetworks/subnets/joinViaServiceEndpoint/action",
+            "Microsoft.ResourceHealth/availabilityStatuses/read",
+            "Microsoft.Resources/deployments/*",
+            "Microsoft.Resources/subscriptions/resourceGroups/read",
+            "Microsoft.Storage/storageAccounts/*",
+            "Microsoft.Support/*",
+        ],
+        "notActions": [
+            "Microsoft.Storage/storageAccounts/delete",
+            "Microsoft.Storage/storageAccounts/blobServices/containers/delete",
+        ],
+        "dataActions": [], "notDataActions": [], "scopes": ["/subscriptions/sub"],
+    }
+
+    def test_the_pr_158_definition_is_narrowed_in_place(self):
+        # Review F3: an environment bootstrapped by #158 alone upgrades rather
+        # than stopping on drift, and its wildcard (blobServices/write,
+        # managementPolicies/write) is gone afterwards.
+        out, calls, state = self.run_installer(
+            assignments=[{"id": "s1", "principal": "oid-env", "role": "CNA Terraform State Operator", "scope": STORAGE_ID}],
+            definitions={"CNA Terraform State Operator": dict(self.SUPERSEDED)},
+        )
+        self.assertIn("RESULT=ok", out)
+        self.assertIsNotNone(self.index(calls, "role definition update"))
+        narrowed = state["definitions"]["CNA Terraform State Operator"]
+        self.assertEqual(sorted(narrowed["actions"]), sorted(StateAccountRoleTests.SHARED_KEY_ACTIONS))
+        self.assertEqual(narrowed["notActions"], [])
+        env_create = next(i for i, c in enumerate(calls) if "role assignment create" in c and "oid-env" in c)
+        self.assertLess(self.index(calls, "role definition update"), env_create)
+
+    def test_any_other_drift_in_the_state_role_is_still_refused(self):
+        drifted = dict(self.SUPERSEDED, actions=self.SUPERSEDED["actions"] + ["Microsoft.Storage/*/write"])
+        out, calls, _ = self.run_installer(definitions={"CNA Terraform State Operator": drifted})
+        self.assertIn("RESULT=error", out)
+        self.assertIsNone(self.index(calls, "role definition update"))
+        self.assertFalse([c for c in calls if "role assignment create" in c and "oid-env" in c])
     def test_a_failed_assignment_removes_nothing(self):
         out, calls, state = self.run_installer(
             assignments=list(self.LEGACY), createFails=["CNA Terraform State Data Operator"])

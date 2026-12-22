@@ -11,7 +11,7 @@
 #   "false"     -> the same legacy behaviour, stated explicitly.
 #   "true"      -> also `use_azuread_auth=true`: the backend uses the OIDC
 #                  identity's Entra ID token against the data plane, which needs
-#                  Storage Blob Data Contributor on the state container and works
+#                  CNA Terraform State Data Operator on the state container and works
 #                  with Shared Key disabled on the account.
 #
 # Anything else ("True", "yes", "1", a typo) fails the step: a value nobody can
