@@ -2294,7 +2294,7 @@ if (-not $SkipAzureSetup) {
         Write-Ok "Adopting the existing Terraform state backend $adoptedTfstateGroup/$adoptedTfstateAccount"
     }
 } elseif ($tfstateBackendSource -eq "adopted") {
-    Write-Warn "-SkipAzureSetup: the adopted backend was not checked against the target subscription; it must be in the subscription this environment deploys to."
+    throw "-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup (the account must be in the subscription being installed); run without -SkipAzureSetup, or use -ExistingTfstateBackend Separate."
 }
 
 $githubAppName = "CNA Assessment Tool"

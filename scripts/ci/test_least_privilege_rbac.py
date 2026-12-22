@@ -785,6 +785,7 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
             source[adopt:adopt + 800],
             "Adopt must prove the account is in the subscription being installed",
         )
+        self.assertIn("-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup", source)
 
     def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
         source = BOOTSTRAP.read_text(encoding="utf-8")
