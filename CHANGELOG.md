@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exclusions were dropped or whose actions were widened.
   `330 destroy_tfstate_backend` therefore needs a separate, per-run operator
   grant. Container deletion through Storage Blob Data Contributor and purge
-  through Shared Key remain, tracked as a follow-up (README "Terraform state
+  through Shared Key remain, tracked in
+  [#157](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/157)
+  (README "Terraform state
   backend"). Re-run the bootstrap per environment to apply it. Azure-only: no
   sibling mirror.
 - **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,

@@ -694,13 +694,27 @@ class StateAccountRoleTests(unittest.TestCase):
 
     def test_the_helper_writes_and_enforces_not_actions(self):
         self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
-        self.assertRegex(self.text, r"exists without required NotActions")
-        self.assertRegex(self.text, r"exists with actions outside its definition")
+        # Guard condition and its throw together: deleting the `if`, or making it
+        # unreachable, must fail here rather than leave a message with no trigger.
+        self.assertRegex(
+            self.text,
+            r"if \(\$missing\.Count -gt 0\) \{\s*throw \"[^\"]*exists without required NotActions",
+        )
+        self.assertRegex(
+            self.text,
+            r"if \(\$extra\.Count -gt 0\) \{\s*throw \"[^\"]*exists with actions outside its definition",
+        )
+        self.assertRegex(
+            self.text,
+            r"if \(\$shape\.data -ne 0 -or \$shape\.notData -ne 0 -or "
+            r"\$shape\.scopes -ne \$SubscriptionScope\) \{\s*throw",
+        )
 
     def test_the_legacy_removal_is_confirmed_not_assumed(self):
         self.assertRegex(
             self.text,
-            r"Could not confirm that Storage Account Contributor was removed",
+            r'if \(\$LASTEXITCODE -ne 0 -or \$legacyCount -ne "0"\) \{\s*'
+            r"throw \"Could not confirm that Storage Account Contributor was removed",
             "Remove-CnaRoleAssignmentIfExists returns silently on a list failure; the "
             "state-account call must confirm the delete-capable role is gone (Azure #41).",
         )

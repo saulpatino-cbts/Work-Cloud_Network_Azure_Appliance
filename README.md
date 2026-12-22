@@ -631,7 +631,7 @@ container's Storage Blob Data Contributor itself carries `…/blobServices/conta
 the container stays deletable; `blobServices/write` can shorten soft-delete first; and while Shared
 Key is enabled, `listKeys` gives full data-plane delete, blob versions included. Closing that path
 needs a narrowed state-data role (which `000`'s grant check must recognise) and the Shared Key
-cutover below; it is tracked as a separate #41 follow-up.
+cutover below; it is tracked in #157.
 
 `TFSTATE_USE_AZUREAD_AUTH` may be set per environment (the dev environment, and `hub` for prod) or
 at repository level; an environment value overrides the repository value for jobs that run under

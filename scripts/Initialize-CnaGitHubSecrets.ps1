@@ -1560,6 +1560,12 @@ function Confirm-CnaCustomRole {
             if ($extra.Count -gt 0) {
                 throw "Custom role '$Name' exists with actions outside its definition: $($extra -join ', '). Restore it before re-running."
             }
+            $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{data: length(permissions[0].dataActions), notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to read the data actions and scopes of custom role '$Name'." }
+            $shape = ($existingShape -join "`n") | ConvertFrom-Json
+            if ($shape.data -ne 0 -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
+                throw "Custom role '$Name' exists with data actions or assignable scopes outside its definition. Restore it before re-running."
+            }
         }
         Write-Ok "Custom role exists: $Name"
         return
@@ -1816,7 +1822,7 @@ function Confirm-TfstateBackendResources {
     # other's state account (#41). The container-delete exclusion takes full
     # effect only once the Storage Blob Data Contributor below is narrowed too:
     # that built-in role also carries blobServices/containers/delete (tracked
-    # in the #41 follow-up). Deleting the backend (330 destroy_tfstate_backend) is
+    # in #157). Deleting the backend (330 destroy_tfstate_backend) is
     # therefore NOT a steady-state right: it needs a separate, time-limited
     # grant made by an operator for that run (README "Terraform state backend").
     #
