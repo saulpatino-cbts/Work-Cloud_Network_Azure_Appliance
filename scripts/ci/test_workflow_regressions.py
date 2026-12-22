@@ -6031,14 +6031,17 @@ exit 0
 #: AZURE #132 / AWS #171. The approval-gate digest algorithm is duplicated in
 #: the AWS appliance, and the two copies are not whole-file identical (each
 #: docstring argues from its own inputs), so `sibling_shared_files.py` cannot
-#: hold it. What both copies must agree on is behaviour, so the guard pins
-#: behaviour: a corpus of plans and the digest each must produce.
+#: hold the script. What both copies must agree on is behaviour, so the guard
+#: pins behaviour: a corpus of plans and the digest each must produce. The
+#: corpus is byte-identical in both repositories and is a manifest row, so
+#: an unrecorded edit to either copy fails its offline guard.
 FINGERPRINT_VECTORS = Path(__file__).resolve().parent / "plan_fingerprint_vectors.json"
-#: The revisions whose two copies were both run over the corpus and agreed.
-#: Provenance for a reviewer, not something this test can re-check offline.
+#: The revisions whose two copies were both run over the current corpus and
+#: agreed. Provenance for a reviewer, not something this test can re-check
+#: offline. The first twenty vectors also agreed at Azure 3441e7e / AWS 56a4f8f.
 FINGERPRINT_VECTORS_AGREED_AT = {
-    "Work-Cloud_Network_Azure_Appliance": "3441e7e",
-    "Work-Cloud_Network_AWS_Appliance": "56a4f8f",
+    "Work-Cloud_Network_Azure_Appliance": "cb4948d",
+    "Work-Cloud_Network_AWS_Appliance": "edf3a05",
 }
 FINGERPRINT_SENTINEL = "raises:SentinelCollision"
 
@@ -6091,6 +6094,16 @@ FINGERPRINT_MUTATIONS = (
     ("non-ASCII escaped", "ensure_ascii=False", "ensure_ascii=True"),
     ("variables not hashed", '"variables": plan.get("variables") or {},', '"variables": {},'),
     ("graph order hashed", "resources.sort(key=", "sorted(resources, key="),
+    (
+        "deposed no longer orders a replace",
+        'resources.sort(key=lambda record: (str(record["address"]), str(record["deposed"])))',
+        'resources.sort(key=lambda record: str(record["address"]))',
+    ),
+    (
+        "only the first folded name is checked for a sentinel",
+        "tokens = [_token(name) for name in names]",
+        "tokens = [_token(name) for name in names[:1]]",
+    ),
 )
 
 
@@ -6142,11 +6155,13 @@ class PlanFingerprintVectorTests(unittest.TestCase):
         self.assertEqual(len(vectors), len(_fingerprint_vectors()), "duplicate vector id")
         outcomes = {}
         for vector_id, vector in vectors.items():
+            # Dash grouping is presentation, not part of a digest.
+            expect = vector["expect"].replace("-", "")
             if "same_as" in vector:
-                self.assertEqual(vector["expect"], vectors[vector["same_as"]]["expect"])
-            elif vector["expect"] != FINGERPRINT_SENTINEL:
-                self.assertNotIn(vector["expect"], outcomes, (vector_id, outcomes))
-                outcomes[vector["expect"]] = vector_id
+                self.assertEqual(expect, vectors[vector["same_as"]]["expect"].replace("-", ""))
+            elif expect != FINGERPRINT_SENTINEL:
+                self.assertNotIn(expect, outcomes, (vector_id, outcomes))
+                outcomes[expect] = vector_id
         self.assertTrue(any(v["expect"] == FINGERPRINT_SENTINEL for v in vectors.values()))
         self.assertTrue(any(v["names"] for v in vectors.values()))
 
