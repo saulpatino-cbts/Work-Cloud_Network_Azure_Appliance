@@ -90,14 +90,16 @@ The AWS sibling has since adopted the same mechanism for `github_token` alone
 below refuses; that refusal is ported back here by AZURE #130. The two files
 are still NOT byte-identical -- each docstring argues from its own appliance's
 inputs -- so neither repository should pretend they are, and neither lists this
-file in `scripts/ci/sibling_shared_files.py`, which works on whole files and
-deliberately holds eleven. Changing the algorithm in one is a cross-repo
-notification, not a local edit. What detects drift is behavioural rather than
-textual (AZURE #132): `PlanFingerprintVectorTests` in
+file in `scripts/ci/sibling_shared_files.py`, which works on whole files.
+Changing the algorithm in one is a cross-repo notification, not a local edit.
+What detects drift is behavioural rather than textual (AZURE #132):
+`PlanFingerprintVectorTests` in
 `test_workflow_regressions.py` requires the digests recorded in
 `plan_fingerprint_vectors.json`, which both copies produced when they were
-recorded. It proves this copy still agrees with them; only the same file and
-test in the sibling can prove that copy does.
+recorded. The vector file is byte-identical in both repositories and is a row
+in `sibling_shared_files.py`. The offline guard catches an edit to the vectors
+without a corresponding digest update; only running the same vectors in the
+sibling proves that copy still agrees.
 
 Usage:
   terraform show -json tfplan | python3 plan_fingerprint.py

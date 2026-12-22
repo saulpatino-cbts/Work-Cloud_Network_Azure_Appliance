@@ -915,6 +915,108 @@
         "output_changes": {}
       },
       "expect": "sha256:e4c6-aace-63ec-3387-3054-26c0-21bc-c1c3-ddd6-ff8a-318e-7d3a-e20f-4a20-5b6d-f9ae"
+    },
+    {
+      "id": "deposed-current-first",
+      "why": "the same replace listed current object first: deposed must still order the pair, so this is the deposed digest",
+      "names": [],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "terraform_data.a"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          },
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "delete"
+              ],
+              "before": null,
+              "after": {},
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            },
+            "deposed": "00000001"
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "sha256:2ca9-abc0-27bd-21b9-6370-cbd9-eb4b-6a95-9ff8-70e9-8ec2-1a1e-cb9d-d1b8-63d4-536b",
+      "same_as": "deposed"
+    },
+    {
+      "id": "sentinel-second-name",
+      "why": "a token for the second folded name is refused too, not only the first",
+      "names": [
+        "job_value",
+        "other_value"
+      ],
+      "plan": {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "variables": {
+          "environment": {
+            "value": "dev"
+          },
+          "job_value": {
+            "value": "vector-only-job-value-0001"
+          },
+          "other_value": {
+            "value": "vector-only-other-value-0002"
+          }
+        },
+        "resource_changes": [
+          {
+            "address": "terraform_data.a",
+            "mode": "managed",
+            "type": "terraform_data",
+            "name": "a",
+            "provider_name": "terraform.io/builtin/terraform",
+            "change": {
+              "actions": [
+                "create"
+              ],
+              "before": null,
+              "after": {
+                "input": "<neutralised:other_value>"
+              },
+              "after_unknown": {},
+              "before_sensitive": false,
+              "after_sensitive": {}
+            }
+          }
+        ],
+        "output_changes": {}
+      },
+      "expect": "raises:SentinelCollision"
     }
   ]
 }
