@@ -47,28 +47,33 @@ import os
 import sys
 
 
-def main() -> int:
+def _protected_targets() -> tuple[set[str], set[str], str] | None:
+    """Read the protected types and addresses, or print why and return None."""
     types = {t.strip() for t in os.environ.get("PROTECTED_RESOURCE_TYPES", "").split(",") if t.strip()}
     raw_addresses = os.environ.get("PROTECTED_RESOURCE_ADDRESSES", "")
+    label = os.environ.get("PLAN_LABEL", "plan")
     if '"' in raw_addresses:
         print("::error::PROTECTED_RESOURCE_ADDRESSES does not support quoted instance keys; use protected resource types.", file=sys.stderr)
-        return 1
+        return None
     addresses = {
         address.strip()
         for address in raw_addresses.split(",")
         if address.strip()
     }
-    label = os.environ.get("PLAN_LABEL", "plan")
     if not types and not addresses:
         print(f"::error::No protected resource types or addresses configured for {label}.", file=sys.stderr)
-        return 1
+        return None
+    return types, addresses, label
 
+
+def _load_plan():
     if len(sys.argv) > 1:
         with open(sys.argv[1], encoding="utf-8") as f:
-            plan = json.load(f)
-    else:
-        plan = json.load(sys.stdin)
+            return json.load(f)
+    return json.load(sys.stdin)
 
+
+def _missing_plan_keys(plan) -> list[str]:
     # Fail closed on anything that is not a Terraform plan document. Without
     # this the guard reports success on `{}`, `[]`, `null` or a JSON fragment:
     # `resource_changes` is absent, nothing is examined and the apply proceeds.
@@ -83,10 +88,32 @@ def main() -> int:
     #     `planned_values` is present in every plan, empty or not.
     #
     # Behaviour as verified by the AWS appliance on Terraform v1.17.2 (AWS #52).
-    missing = [
+    return [
         key for key in ("format_version", "planned_values")
         if not isinstance(plan, dict) or key not in plan
     ]
+
+
+def _offending_changes(plan, types: set[str], addresses: set[str]) -> list[tuple[str, str, str]]:
+    offending = []
+    for change in plan.get("resource_changes") or []:
+        actions = set((change.get("change") or {}).get("actions") or [])
+        if "delete" in actions and (
+            change.get("type") in types or change.get("address") in addresses
+        ):
+            kind = "replaced" if "create" in actions else "destroyed"
+            offending.append((change.get("address", "?"), change.get("type"), kind))
+    return offending
+
+
+def main() -> int:
+    targets = _protected_targets()
+    if targets is None:
+        return 1
+    types, addresses, label = targets
+
+    plan = _load_plan()
+    missing = _missing_plan_keys(plan)
     if missing:
         print(
             f"::error::{label}: input is not a Terraform plan document "
@@ -98,15 +125,7 @@ def main() -> int:
         )
         return 1
 
-    offending = []
-    for change in plan.get("resource_changes") or []:
-        actions = set((change.get("change") or {}).get("actions") or [])
-        if "delete" in actions and (
-            change.get("type") in types or change.get("address") in addresses
-        ):
-            kind = "replaced" if "create" in actions else "destroyed"
-            offending.append((change.get("address", "?"), change.get("type"), kind))
-
+    offending = _offending_changes(plan, types, addresses)
     if offending:
         for address, rtype, kind in offending:
             print(
@@ -119,7 +138,6 @@ def main() -> int:
 
     print(f"{label}: no protected resource ({', '.join(sorted(types | addresses))}) is destroyed or replaced.")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
