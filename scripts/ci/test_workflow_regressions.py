@@ -765,13 +765,17 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertIn("No soft-deleted", result.stdout)
         self.assertEqual(calls, "")
 
-    def run_state_soft_delete(self, *, retention=None, current=None, update_rc="0", update_noop=False, show_rc="0"):
+    def run_state_soft_delete(self, **mock):
         """Run the 000 blob-protection step against a stateful fake `az`.
 
-        `current` is the account's state before the step, as the tsv the step
-        queries: versioning, blob enabled, blob days, container enabled,
-        container days. An update rewrites it from its flags unless `update_noop`.
+        Keywords: `retention` (the variable, default "30"); `current`, the
+        account's state before the step as the tsv the step queries
+        (versioning, blob enabled, blob days, container enabled, container
+        days); `update_rc` / `show_rc` (fake exit codes); `update_noop` (an
+        update that does not change the state).
         """
+        retention = mock.get("retention")
+        current = mock.get("current")
         require_bash(self)
         workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
         step = next(
@@ -819,9 +823,9 @@ class WorkflowRegressionTests(unittest.TestCase):
                     "TFSTATE_RG": "rg-synthetic",
                     "MOCK_STATE": str(state),
                     "MOCK_CALLS": str(calls),
-                    "MOCK_UPDATE_RC": update_rc,
-                    "MOCK_UPDATE_NOOP": "1" if update_noop else "",
-                    "MOCK_SHOW_RC": show_rc,
+                    "MOCK_UPDATE_RC": mock.get("update_rc", "0"),
+                    "MOCK_UPDATE_NOOP": "1" if mock.get("update_noop") else "",
+                    "MOCK_SHOW_RC": mock.get("show_rc", "0"),
                 },
             )
             return result, calls.read_text() if calls.exists() else ""
