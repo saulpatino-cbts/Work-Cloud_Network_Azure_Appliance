@@ -15,7 +15,7 @@ What it refuses to let through:
   2. A shared file that has been deleted while still listed.
   3. A file that declares its own byte-identity marker but is absent from the
      manifest -- the manifest cannot shrink past the one file that announces
-     itself. One, not thirteen: see BYTE_IDENTITY_MARKER in the manifest for why
+     itself. One, not fourteen: see BYTE_IDENTITY_MARKER in the manifest for why
      the phrase is not loosened to catch more.
   4. An empty manifest, or a manifest whose rows carry no reason. A guard that
      reads nothing must fail, not pass.
@@ -57,10 +57,10 @@ ROOT = Path(__file__).resolve().parents[2]
 #: How many rows the manifest holds, and the word the documents use for it.
 #: Stated as a literal here so that dropping a row fails rather than silently
 #: shrinking what is checked.
-THIRTEEN = 13
-THIRTEEN_IN_WORDS = "thirteen"
+FOURTEEN = 14
+FOURTEEN_IN_WORDS = "fourteen"
 
-#: The documents that state the count. All of them must agree with THIRTEEN, so
+#: The documents that state the count. All of them must agree with FOURTEEN, so
 #: removing a file from coverage is a four-place edit no reviewer can miss.
 COUNT_IS_STATED_IN = (
     "CLAUDE.md",
@@ -103,7 +103,7 @@ class SharedFileManifestTests(unittest.TestCase):
     def test_a_file_that_declares_the_marker_cannot_leave_the_manifest(self):
         # The one file that announces its own sharing in the exact phrase is
         # discovered rather than listed, so dropping it from the manifest
-        # fails here. The other twelve have no such signal, and the phrase is
+        # fails here. The other thirteen have no such signal, and the phrase is
         # deliberately not loosened to catch more -- BYTE_IDENTITY_MARKER in
         # the manifest explains which workflow comments a looser phrase would
         # sweep in, and why those files must NOT be byte-identical.
@@ -156,11 +156,11 @@ class SharedFileManifestTests(unittest.TestCase):
         # test_workflow_regressions.py already uses for the COSIGN_VERSION pin
         # after a stale count went unnoticed in the sibling.
         #
-        # The manifest itself is a fourteenth shared file and is not a row: a
-        # file cannot record its own digest. THIRTEEN is the number of rows.
+        # The manifest itself is a fifteenth mirrored file and is not a row:
+        # a file cannot record its own digest. FOURTEEN is the number of rows.
         self.assertEqual(
             len(shared.SHARED_WITH_SIBLING),
-            THIRTEEN,
+            FOURTEEN,
             "a row was added to or removed from the shared-file manifest. That "
             "is a change in what is checked for divergence with the sibling, "
             "not housekeeping: say so, update the count in CLAUDE.md, in the "
@@ -171,7 +171,7 @@ class SharedFileManifestTests(unittest.TestCase):
             with self.subTest(document=relative):
                 # Lowercased: the workflow comment opens a sentence with it.
                 self.assertIn(
-                    THIRTEEN_IN_WORDS,
+                    FOURTEEN_IN_WORDS,
                     (ROOT / relative).read_text(encoding="utf-8").lower(),
                     "%s no longer states how many files are shared with the "
                     "sibling, so a row could leave the manifest with nothing "

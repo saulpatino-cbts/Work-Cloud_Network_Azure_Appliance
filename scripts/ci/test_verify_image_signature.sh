@@ -254,10 +254,10 @@ fi
 export MOCK_COSIGN_ARGS_LOG="${WORK}/cosign-args"
 
 expect_role_annotation() {
-  local description="$1" expected="$2"
+  local description="$1" expected="$2" role="${3:-api}"
   if [[ "$expected" == "present" ]]; then
-    grep -Eq '^verify -a role=api ' "$MOCK_COSIGN_ARGS_LOG" || {
-      echo "FAIL: ${description}: cosign verify did not receive -a role=api" >&2; cat "$MOCK_COSIGN_ARGS_LOG" >&2; exit 1; }
+    grep -Eq "^verify -a role=${role} " "$MOCK_COSIGN_ARGS_LOG" || {
+      echo "FAIL: ${description}: cosign verify did not receive -a role=${role}" >&2; cat "$MOCK_COSIGN_ARGS_LOG" >&2; exit 1; }
   else
     if grep -Eq '^verify( | .* )-a( |$)' "$MOCK_COSIGN_ARGS_LOG"; then
       echo "FAIL: ${description}: cosign verify received -a while the role is not required" >&2; exit 1
@@ -305,26 +305,104 @@ if [[ "$(grep -Ec '^verify -a role=api ' "$MOCK_COSIGN_ARGS_LOG")" -ne 2 ]]; the
 fi
 
 # Required, and the digest predates core #207 (no annotation) or names another
-# role: the failure names the role, not the timestamp.
+# role: the failure names the role, not the timestamp. The same branch catches
+# a genuine transposition, so its advice must send the operator to the
+# reference first and never tell them to switch the control off.
+expect_wrong_role_advice() {
+  local description="$1"
+  if ! grep -Fq "names the intended role and digest" "$WORK/stderr"; then
+    echo "FAIL: ${description}: the advice does not send the operator to the reference" >&2
+    cat "$WORK/stderr" >&2
+    exit 1
+  fi
+  # The refusal line must not steer the operator toward the switch at all: any
+  # mention of the variable, or of turning, setting, unsetting or disabling
+  # something off, is refused rather than enumerating phrasings.
+  if grep -F "but not as role" "$WORK/stderr" | grep -Eiq 'REQUIRE_SIGNED_IMAGE_ROLE|(^|[^a-z])off([^a-z]|$)|unset|disabl|false'; then
+    echo "FAIL: ${description}: the advice tells the operator to turn the role requirement off" >&2
+    cat "$WORK/stderr" >&2
+    exit 1
+  fi
+}
+
 export REQUIRE_SIGNED_IMAGE_ROLE=true
 MOCK_SIGNED_ROLE="" expect_failure "pre-#207 digest with the role required" "but not as role 'api'" api "$PINNED_REF"
+expect_wrong_role_advice "pre-#207 digest with the role required"
 MOCK_SIGNED_ROLE=web expect_failure "digest signed as another role" "but not as role 'api'" api "$PINNED_REF"
+expect_wrong_role_advice "digest signed as another role"
 # No signature from the identity at all is reported as exactly that.
 MOCK_SIGNED_ROLE=api MOCK_NO_SIGNATURE=1 expect_failure "unsigned digest with the role required" "no signature from the expected identity" api "$PINNED_REF"
 if grep -Fq "but not as role" "$WORK/stderr"; then
   echo "FAIL: an unsigned digest was blamed on the role annotation" >&2
   exit 1
 fi
-unset REQUIRE_SIGNED_IMAGE_ROLE
 
-# A value that is neither true nor false is refused before cosign runs, not
-# read as off.
+# A cli/web transposition with the role required. A wrong tag is still refused
+# by the tag check before cosign runs; a correct-looking tag on a digest the
+# core signed as the other role is refused by cosign's annotation check.
 rm -f "$MOCK_COSIGN_MARKER"
-REQUIRE_SIGNED_IMAGE_ROLE=True expect_failure "mistyped role requirement" "REQUIRE_SIGNED_IMAGE_ROLE is 'True'" api "$PINNED_REF"
+MOCK_SIGNED_ROLE=web expect_failure "web reference under role cli, role required" "does not begin with 'sha-'" cli "$WEB_REF"
+MOCK_SIGNED_ROLE=cli expect_failure "cli reference under role web, role required" "does not begin with 'web-sha-'" web "$CLI_REF"
 if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
-  echo "FAIL: cosign ran with an unreadable REQUIRE_SIGNED_IMAGE_ROLE" >&2
+  echo "FAIL: cosign ran before the role was checked with the role required" >&2
   exit 1
 fi
+MOCK_SIGNED_ROLE=web expect_failure "cli-tagged digest signed as web" "but not as role 'cli'" cli "$CLI_REF"
+expect_wrong_role_advice "cli-tagged digest signed as web"
+MOCK_SIGNED_ROLE=cli expect_failure "web-tagged digest signed as cli" "but not as role 'web'" web "$WEB_REF"
+expect_wrong_role_advice "web-tagged digest signed as cli"
+
+# An unannotated (pre-#207) cli digest is refused under role cli as well.
+MOCK_SIGNED_ROLE="" expect_failure "unannotated cli digest with the role required" "but not as role 'cli'" cli "$CLI_REF"
+expect_wrong_role_advice "unannotated cli digest with the role required"
+
+# A role other than api passes when its digest names it, and cosign is asked
+# for exactly that role.
+for role_case in "web ${WEB_REF}" "cli ${CLI_REF}"; do
+  read -r passing_role passing_ref <<< "$role_case"
+  rm -f "$MOCK_COSIGN_ARGS_LOG"
+  if ! MOCK_SIGNED_ROLE="$passing_role" "$VERIFIER" "$passing_role" "$passing_ref" > "$WORK/stdout" 2> "$WORK/stderr"; then
+    echo "FAIL: a digest signed as role ${passing_role} was rejected with the role required" >&2
+    cat "$WORK/stderr" >&2
+    exit 1
+  fi
+  grep -Fq "signature and provenance verified" "$WORK/stdout"
+  expect_role_annotation "role ${passing_role} required" present "$passing_role"
+done
+unset REQUIRE_SIGNED_IMAGE_ROLE
+
+# Off, a signature failure is the plain identity error: no role diagnosis, and
+# no extra unannotated re-run -- exactly one `cosign verify` per timestamp path.
+for setting in unset false; do
+  rm -f "$MOCK_COSIGN_ARGS_LOG"
+  if [[ "$setting" == "unset" ]]; then
+    MOCK_NO_SIGNATURE=1 expect_failure "unsigned digest, role requirement ${setting}" "no signature from the expected identity" api "$PINNED_REF"
+  else
+    REQUIRE_SIGNED_IMAGE_ROLE=false MOCK_NO_SIGNATURE=1 expect_failure "unsigned digest, role requirement ${setting}" "no signature from the expected identity" api "$PINNED_REF"
+  fi
+  if grep -Fq "but not as role" "$WORK/stderr"; then
+    echo "FAIL: role requirement ${setting}: a signature failure was blamed on the role annotation" >&2
+    exit 1
+  fi
+  if [[ "$(grep -Ec '^verify .*--use-signed-timestamps' "$MOCK_COSIGN_ARGS_LOG")" -ne 1 ]] \
+     || [[ "$(grep -E '^verify ' "$MOCK_COSIGN_ARGS_LOG" | grep -Fvc -- '--use-signed-timestamps')" -ne 1 ]]; then
+    echo "FAIL: role requirement ${setting}: expected exactly one cosign verify per timestamp path" >&2
+    cat "$MOCK_COSIGN_ARGS_LOG" >&2
+    exit 1
+  fi
+  expect_role_annotation "unsigned digest, role requirement ${setting}" absent
+done
+
+# A value that is neither true nor false is refused before cosign runs, not
+# read as off -- including look-alikes of `true`.
+for lookalike in True TRUE yes 1; do
+  rm -f "$MOCK_COSIGN_MARKER"
+  REQUIRE_SIGNED_IMAGE_ROLE="$lookalike" expect_failure "look-alike role requirement '${lookalike}'" "REQUIRE_SIGNED_IMAGE_ROLE is '${lookalike}'" api "$PINNED_REF"
+  if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
+    echo "FAIL: cosign ran with an unreadable REQUIRE_SIGNED_IMAGE_ROLE '${lookalike}'" >&2
+    exit 1
+  fi
+done
 unset MOCK_COSIGN_ARGS_LOG
 
 echo "Image-signature verifier regression tests passed."
