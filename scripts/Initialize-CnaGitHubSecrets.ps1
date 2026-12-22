@@ -1303,6 +1303,23 @@ function Get-TfstateEnvironmentNames {
     return @($EnvironmentName)
 }
 
+function Confirm-TfstateResourceGroupContract {
+    param(
+        [string]$EnvironmentName,
+        [string]$RegionShort,
+        [string]$ResourceGroupName
+    )
+
+    $expectedResourceGroup = "rg-cna-$EnvironmentName-$RegionShort-tfstate"
+    if ($ResourceGroupName -cne $expectedResourceGroup) {
+        throw ("The configured Terraform backend resource group '$ResourceGroupName' is unsupported; deployment, " +
+            "drift and teardown require '$expectedResourceGroup'. For a repository-level backend, rerun with " +
+            "-ExistingTfstateBackend Separate. For an environment-scoped backend, remove that environment's " +
+            "TFSTATE_* variables and rerun. Migrate any existing state into '$expectedResourceGroup' with " +
+            "terraform init -migrate-state before the next 210.")
+    }
+}
+
 function Resolve-TfstateEnvironmentValues {
     param(
         [string]$EnvironmentName,
@@ -2463,6 +2480,17 @@ $tfstateBackendSource = Get-TfstateBackendSource `
     -DefaultResourceGroup "rg-cna-$Environment-$BootstrapRegionShort-tfstate" `
     -EnvironmentName $Environment `
     -ExistingBackendChoice $ExistingTfstateBackend
+if ($tfstateBackendSource -eq "environment") {
+    $effectiveTfstateResourceGroup = [string]$selectedEnvironmentVariables["TFSTATE_RESOURCE_GROUP"]
+} elseif ($tfstateBackendSource -in @("repository", "adopted")) {
+    $effectiveTfstateResourceGroup = [string]$existingVariables["TFSTATE_RESOURCE_GROUP"]
+} else {
+    $effectiveTfstateResourceGroup = "rg-cna-$Environment-$BootstrapRegionShort-tfstate"
+}
+Confirm-TfstateResourceGroupContract `
+    -EnvironmentName $Environment `
+    -RegionShort $BootstrapRegionShort `
+    -ResourceGroupName $effectiveTfstateResourceGroup
 Write-Info "Terraform state backend for ${Environment}: $tfstateBackendSource"
 
 $tenantId = ""

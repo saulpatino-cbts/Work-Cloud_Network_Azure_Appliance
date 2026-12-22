@@ -625,7 +625,10 @@ environment it installs (`dev`, or `prod` and `hub`), and keeps any existing rep
 fallback for jobs without `environment:`. When that environment has no backend of its own and the
 repository copy is not its derived default, the installer refuses until you choose:
 `-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it) — only
-when that account is in the subscription being installed, which the installer checks (so not with `-SkipAzureSetup`) — while
+when its account is in the subscription being installed and its resource group matches the
+`rg-cna-<environment>-<region>-tfstate` contract used by downstream workflows. The installer
+checks the account location (so not with `-SkipAzureSetup`) and rejects unsupported custom groups
+before provisioning; move the state to the derived group before the next `210` — while
 `Separate` creates this environment's own, empty backend — migrate the state into it
 (`terraform init -migrate-state`) after that run and before the next `210`, or that plan recreates
 everything. Both checks run

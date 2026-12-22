@@ -842,6 +842,23 @@ if (($devNames -join ',') -ne 'dev') { throw 'Dev unexpectedly resolved producti
 """,
         )
 
+    def test_backend_resource_group_must_match_downstream_workflow_contract(self):
+        self.assert_powershell_passes(
+            ["Confirm-TfstateResourceGroupContract"],
+            r"""
+Confirm-TfstateResourceGroupContract -EnvironmentName prod -RegionShort eus -ResourceGroupName rg-cna-prod-eus-tfstate
+$refused = $false
+try {
+    Confirm-TfstateResourceGroupContract -EnvironmentName prod -RegionShort eus -ResourceGroupName rg-custom
+} catch {
+    $refused = $_.Exception.Message -match "require 'rg-cna-prod-eus-tfstate'" -and
+        $_.Exception.Message -match '-ExistingTfstateBackend Separate' -and
+        $_.Exception.Message -match 'terraform init -migrate-state'
+}
+if (-not $refused) { throw 'A custom backend resource group was accepted without a migration remedy.' }
+""",
+        )
+
     def test_production_backend_writes_roll_back_a_partial_sync(self):
         self.assert_powershell_passes(
             ["Get-TfstateVariableNames", "Set-SynchronizedTfstateEnvironmentVariables"],
@@ -987,6 +1004,7 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
         # orphaned credentials behind (#153 review N1/N2).
         source = BOOTSTRAP.read_text(encoding="utf-8")
         early = source.index("$tfstateBackendSource = Get-TfstateBackendSource `")
+        contract = source.index("Confirm-TfstateResourceGroupContract `", early)
         verify_backend = source.index('if ($tfstateBackendSource -in @("environment", "repository", "adopted"))')
         adopt = source.index("if ($tfstateBackendSource -eq \"adopted\") {")
         app = source.index("$githubApp = New-GitHubAppViaManifest")
@@ -994,6 +1012,7 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
         region = source.index('Write-Step "Choosing your Azure region"')
         self.assertLess(region, early, "the default backend name needs the region short code")
         self.assertLess(early, app)
+        self.assertLess(contract, app, "unsupported resource groups must stop before any provisioned resources")
         self.assertLess(verify_backend, app)
         self.assertLess(adopt, app)
         self.assertLess(adopt, workload_group)
