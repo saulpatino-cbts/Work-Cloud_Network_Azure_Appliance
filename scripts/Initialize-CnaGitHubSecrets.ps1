@@ -33,6 +33,16 @@ param(
     # Entra-only unless the client owner approves an emergency local login.
     [switch]$ProvisionBreakGlassAdmin,
 
+    # Only needed when the repository already holds a TFSTATE_* backend that is
+    # not this environment's derived default and the environment has none of its
+    # own (#29): an install written before the backend was per environment, or a
+    # custom resource group. "Adopt" keeps that backend for this environment, so
+    # its existing state is used; "Separate" creates this environment's own
+    # default backend, which starts EMPTY unless the state is migrated first
+    # (terraform init -migrate-state). With neither, the installer refuses.
+    [ValidateSet("Adopt", "Separate")]
+    [string]$ExistingTfstateBackend = "",
+
     [System.Security.SecureString]$DockerHubToken
 )
 
@@ -1135,6 +1145,9 @@ function Get-GitHubEnvironments {
     $pages = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
         throw "GitHub environment listing for '$RepoName' contained a malformed page."
     } else { @($parsed) }
+    # Windows PowerShell 5.1 unrolls a one-element array returned from an if
+    # expression into a bare object; re-wrap before reading .Count.
+    $pages = @($pages)
     if ($pages.Count -eq 0) {
         throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
     }
@@ -1186,25 +1199,42 @@ function Get-GitHubEnvironmentVariableValues {
 # environment. A job with `environment:` reads the environment-scoped variable in
 # preference to the repository one, and every job that reads TFSTATE_* declares
 # one (dev, or hub for prod). Order of preference: the environment's own values;
-# then a repository value, but only when it is this environment's derived
-# resource group (a single-environment install written before #29); otherwise
-# this environment's defaults. A repository value naming the PEER's resource
-# group is never adopted: that is how a dev-then-prod install used to point
-# prod at dev's state.
+# then a repository value that is this environment's derived resource group (a
+# single-environment install written before #29); then, with no repository
+# value at all, this environment's defaults. Any OTHER repository value is
+# ambiguous: before #29 a dev-then-prod install kept prod's state (prod.* keys)
+# in dev's account, and a custom resource group is a deliberate choice. Silently
+# switching either to the defaults would point the environment at an empty
+# backend and make the next 210 plan recreate the estate, so the operator must
+# choose -ExistingTfstateBackend Adopt (keep it) or Separate (new, empty).
 function Get-TfstateVariableNames { @("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER") }
 
 function Resolve-TfstateBackendValues {
     param(
         [hashtable]$EnvironmentValues,
         [hashtable]$RepositoryValues,
-        [System.Collections.IDictionary]$Defaults
+        [System.Collections.IDictionary]$Defaults,
+        [string]$EnvironmentName,
+        [string]$ExistingBackendChoice = ""
     )
 
     $source = $null
+    $repositoryGroup = [string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"]
     if (-not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])) {
         $source = $EnvironmentValues
-    } elseif ([string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"] -ieq [string]$Defaults["TFSTATE_RESOURCE_GROUP"]) {
+    } elseif ([string]::IsNullOrWhiteSpace($repositoryGroup)) {
+        $source = $null
+    } elseif ($repositoryGroup -ieq [string]$Defaults["TFSTATE_RESOURCE_GROUP"]) {
         $source = $RepositoryValues
+    } elseif ($ExistingBackendChoice -eq "Adopt") {
+        $source = $RepositoryValues
+    } elseif ($ExistingBackendChoice -ne "Separate") {
+        throw ("GitHub environment '$EnvironmentName' has no TFSTATE_* variables of its own, and the repository-level " +
+            "backend '$repositoryGroup' is not this environment's default '$([string]$Defaults["TFSTATE_RESOURCE_GROUP"])'. " +
+            "It may hold this environment's existing Terraform state (an install from before the backend was per " +
+            "environment) or be a custom choice. Re-run with -ExistingTfstateBackend Adopt to keep using it, or " +
+            "-ExistingTfstateBackend Separate to create this environment's own backend; Separate starts from EMPTY " +
+            "state, so migrate the state first (terraform init -migrate-state) or the next 210 plan recreates everything.")
     }
     $resolved = [ordered]@{}
     foreach ($name in (Get-TfstateVariableNames)) {
@@ -2587,7 +2617,9 @@ $selectedEnvironmentVariables = if ($githubEnvironments -contains $Environment) 
 $tfstateValues = Resolve-TfstateBackendValues `
     -EnvironmentValues $selectedEnvironmentVariables `
     -RepositoryValues $existingVariables `
-    -Defaults $variableDefaults
+    -Defaults $variableDefaults `
+    -EnvironmentName $Environment `
+    -ExistingBackendChoice $ExistingTfstateBackend
 foreach ($entry in $tfstateValues.GetEnumerator()) {
     Write-Info "Resolved $($entry.Key) for $Environment = $($entry.Value)"
     $variableValues[$entry.Key] = $entry.Value

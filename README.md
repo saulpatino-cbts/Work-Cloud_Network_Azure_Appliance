@@ -622,7 +622,12 @@ that environment.
 
 **Shared state account.** `Initialize-CnaGitHubSecrets.ps1` writes the `TFSTATE_*` variables to the
 environment it installs (`dev`, or `prod` and `hub`), and keeps any existing repository copy as the
-fallback for jobs without `environment:`. With dev and prod in their required separate
+fallback for jobs without `environment:`. When that environment has no backend of its own and the
+repository copy is not its derived default, the installer refuses until you choose:
+`-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it), while
+`Separate` creates this environment's own, empty backend — migrate the state first
+(`terraform init -migrate-state`) or the next `210` plan recreates everything. Install prod before a
+dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
 subscriptions (#29) each normally has its own state account. An install made before that may still
 resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and
 Shared Key is an **account-wide** setting: disabling it affects both. `000` therefore never disables it on the

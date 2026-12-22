@@ -168,8 +168,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `TFSTATE_CONTAINER` to the environment it installs (`dev`, or `prod` and
   `hub`); every job that reads them runs under one of those. An existing
   repository copy is kept, never overwritten. It is adopted for an environment
-  only when it names that environment's own derived resource group, so a
-  dev-then-prod install no longer points prod at dev's state.
+  without values of its own only when it names that environment's own derived
+  resource group. **Upgrade impact:** any other repository backend (the shared
+  account a pre-#29 dev-then-prod install used, with prod's state under
+  `prod.*` keys, or a custom resource group) makes the installer refuse until
+  the operator passes `-ExistingTfstateBackend Adopt` (keep using it; the
+  existing state is found) or `Separate` (create this environment's own
+  backend, which starts empty — migrate first with
+  `terraform init -migrate-state`, or the next `210` plan recreates the
+  estate). Silently falling back to the defaults would have done exactly that.
+  Install prod before running a dev Shared Key cutover: until prod has its own
+  backend, `hub` resolves dev's repository copy, the peer proof treats it as
+  sharing the account, and the guard refuses (fail closed, nothing changed).
+  The `GitHub environment listing` parser also re-wraps a single page, which
+  Windows PowerShell 5.1 unrolled and then failed on at startup.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror

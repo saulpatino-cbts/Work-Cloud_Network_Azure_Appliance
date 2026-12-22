@@ -743,8 +743,15 @@ $defaults = [ordered]@{
     TFSTATE_CONTAINER       = 'tfstate'
 }
 $peerRepo = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-dev-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnadevtfstate'; TFSTATE_CONTAINER = 'tfstate' }
-$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults
-if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "peer repository backend was adopted: $($r | Out-String)" }
+# A pre-#29 dev-then-prod install keeps prod's state in that shared backend:
+# neither adopting it nor silently replacing it with an empty one is safe.
+$refused = $false
+try { Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' | Out-Null } catch { $refused = $_.Exception.Message -match '-ExistingTfstateBackend Adopt' }
+if (-not $refused) { throw 'an ambiguous repository backend was resolved without an explicit choice' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not use this environment's defaults: $($r | Out-String)" }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Adopt'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-dev-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnadevtfstate') { throw "Adopt did not keep the existing backend: $($r | Out-String)" }
 
 $ownRepo = @{ TFSTATE_RESOURCE_GROUP = 'RG-CNA-PROD-EUS2-TFSTATE'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' }
 $r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults
@@ -766,6 +773,16 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
             "if ((Get-TfstateVariableNames) -contains $entry.Key -and $existingVariables.ContainsKey($entry.Key))",
             source,
             "an existing repository TFSTATE_* value may name the peer's backend and must not be overwritten",
+        )
+        self.assertIn(
+            "-ExistingBackendChoice $ExistingTfstateBackend",
+            source,
+            "the operator's Adopt/Separate choice must reach the resolver",
+        )
+        self.assertIn(
+            "    $pages = @($pages)\n    if ($pages.Count -eq 0) {",
+            source,
+            "Windows PowerShell 5.1 unrolls a one-page listing; .Count needs the re-wrap",
         )
         env_write = source.index("foreach ($tfstateName in (Get-TfstateVariableNames))")
         self.assertIn("Get-SubscriptionSecretEnvironments", source[env_write - 1500:env_write])
