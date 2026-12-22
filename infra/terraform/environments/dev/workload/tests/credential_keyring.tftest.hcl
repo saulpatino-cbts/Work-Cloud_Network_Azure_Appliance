@@ -62,7 +62,7 @@ mock_provider "time" {}
 # Synthetic keys: base64 of 32 ASCII digits, so each decodes to exactly 32
 # bytes and none is key material. fixture_current is current; fixture_retired_a/b are retired.
 variables {
-  fixture_value               = "synthetic-test-only"
+  fixture_value               = "Pg1-synthetic-test-only-synthetic-test-only"
   fixture_expiration          = "2030-01-01T00:00:00Z"
   fixture_expiration_past     = "2000-01-01T00:00:00Z"
   fixture_expiration_later    = "2031-01-01T00:00:00Z"
