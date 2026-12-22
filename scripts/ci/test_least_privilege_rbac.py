@@ -730,6 +730,50 @@ if ($global:Calls[-1] -contains '--env') { throw 'Repository variable changed sc
 """,
         )
 
+    def test_tfstate_backend_is_resolved_per_environment_and_never_adopts_the_peer(self):
+        # With dev and prod in separate subscriptions (#29), a repository-wide
+        # backend location can serve only one of them: a dev-then-prod install
+        # pointed prod at dev's state resource group. Resolve per environment.
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Resolve-TfstateBackendValues"],
+            r"""
+$defaults = [ordered]@{
+    TFSTATE_RESOURCE_GROUP  = 'rg-cna-prod-eus2-tfstate'
+    TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstate'
+    TFSTATE_CONTAINER       = 'tfstate'
+}
+$peerRepo = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-dev-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnadevtfstate'; TFSTATE_CONTAINER = 'tfstate' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "peer repository backend was adopted: $($r | Out-String)" }
+
+$ownRepo = @{ TFSTATE_RESOURCE_GROUP = 'RG-CNA-PROD-EUS2-TFSTATE'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults
+if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstatex1' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "legacy same-environment backend was not kept: $($r | Out-String)" }
+
+$envValues = @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-custom' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcustom' -or $r.TFSTATE_CONTAINER -ne 'tfstate') { throw "environment values did not win: $($r | Out-String)" }
+
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{} -Defaults $defaults
+if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFSTATE_CONTAINER') { throw 'unexpected keys' }
+""",
+        )
+
+    def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertIn("Resolve-TfstateBackendValues `", source)
+        self.assertIn(
+            "if ((Get-TfstateVariableNames) -contains $entry.Key -and $existingVariables.ContainsKey($entry.Key))",
+            source,
+            "an existing repository TFSTATE_* value may name the peer's backend and must not be overwritten",
+        )
+        env_write = source.index("foreach ($tfstateName in (Get-TfstateVariableNames))")
+        self.assertIn("Get-SubscriptionSecretEnvironments", source[env_write - 1500:env_write])
+        self.assertIn(
+            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+            source[env_write:env_write + 400],
+        )
+
     def test_environment_variable_listing_fails_on_command_error(self):
         self.assert_powershell_passes(
             ["Get-GitHubEnvironmentVariableNames"],

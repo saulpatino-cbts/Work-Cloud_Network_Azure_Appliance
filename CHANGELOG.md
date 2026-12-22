@@ -164,6 +164,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`{}`, `[]`, `null`, or the state `terraform show -json` prints without the
   plan file) instead of passing it unexamined; its docstring records why the
   AWS teardown-path protection has no counterpart here.
+  (5) The installer writes `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`
+  and `TFSTATE_CONTAINER` to the environment it installs (`dev`, or `prod` and
+  `hub`); every job that reads them runs under one of those. An existing
+  repository copy is kept, never overwritten. It is adopted for an environment
+  only when it names that environment's own derived resource group, so a
+  dev-then-prod install no longer points prod at dev's state.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror

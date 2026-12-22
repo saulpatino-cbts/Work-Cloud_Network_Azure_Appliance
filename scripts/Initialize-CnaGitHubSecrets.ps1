@@ -1154,6 +1154,65 @@ function Get-GitHubEnvironments {
     return @($names | Sort-Object -Unique)
 }
 
+function Get-GitHubEnvironmentVariableValues {
+    param([string]$RepoName, [string]$EnvironmentName)
+
+    $json = & gh variable list --repo $RepoName --env $EnvironmentName --json name,value 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list variables for GitHub environment '$EnvironmentName'; refusing to continue."
+    }
+    $text = $json -join "`n"
+    if ([string]::IsNullOrWhiteSpace($text) -or -not $text.TrimStart().StartsWith("[")) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' did not return a JSON array."
+    }
+    try {
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned malformed JSON."
+    }
+    $values = @{}
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } else { @($parsed) }
+    foreach ($item in $items) {
+        if ($null -eq $item -or [string]::IsNullOrWhiteSpace([string]$item.name) -or $null -eq $item.value) {
+            throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+        }
+        $values[[string]$item.name] = [string]$item.value
+    }
+    return $values
+}
+
+# The Terraform state backend belongs to one environment, and dev and prod live
+# in different subscriptions (#29), so its location is resolved and written per
+# environment. A job with `environment:` reads the environment-scoped variable in
+# preference to the repository one, and every job that reads TFSTATE_* declares
+# one (dev, or hub for prod). Order of preference: the environment's own values;
+# then a repository value, but only when it is this environment's derived
+# resource group (a single-environment install written before #29); otherwise
+# this environment's defaults. A repository value naming the PEER's resource
+# group is never adopted: that is how a dev-then-prod install used to point
+# prod at dev's state.
+function Get-TfstateVariableNames { @("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER") }
+
+function Resolve-TfstateBackendValues {
+    param(
+        [hashtable]$EnvironmentValues,
+        [hashtable]$RepositoryValues,
+        [System.Collections.IDictionary]$Defaults
+    )
+
+    $source = $null
+    if (-not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])) {
+        $source = $EnvironmentValues
+    } elseif ([string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"] -ieq [string]$Defaults["TFSTATE_RESOURCE_GROUP"]) {
+        $source = $RepositoryValues
+    }
+    $resolved = [ordered]@{}
+    foreach ($name in (Get-TfstateVariableNames)) {
+        $value = if ($null -ne $source) { [string]$source[$name] } else { "" }
+        $resolved[$name] = if ([string]::IsNullOrWhiteSpace($value)) { ([string]$Defaults[$name]).Trim() } else { $value.Trim() }
+    }
+    return $resolved
+}
 function Get-GitHubEnvironmentVariableNames {
     param([string]$RepoName, [string]$EnvironmentName)
 
@@ -2520,6 +2579,19 @@ foreach ($entry in $variableDefaults.GetEnumerator()) {
     $existingValue = if ($exists) { [string]$existingVariables[$entry.Key] } else { "" }
     $variableValues[$entry.Key] = Get-DesiredTextValue -Name $entry.Key -ExistingValue $existingValue -DefaultValue ([string]$entry.Value)
 }
+$selectedEnvironmentVariables = if ($githubEnvironments -contains $Environment) {
+    Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $Environment
+} else {
+    @{}
+}
+$tfstateValues = Resolve-TfstateBackendValues `
+    -EnvironmentValues $selectedEnvironmentVariables `
+    -RepositoryValues $existingVariables `
+    -Defaults $variableDefaults
+foreach ($entry in $tfstateValues.GetEnumerator()) {
+    Write-Info "Resolved $($entry.Key) for $Environment = $($entry.Value)"
+    $variableValues[$entry.Key] = $entry.Value
+}
 
 # A repository-level name cannot identify which environment it was set for.
 # Disable that optional check there; each selected environment gets its own
@@ -2642,6 +2714,13 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
 Write-Step "Writing GitHub Variables"
 $setVariableCount = 0
 foreach ($entry in $variableValues.GetEnumerator()) {
+    # The repository copy of the backend location is only a fallback for jobs
+    # without `environment:` (workflow 100). Never overwrite one that exists:
+    # it may name the peer environment's backend.
+    if ((Get-TfstateVariableNames) -contains $entry.Key -and $existingVariables.ContainsKey($entry.Key)) {
+        Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"
+        continue
+    }
     if (Set-GitHubVariable -Name $entry.Key -Value $entry.Value -RepoName $Repo) {
         $setVariableCount++
         Write-Ok "Set variable: $($entry.Key) = $($entry.Value)"
@@ -2658,6 +2737,15 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
         -EnvironmentName $subscriptionSecret.EnvironmentName) {
         $setVariableCount++
         Write-Ok "Set env variable: AZURE_TARGET_SUBSCRIPTION_NAME (env:$($subscriptionSecret.EnvironmentName))"
+    }
+    foreach ($tfstateName in (Get-TfstateVariableNames)) {
+        if (Set-GitHubVariable -Name $tfstateName `
+            -Value ([string]$variableValues[$tfstateName]) `
+            -RepoName $Repo `
+            -EnvironmentName $subscriptionSecret.EnvironmentName) {
+            $setVariableCount++
+            Write-Ok "Set env variable: $tfstateName (env:$($subscriptionSecret.EnvironmentName))"
+        }
     }
 }
 

@@ -620,9 +620,12 @@ them is a later operator step, once nothing depends on them.
 at repository level; an environment value overrides the repository value for jobs that run under
 that environment.
 
-**Shared state account.** The `TFSTATE_*` variables are normally repository-level, so dev and prod
-keep their state (`dev.*` and `prod.*` keys) in the **same** storage account, and Shared Key is an
-**account-wide** setting: disabling it affects both. `000` therefore never disables it on the
+**Shared state account.** `Initialize-CnaGitHubSecrets.ps1` writes the `TFSTATE_*` variables to the
+environment it installs (`dev`, or `prod` and `hub`), and keeps any existing repository copy as the
+fallback for jobs without `environment:`. With dev and prod in their required separate
+subscriptions (#29) each normally has its own state account. An install made before that may still
+resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and
+Shared Key is an **account-wide** setting: disabling it affects both. `000` therefore never disables it on the
 strength of one environment's proof. A cutover run proves Entra ID access for its own environment
 (job `bootstrap`), then runs job `prove_peer_environment` **under the other environment** (`hub`
 for a dev run, `dev` for a prod run), so that environment's own `TFSTATE_*` variables, its
