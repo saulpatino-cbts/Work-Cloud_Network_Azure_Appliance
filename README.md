@@ -624,9 +624,13 @@ that environment.
 environment it installs (`dev`, or `prod` and `hub`), and keeps any existing repository copy as the
 fallback for jobs without `environment:`. When that environment has no backend of its own and the
 repository copy is not its derived default, the installer refuses until you choose:
-`-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it), while
+`-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it) — only
+when that account is in the subscription being installed, which the installer checks — while
 `Separate` creates this environment's own, empty backend — migrate the state first
-(`terraform init -migrate-state`) or the next `210` plan recreates everything. Install prod before a
+(`terraform init -migrate-state`) or the next `210` plan recreates everything. Both checks run
+before the installer creates the GitHub App or any Entra credential, so a refused run leaves
+nothing behind. A pre-#29 shared backend in the dev subscription cannot be adopted by prod, which
+now has its own subscription: use `Separate` and migrate. Install prod before a
 dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
 subscriptions (#29) each normally has its own state account. An install made before that may still
 resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and

@@ -1209,6 +1209,29 @@ function Get-GitHubEnvironmentVariableValues {
 # choose -ExistingTfstateBackend Adopt (keep it) or Separate (new, empty).
 function Get-TfstateVariableNames { @("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER") }
 
+function Get-TfstateBackendSource {
+    param(
+        [hashtable]$EnvironmentValues,
+        [hashtable]$RepositoryValues,
+        [string]$DefaultResourceGroup,
+        [string]$EnvironmentName,
+        [string]$ExistingBackendChoice = ""
+    )
+
+    $repositoryGroup = [string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"]
+    if (-not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])) { return "environment" }
+    if ([string]::IsNullOrWhiteSpace($repositoryGroup)) { return "defaults" }
+    if ($repositoryGroup -ieq $DefaultResourceGroup) { return "repository" }
+    if ($ExistingBackendChoice -eq "Adopt") { return "adopted" }
+    if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+    throw ("GitHub environment '$EnvironmentName' has no TFSTATE_* variables of its own, and the repository-level " +
+        "backend '$repositoryGroup' is not this environment's default '$DefaultResourceGroup'. " +
+        "It may hold this environment's existing Terraform state (an install from before the backend was per " +
+        "environment) or be a custom choice. Re-run with -ExistingTfstateBackend Adopt to keep using it, or " +
+        "-ExistingTfstateBackend Separate to create this environment's own backend; Separate starts from EMPTY " +
+        "state, so migrate the state first (terraform init -migrate-state) or the next 210 plan recreates everything.")
+}
+
 function Resolve-TfstateBackendValues {
     param(
         [hashtable]$EnvironmentValues,
@@ -1218,23 +1241,17 @@ function Resolve-TfstateBackendValues {
         [string]$ExistingBackendChoice = ""
     )
 
-    $source = $null
-    $repositoryGroup = [string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"]
-    if (-not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])) {
-        $source = $EnvironmentValues
-    } elseif ([string]::IsNullOrWhiteSpace($repositoryGroup)) {
-        $source = $null
-    } elseif ($repositoryGroup -ieq [string]$Defaults["TFSTATE_RESOURCE_GROUP"]) {
-        $source = $RepositoryValues
-    } elseif ($ExistingBackendChoice -eq "Adopt") {
-        $source = $RepositoryValues
-    } elseif ($ExistingBackendChoice -ne "Separate") {
-        throw ("GitHub environment '$EnvironmentName' has no TFSTATE_* variables of its own, and the repository-level " +
-            "backend '$repositoryGroup' is not this environment's default '$([string]$Defaults["TFSTATE_RESOURCE_GROUP"])'. " +
-            "It may hold this environment's existing Terraform state (an install from before the backend was per " +
-            "environment) or be a custom choice. Re-run with -ExistingTfstateBackend Adopt to keep using it, or " +
-            "-ExistingTfstateBackend Separate to create this environment's own backend; Separate starts from EMPTY " +
-            "state, so migrate the state first (terraform init -migrate-state) or the next 210 plan recreates everything.")
+    $kind = Get-TfstateBackendSource `
+        -EnvironmentValues $EnvironmentValues `
+        -RepositoryValues $RepositoryValues `
+        -DefaultResourceGroup ([string]$Defaults["TFSTATE_RESOURCE_GROUP"]) `
+        -EnvironmentName $EnvironmentName `
+        -ExistingBackendChoice $ExistingBackendChoice
+    $source = switch ($kind) {
+        "environment" { $EnvironmentValues }
+        "repository" { $RepositoryValues }
+        "adopted" { $RepositoryValues }
+        default { $null }
     }
     $resolved = [ordered]@{}
     foreach ($name in (Get-TfstateVariableNames)) {
@@ -1243,6 +1260,7 @@ function Resolve-TfstateBackendValues {
     }
     return $resolved
 }
+
 function Get-GitHubEnvironmentVariableNames {
     param([string]$RepoName, [string]$EnvironmentName)
 
@@ -2176,40 +2194,6 @@ if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName "hub" -RequiredRe
 }
 $githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
 
-$githubAppName = "CNA Assessment Tool"
-Write-Info "Using GitHub App name: $githubAppName"
-$githubAppId = ""
-$githubAppSlug = ""
-$githubAppInstallationId = ""
-$githubAppStatus = "not-configured"
-$githubAppPrivateKey = $null
-$hasGitHubAppId = $existingSecrets.ContainsKey("GH_APP_ID")
-$hasGitHubAppPrivateKey = $existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY")
-Write-Step "Creating GitHub App"
-if ($hasGitHubAppId -or $hasGitHubAppPrivateKey) {
-    Write-Warn "Existing GitHub App secrets were found. They will be replaced with credentials from a newly created app."
-}
-Write-Info "The script will create a new GitHub App named '$githubAppName'."
-Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
-$repoUrl = "https://github.com/$Repo"
-$githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
-$githubAppId = $githubApp.AppId
-$githubAppSlug = $githubApp.Slug
-$githubAppPrivateKey = $githubApp.PrivateKey
-$githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
-$githubAppStatus = "created"
-
-$tenantId = ""
-$resolvedSubscriptionId = ""
-$resolvedSubscriptionName = ""
-$appId = ""
-$entraClientSecret = $null
-$entraAppCreated = $false
-$federatedCredentialSubjects = [System.Collections.Generic.List[string]]::new()
-$bootstrapWorkloadResourceGroup = ""
-$workloadResourceGroupScope = ""
-$bootstrapWorkloadResourceGroupStatus = "not-run"
-
 # Region is never assumed for you. If you did not pass -BootstrapLocation /
 # -BootstrapRegionShort, ask now, before any value is used. These feed your
 # resource-group names, the tfstate backend and the GitHub variables below.
@@ -2237,6 +2221,33 @@ while ($BootstrapRegionShort -notmatch '^[a-z0-9]{2,8}$') {
     $BootstrapRegionShort = (Read-TextValue -Name "BootstrapRegionShort" -Prompt "Short region code (e.g. eus for eastus)" -Required).Trim().ToLowerInvariant()
 }
 Write-Ok "Region: $BootstrapLocation (short code: $BootstrapRegionShort)"
+
+# Decide where this environment's Terraform state lives BEFORE anything that
+# cannot be undone (the GitHub App, Entra secrets, role assignments): an
+# ambiguous repository backend must stop the run while stopping is free (#29).
+$selectedEnvironmentVariables = if ($githubEnvironments -contains $Environment) {
+    Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $Environment
+} else {
+    @{}
+}
+$tfstateBackendSource = Get-TfstateBackendSource `
+    -EnvironmentValues $selectedEnvironmentVariables `
+    -RepositoryValues $existingVariables `
+    -DefaultResourceGroup "rg-cna-$Environment-$BootstrapRegionShort-tfstate" `
+    -EnvironmentName $Environment `
+    -ExistingBackendChoice $ExistingTfstateBackend
+Write-Info "Terraform state backend for ${Environment}: $tfstateBackendSource"
+
+$tenantId = ""
+$resolvedSubscriptionId = ""
+$resolvedSubscriptionName = ""
+$appId = ""
+$entraClientSecret = $null
+$entraAppCreated = $false
+$federatedCredentialSubjects = [System.Collections.Generic.List[string]]::new()
+$bootstrapWorkloadResourceGroup = ""
+$workloadResourceGroupScope = ""
+$bootstrapWorkloadResourceGroupStatus = "not-run"
 
 if (-not $SkipAzureSetup) {
     Write-Step "Preparing Azure OIDC app registration"
@@ -2267,6 +2278,49 @@ if (-not $SkipAzureSetup) {
         -CurrentSubscriptionId $resolvedSubscriptionId `
         -ExistingVariables $existingVariables
 
+    # Adopt keeps the existing backend only when it really is in the
+    # subscription being installed: azurerm's backend and Confirm-TfstateBackendResources
+    # both resolve it there, so an account left in the PEER's subscription
+    # would be recreated empty under a new name (#29).
+    if ($tfstateBackendSource -eq "adopted") {
+        $adoptedTfstateGroup = [string]$existingVariables["TFSTATE_RESOURCE_GROUP"]
+        $adoptedTfstateAccount = [string]$existingVariables["TFSTATE_STORAGE_ACCOUNT"]
+        $adoptedTfstateId = & az storage account show --name $adoptedTfstateAccount --resource-group $adoptedTfstateGroup --subscription $resolvedSubscriptionId --query id -o tsv 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($adoptedTfstateId)) {
+            throw ("-ExistingTfstateBackend Adopt: storage account '$adoptedTfstateAccount' in '$adoptedTfstateGroup' is not in subscription " +
+                "$resolvedSubscriptionId. A backend in another subscription cannot be adopted; use -ExistingTfstateBackend Separate " +
+                "and migrate this environment's state into the new backend (terraform init -migrate-state) before the next 210.")
+        }
+        Write-Ok "Adopting the existing Terraform state backend $adoptedTfstateGroup/$adoptedTfstateAccount"
+    }
+} elseif ($tfstateBackendSource -eq "adopted") {
+    Write-Warn "-SkipAzureSetup: the adopted backend was not checked against the target subscription; it must be in the subscription this environment deploys to."
+}
+
+$githubAppName = "CNA Assessment Tool"
+Write-Info "Using GitHub App name: $githubAppName"
+$githubAppId = ""
+$githubAppSlug = ""
+$githubAppInstallationId = ""
+$githubAppStatus = "not-configured"
+$githubAppPrivateKey = $null
+$hasGitHubAppId = $existingSecrets.ContainsKey("GH_APP_ID")
+$hasGitHubAppPrivateKey = $existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY")
+Write-Step "Creating GitHub App"
+if ($hasGitHubAppId -or $hasGitHubAppPrivateKey) {
+    Write-Warn "Existing GitHub App secrets were found. They will be replaced with credentials from a newly created app."
+}
+Write-Info "The script will create a new GitHub App named '$githubAppName'."
+Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
+$repoUrl = "https://github.com/$Repo"
+$githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
+$githubAppId = $githubApp.AppId
+$githubAppSlug = $githubApp.Slug
+$githubAppPrivateKey = $githubApp.PrivateKey
+$githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
+$githubAppStatus = "created"
+
+if (-not $SkipAzureSetup) {
     # Created here (before the deploy SPs below) rather than at its old spot
     # further down, so the Dev/Prod SP for the environment THIS run targets
     # can be scoped to this RG instead of the whole subscription. See the
@@ -2609,11 +2663,6 @@ foreach ($entry in $variableDefaults.GetEnumerator()) {
     $existingValue = if ($exists) { [string]$existingVariables[$entry.Key] } else { "" }
     $variableValues[$entry.Key] = Get-DesiredTextValue -Name $entry.Key -ExistingValue $existingValue -DefaultValue ([string]$entry.Value)
 }
-$selectedEnvironmentVariables = if ($githubEnvironments -contains $Environment) {
-    Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $Environment
-} else {
-    @{}
-}
 $tfstateValues = Resolve-TfstateBackendValues `
     -EnvironmentValues $selectedEnvironmentVariables `
     -RepositoryValues $existingVariables `
@@ -2684,7 +2733,12 @@ if ([string]::IsNullOrWhiteSpace($bootstrapWorkloadResourceGroup)) {
 }
 $bootstrapTfstateResourceGroup = [string]$variableValues["TFSTATE_RESOURCE_GROUP"]
 $bootstrapTfstateContainer = [string]$variableValues["TFSTATE_CONTAINER"]
-$bootstrapTfstateStorageAccount = Get-AvailableStorageAccountName -BaseName ([string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]) -ResourceGroupName $bootstrapTfstateResourceGroup
+$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -eq "adopted") {
+    # Never rename an adopted account: a "taken" name is the account itself.
+    [string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]
+} else {
+    Get-AvailableStorageAccountName -BaseName ([string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]) -ResourceGroupName $bootstrapTfstateResourceGroup
+}
 $variableValues["TFSTATE_STORAGE_ACCOUNT"] = $bootstrapTfstateStorageAccount
 Write-Info "Resolved TFSTATE_STORAGE_ACCOUNT = $bootstrapTfstateStorageAccount"
 $bootstrapTfstateResourceStatus = [pscustomobject]@{

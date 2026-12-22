@@ -172,11 +172,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resource group. **Upgrade impact:** any other repository backend (the shared
   account a pre-#29 dev-then-prod install used, with prod's state under
   `prod.*` keys, or a custom resource group) makes the installer refuse until
-  the operator passes `-ExistingTfstateBackend Adopt` (keep using it; the
-  existing state is found) or `Separate` (create this environment's own
+  the operator passes `-ExistingTfstateBackend Adopt` (keep using it; allowed
+  only when the account is in the subscription being installed, which is
+  checked, so prod in its own subscription cannot adopt a dev-subscription
+  backend) or `Separate` (create this environment's own
   backend, which starts empty — migrate first with
   `terraform init -migrate-state`, or the next `210` plan recreates the
   estate). Silently falling back to the defaults would have done exactly that.
+  Both checks run before the GitHub App, Entra secret or any role assignment
+  is created, so a refused run leaves no orphaned credentials, and an adopted
+  account keeps its exact name rather than being renamed as "taken".
   Install prod before running a dev Shared Key cutover: until prod has its own
   backend, `hub` resolves dev's repository copy, the peer proof treats it as
   sharing the account, and the guard refuses (fail closed, nothing changed).

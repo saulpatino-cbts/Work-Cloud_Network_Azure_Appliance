@@ -735,7 +735,7 @@ if ($global:Calls[-1] -contains '--env') { throw 'Repository variable changed sc
         # backend location can serve only one of them: a dev-then-prod install
         # pointed prod at dev's state resource group. Resolve per environment.
         self.assert_powershell_passes(
-            ["Get-TfstateVariableNames", "Resolve-TfstateBackendValues"],
+            ["Get-TfstateVariableNames", "Get-TfstateBackendSource", "Resolve-TfstateBackendValues"],
             r"""
 $defaults = [ordered]@{
     TFSTATE_RESOURCE_GROUP  = 'rg-cna-prod-eus2-tfstate'
@@ -766,6 +766,26 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
 """,
         )
 
+    def test_tfstate_backend_choice_is_settled_before_anything_irreversible(self):
+        # The refusal and the Adopt check must fire before the GitHub App, the
+        # Entra secret and the role assignments exist, or a refused run leaves
+        # orphaned credentials behind (#153 review N1/N2).
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        early = source.index("$tfstateBackendSource = Get-TfstateBackendSource `")
+        adopt = source.index("if ($tfstateBackendSource -eq \"adopted\") {")
+        app = source.index("$githubApp = New-GitHubAppViaManifest")
+        workload_group = source.index('Write-Step "Ensuring workload resource group"')
+        region = source.index('Write-Step "Choosing your Azure region"')
+        self.assertLess(region, early, "the default backend name needs the region short code")
+        self.assertLess(early, app)
+        self.assertLess(adopt, app)
+        self.assertLess(adopt, workload_group)
+        self.assertIn(
+            "--resource-group $adoptedTfstateGroup --subscription $resolvedSubscriptionId",
+            source[adopt:adopt + 800],
+            "Adopt must prove the account is in the subscription being installed",
+        )
+
     def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
         source = BOOTSTRAP.read_text(encoding="utf-8")
         self.assertIn("Resolve-TfstateBackendValues `", source)
@@ -785,6 +805,11 @@ if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFST
             "Windows PowerShell 5.1 unrolls a one-page listing; .Count needs the re-wrap",
         )
         env_write = source.index("foreach ($tfstateName in (Get-TfstateVariableNames))")
+        self.assertIn(
+            "$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -eq \"adopted\") {",
+            source,
+            "an adopted account must keep its name; Get-AvailableStorageAccountName would rename it",
+        )
         self.assertIn("Get-SubscriptionSecretEnvironments", source[env_write - 1500:env_write])
         self.assertIn(
             "-EnvironmentName $subscriptionSecret.EnvironmentName",
