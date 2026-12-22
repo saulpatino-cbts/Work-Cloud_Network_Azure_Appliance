@@ -1015,6 +1015,22 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
         env_create = next(i for i, c in enumerate(calls) if "role assignment create" in c and "oid-env" in c)
         self.assertLess(self.index(calls, "role definition update"), env_create)
 
+    def test_a_whatif_preview_of_the_pr_158_upgrade_changes_nothing_and_succeeds(self):
+        # Re-review N1: the preview must not claim the narrowing happened, nor
+        # read the untouched wildcard as drift.
+        out, calls, state = self.run_installer(
+            whatIf=True,
+            assignments=[{"id": "s1", "principal": "oid-env", "role": "CNA Terraform State Operator", "scope": STORAGE_ID}],
+            definitions={"CNA Terraform State Operator": dict(self.SUPERSEDED)},
+        )
+        self.assertIn("RESULT=ok", out)
+        self.assertIn("Would narrow custom role 'CNA Terraform State Operator'", out)
+        self.assertNotIn("[OK] Narrowed", out)
+        self.assertIsNone(self.index(calls, "role definition update"))
+        self.assertIsNone(self.index(calls, "role assignment create"))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertEqual(state["definitions"]["CNA Terraform State Operator"]["actions"], self.SUPERSEDED["actions"])
+
     def test_any_other_drift_in_the_state_role_is_still_refused(self):
         drifted = dict(self.SUPERSEDED, actions=self.SUPERSEDED["actions"] + ["Microsoft.Storage/*/write"])
         out, calls, _ = self.run_installer(definitions={"CNA Terraform State Operator": drifted})
