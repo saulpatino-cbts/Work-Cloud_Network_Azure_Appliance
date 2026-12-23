@@ -458,7 +458,16 @@ def validate_drops_a_root_from_its_loop(sandbox):
 
 
 def validate_tests_the_roots_without_suites(sandbox):
-    """`terraform test` over every root, not the ones that have tests."""
+    """`terraform test` over every root, not the ones that have tests.
+
+    Since issue #140 every committed root carries a suite, so on the real tree
+    "every root" and "every root with a suite" are the same set and the
+    substitution alone is an equivalent mutant: nothing could tell it apart. A
+    root without a suite (complete and correct otherwise; see
+    `add_environment_root`) makes the two sets differ again, so the case still
+    measures the assertion rather than the current shape of the tree.
+    """
+    add_environment_root(sandbox, "nosuite")
     substitute(
         sandbox / VALIDATE,
         'roots="$(python3 scripts/ci/terraform_roots.py --with-tests)"',

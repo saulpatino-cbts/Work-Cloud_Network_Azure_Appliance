@@ -1,0 +1,588 @@
+"""
+Refuse a workload plan that would lose a credential encryption key (issue #140).
+
+210-deploy runs this on each saved workload plan right before `terraform apply`,
+beside refuse_destructive_plan.py. The current key
+(module.runtime.azurerm_key_vault_secret.credential_encryption_key) and the
+retired, decrypt-only keys
+(module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0])
+are both managed from GitHub secrets, so a wrong secret edit is a wrong Key
+Vault write. Terraform's own preconditions cover what can be checked inside the
+configuration; this check covers what can only be seen in the plan, because it
+compares the state Terraform refreshed from the vault (`before`) with what the
+apply would leave (`after`):
+
+Rule 1 - a current key is never dropped. When the plan changes or deletes the
+  current key that exists in the vault, the outgoing key must be in the
+  previous-keys list the apply leaves behind. This closes the cases the
+  Terraform guards cannot see: the first #140 deploy on an existing environment
+  (no fingerprint recorded yet) with a GitHub secret out of sync with the vault,
+  and a single deploy that empties the previous-keys list and changes the
+  current key. Also require the incoming key to be staged in the deployed
+  web and (in BYO mode) API templates and the planned consumers to keep the
+  outgoing key. Require an environment-scoped confirmation of the staged
+  versions and the latest web and (in BYO mode) API revision names after
+  older, unstaged revisions have been drained.
+  A first deploy, where the secret is created, is allowed.
+
+Rule 2 - a retired key is only dropped or detached after re-encryption. When
+  the plan removes a key from the list (other than the key being promoted)
+  or first detaches the list from its consumers, the environment variable
+  CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION must equal the keyring version
+  the apply is replacing: "<current-key version>+<previous-keys version>", which
+  is the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under. 210 reads
+  it from the GitHub variable of the deployment environment (`dev`, or `hub` for
+  prod). Key Vault versions are per vault, so a confirmation recorded for one
+  environment can never satisfy another, and a confirmation left over from an
+  earlier rotation never matches a later one.
+
+Rule 3 - deletion must follow detachment and drainage. The previous-key
+  secret stays in place during detachment. Deletion requires prior app/job
+  templates with the same detached rollout ID and a drain confirmation
+  "<current version>+<previous version>+<detached rollout ID>". Keep the
+  marker and its original versions through deletion and cleanup retries.
+  Reattaching the list or finishing retirement removes the marker.
+
+Fail closed: a plan that records either secret (in state or in the result)
+without a string value, or with an unknown value, is refused rather than read as
+"no key", which would let either rule pass vacuously.
+
+Nothing printed here contains a key: the plan JSON holds the sensitive values,
+and only their comparison results are reported. The expected version is not
+printed either, so the confirmation has to come from the re-encrypt evidence.
+
+Usage:
+  terraform show -json tfplan | python3 refuse_credential_keyring_plan.py
+  terraform show -json | python3 refuse_credential_keyring_plan.py --platform-ai-mode saas
+  python3 refuse_credential_keyring_plan.py plan.json
+
+Environment:
+  PLAN_LABEL                                     optional name for messages.
+  CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION   optional; see rule 1.
+  CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION  optional; see rule 2.
+  CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION  optional; see rule 3.
+
+Exit status 0 when the plan keeps every key it must keep, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+CURRENT = "module.runtime.azurerm_key_vault_secret.credential_encryption_key"
+PREVIOUS = "module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0]"
+ROLLOUT = "terraform_data.credential_keyring_detached_rollout[0]"
+API = "module.compute.azurerm_container_app.api"
+WEB = "module.compute.azurerm_container_app.web"
+CONSUMERS = (
+    WEB,
+    API,
+    'module.compute.azurerm_container_app_job.credential_reencrypt["dry_run"]',
+    'module.compute.azurerm_container_app_job.credential_reencrypt["apply"]',
+)
+CURRENT_ENV = "CREDENTIAL_ENCRYPTION_KEY"
+PREVIOUS_ENV = "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
+VERSION_ENV = "CNA_CREDENTIAL_KEYRING_VERSION"
+ROLLOUT_ENV = "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID"
+CURRENT_REF_NAME = "credential-encryption-key"
+PREVIOUS_REF_NAME = "credential-encryption-keys-previous"
+RUNBOOK = "See the README credential-key rotation runbook."
+
+
+def _find(plan: dict, address: str) -> dict | None:
+    for change in plan.get("resource_changes") or []:
+        if change.get("address") == address and not change.get("deposed"):
+            return change.get("change") or {}
+    return None
+
+
+def _value(side: dict | None) -> str | None:
+    if not isinstance(side, dict):
+        return None
+    value = side.get("value")
+    return value if isinstance(value, str) else None
+
+
+def _malformed(side: object) -> bool:
+    """True when a plan side describes an existing object without a string value.
+
+    A side that is null is a create (`before`) or a delete (`after`). A side that
+    is an object stands for a secret in state or in the result, and must carry its
+    value as a string; anything else is a plan this check cannot read, and the
+    check fails closed rather than treating the key as absent.
+    """
+    return isinstance(side, dict) and not isinstance(side.get("value"), str)
+
+
+def _unknown(change: dict | None, attribute: str) -> bool:
+    if not change:
+        return False
+    after_unknown = change.get("after_unknown")
+    return isinstance(after_unknown, dict) and bool(after_unknown.get(attribute))
+
+
+def _keys(value: str | None) -> set[str]:
+    if not value:
+        return set()
+    return {key.strip() for key in value.split(",") if key.strip()}
+
+
+def _after_value(change: dict | None) -> str | None:
+    """The value the apply leaves: none for a pure delete, else the planned value."""
+    if change is None:
+        return None
+    actions = set(change.get("actions") or [])
+    if "delete" in actions and "create" not in actions:
+        return None
+    return _value(change.get("after"))
+
+
+def _named_blocks(blocks: object) -> dict | None:
+    if not isinstance(blocks, list):
+        return None
+    result = {}
+    for block in blocks:
+        name = block.get("name") if isinstance(block, dict) else None
+        if not isinstance(name, str) or not name or name in result:
+            return None
+        result[name] = block
+    return result
+
+
+def _template_env(change: dict, side: str) -> dict | None:
+    # Terraform emits known blocks alongside a parallel mask. Read the actual
+    # container env list, not arbitrary name fields elsewhere in the plan.
+    node = change.get(side)
+    mask = change.get("after_unknown") if side == "after" else {}
+    for attr in ("template", "container"):
+        blocks = node.get(attr) if isinstance(node, dict) else None
+        if not isinstance(blocks, list) or len(blocks) != 1:
+            return None
+        node = blocks[0]
+        mask = mask.get(attr) if isinstance(mask, dict) else None
+        if mask is True:
+            return None
+        mask = mask[0] if isinstance(mask, list) and len(mask) == 1 else {}
+    if not isinstance(node, dict):
+        return None
+    mask = mask.get("env") if isinstance(mask, dict) else None
+    if mask is True or (isinstance(mask, list) and any(
+        entry is True or isinstance(entry, dict) and (entry.get("name") or entry.get("secret_name"))
+        for entry in mask
+    )):
+        return None
+    return _named_blocks(node.get("env"))
+
+
+def _plain(env: dict, name: str) -> str | None:
+    entry = env.get(name, {})
+    value = entry.get("value")
+    return value if isinstance(value, str) and value and not entry.get("secret_name") else None
+
+
+def _prior_version(change: dict | None) -> str | None:
+    version = ((change or {}).get("before") or {}).get("version")
+    return version if isinstance(version, str) and version else None
+
+
+def _version(current: dict, previous: dict | None) -> str | None:
+    current_version, previous_version = _prior_version(current), _prior_version(previous)
+    return f"{current_version}+{previous_version}" if current_version and previous_version else None
+
+
+def _stage_confirmation(plan: dict, version: str) -> str | None:
+    parts = [version]
+    for address in (WEB, API):
+        change = _find(plan, address) or {}
+        if address == API and _plain(_template_env(change, "before") or {}, "CNA_AI_MODE") == "saas":
+            continue
+        revision = (change.get("before") or {}).get("latest_revision_name")
+        if not isinstance(revision, str) or not revision or "+" in revision:
+            return None
+        parts.append(revision)
+    return "+".join(parts)
+
+
+def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
+    api = _find(plan, API) or {}
+    before_env = _template_env(api, "before") or {}
+    after_env = _template_env(api, "after") or {}
+    if _plain(before_env, "CNA_AI_MODE") != "byo-api" or _plain(after_env, "CNA_AI_MODE") != "saas":
+        return []
+    before_secrets = _named_blocks(api["before"].get("secret"))
+    if before_secrets is None or PREVIOUS_REF_NAME in before_secrets or any(
+        entry.get("secret_name") == PREVIOUS_REF_NAME for entry in before_env.values()
+    ):
+        return [
+            f"{label}: the API cannot switch to saas while its prior revisions may still reference the "
+            f"previous-key secret. Finish approved retirement before switching modes. Nothing is applied. {RUNBOOK}"
+        ]
+    return []
+
+
+def check_platform_ai_mode(
+    state: dict, target: str, label: str, *, current_key: str, detach_requested: bool = False,
+) -> list[str]:
+    """Check committed workload state before platform egress can change."""
+    invalid = [f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"]
+    if not isinstance(state, dict) or not isinstance(state.get("format_version"), str):
+        return invalid
+    if "values" not in state:
+        # `terraform show -json` on a new backend emits only format_version.
+        return [] if set(state) <= {"format_version", "terraform_version"} else invalid
+    values = state["values"]
+    if not isinstance(values, dict) or not isinstance(values.get("root_module"), dict):
+        return invalid
+    pending = [values["root_module"]]
+    tracked = {API: [], CURRENT: [], ROLLOUT: []}
+    while pending:
+        module = pending.pop()
+        if not isinstance(module, dict):
+            return invalid
+        resources = module.get("resources", [])
+        children = module.get("child_modules", [])
+        if not isinstance(resources, list) or not isinstance(children, list):
+            return invalid
+        for resource in resources:
+            if not isinstance(resource, dict) or not isinstance(resource.get("address"), str):
+                return invalid
+            if resource["address"] in tracked:
+                tracked[resource["address"]].append(resource.get("values"))
+        pending.extend(children)
+    apis = tracked[API]
+    if not apis:
+        return []
+    if len(apis) != 1 or not isinstance(apis[0], dict):
+        return invalid
+    api = apis[0]
+    transition = {
+        "resource_changes": [{
+            "address": API,
+            "change": {
+                "before": api,
+                "after": {"template": [{"container": [{"env": [{"name": "CNA_AI_MODE", "value": target}]}]}]},
+            },
+        }],
+    }
+    before_env = _template_env(transition["resource_changes"][0]["change"], "before")
+    before_mode = _plain(before_env or {}, "CNA_AI_MODE")
+    if before_mode not in ("byo-api", "saas"):
+        return invalid
+    if before_mode != "byo-api" or target != "saas":
+        return []
+    if errors := _api_mode_change_errors(transition, label):
+        return errors
+    if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in (before_env or {}):
+        return [
+            f"{label}: finish the detached keyring rollout reset in a separate BYO deployment "
+            f"before switching to saas. Nothing is applied. {RUNBOOK}"
+        ]
+    keys = tracked[CURRENT]
+    if len(keys) != 1 or not current_key or _value(keys[0]) != current_key:
+        return [
+            f"{label}: the proposed current key is missing or does not match the recorded workload key. "
+            f"Resolve key alignment before switching to saas. Nothing is applied. {RUNBOOK}"
+        ]
+    return []
+
+
+def _pinned_before(change: dict, version: str, *, cleanup: bool = False) -> bool:
+    secrets = _named_blocks(change["before"].get("secret"))
+    if secrets is None:
+        return False
+    for name, pinned_version in zip((CURRENT_REF_NAME, PREVIOUS_REF_NAME), version.split("+")):
+        if name == PREVIOUS_REF_NAME:
+            if pinned_version == "none":
+                return name not in secrets
+            if cleanup and name not in secrets:
+                # This consumer may have removed its app-level secret during
+                # an interrupted deletion, without touching its rollout tag.
+                return True
+        uri = secrets.get(name, {}).get("key_vault_secret_id")
+        if not isinstance(uri, str) or not uri.endswith(f"/secrets/cna-{name}/{pinned_version}"):
+            return False
+    return True
+
+
+def _consumer_state(
+    change: dict, side: str, uses_keys: bool, attached: bool, *,
+    versions: tuple[str, ...] = (), rollout_id: str | None = None,
+    starting_detach: bool = False, resetting: bool = False,
+) -> bool:
+    env = _template_env(change, side)
+    if env is None:
+        return False
+    prev_ref = any(entry.get("secret_name") == PREVIOUS_REF_NAME for entry in env.values())
+    if not uses_keys:
+        return not prev_ref and not {CURRENT_ENV, PREVIOUS_ENV, VERSION_ENV, ROLLOUT_ENV}.intersection(env)
+    if env.get(CURRENT_ENV, {}).get("secret_name") != CURRENT_REF_NAME:
+        return False
+    if VERSION_ENV not in env or env[VERSION_ENV].get("secret_name"):
+        return False
+    if attached:
+        if env.get(PREVIOUS_ENV, {}).get("secret_name") != PREVIOUS_REF_NAME:
+            return False
+    elif PREVIOUS_ENV in env or prev_ref:
+        return False
+    if versions and _plain(env, VERSION_ENV) not in versions:
+        return False
+    if starting_detach:
+        # A new terraform_data ID is assigned at apply. We only require its
+        # template slot now, and compare the actual values on the next plan.
+        return ROLLOUT_ENV in env and not env[ROLLOUT_ENV].get("secret_name")
+    if rollout_id is not None and not (resetting and ROLLOUT_ENV not in env):
+        return _plain(env, ROLLOUT_ENV) == rollout_id
+    return ROLLOUT_ENV not in env
+
+
+def _check_consumers(
+    plan: dict, label: str, phase: str, version: str, rollout_id: str | None = None,
+) -> list[str]:
+    versions = (version, f"{version.split('+', 1)[0]}+none") if phase == "deletion" else (version,)
+    for address in CONSUMERS:
+        change = _find(plan, address) or {}
+        uses_keys = True
+        if address == API:
+            before_mode = _plain(_template_env(change, "before") or {}, "CNA_AI_MODE")
+            after_mode = _plain(_template_env(change, "after") or {}, "CNA_AI_MODE")
+            if before_mode not in ("byo-api", "saas") or before_mode != after_mode:
+                return [f"{label}: the API mode is missing, unknown or changing during {phase}. Nothing is applied. {RUNBOOK}"]
+            uses_keys = before_mode == "byo-api"
+        if phase != "reattachment" and not (phase == "promotion" and address not in (WEB, API)):
+            before_attached = phase in ("promotion", "detachment")
+            if not _consumer_state(
+                change, "before", uses_keys, before_attached,
+                versions=versions, rollout_id=rollout_id, resetting=phase == "reset",
+            ):
+                recovery = {
+                    "promotion": "Finish staging before retrying.",
+                    "deletion": "Verify the detached templates; leave the detach switch set.",
+                    "reset": "Finish deletion cleanup with the detach switch set before resetting.",
+                }.get(phase, "Reattach an interrupted detach before retrying.")
+                return [
+                    f"{label}: prior template for {address} does not prove the expected keyring or detached rollout "
+                    f"for {phase}. {recovery} Nothing is applied. {RUNBOOK}"
+                ]
+            if uses_keys and not _pinned_before(change, version, cleanup=phase == "deletion"):
+                return [f"{label}: {address} does not pin the expected prior Key Vault versions for {phase}. Nothing is applied. {RUNBOOK}"]
+        planned_secrets = _named_blocks((change.get("after") or {}).get("secret"))
+        has_previous_secret = uses_keys and phase not in ("deletion", "reset")
+        if planned_secrets is None or (PREVIOUS_REF_NAME in planned_secrets) != has_previous_secret:
+            return [f"{label}: planned secrets for {address} do not match {phase}. Nothing is applied. {RUNBOOK}"]
+        if not _consumer_state(
+            change, "after", uses_keys, phase in ("promotion", "reattachment"),
+            rollout_id=rollout_id if phase in ("detached deployment", "deletion") else None,
+            starting_detach=phase == "detachment",
+        ):
+            return [f"{label}: planned template for {address} has incorrect or unknown keyring references for {phase}. Nothing is applied. {RUNBOOK}"]
+    return []
+
+
+def _retirement_rollout_errors(
+    plan: dict, current: dict, previous: dict | None, confirmed_version: str, drained_version: str, label: str,
+) -> list[str]:
+    rollout = _find(plan, ROLLOUT) or {}
+    actions = rollout.get("actions")
+    prior = rollout.get("before") or {}
+    rollout_id = prior.get("id")
+    original_version = prior.get("input")
+    version = _version(current, previous)
+    previous_actions = (previous or {}).get("actions") or []
+    deleting = previous_actions == ["delete"]
+    previous_absent = previous is None
+    if "delete" in previous_actions and not deleting:
+        return [f"{label}: replacing the previous-key secret would delete it without staged retirement. Nothing is applied. {RUNBOOK}"]
+    detached = (plan.get("variables") or {}).get("credential_keyring_previous_detached", {}).get("value")
+    if not actions and not deleting and detached is not True:
+        return []
+    if current.get("actions") != ["no-op"] or (not previous_absent and previous_actions not in (["no-op"], ["delete"])):
+        return [f"{label}: keep both Key Vault secrets unchanged when detaching or reattaching; deletion may remove only the previous secret. Nothing is applied. {RUNBOOK}"]
+    if actions == ["create"] and previous_actions == ["no-op"]:
+        if errors := _rule_two(label, version, confirmed_version):
+            return errors
+        return _check_consumers(plan, label, "detachment", version)
+    if actions not in (["no-op"], ["delete"]) or not isinstance(rollout_id, str) or not rollout_id:
+        return [f"{label}: the plan does not contain a valid applied detached rollout marker. Nothing is applied. {RUNBOOK}"]
+    current_version = _prior_version(current)
+    recorded = original_version.split("+") if isinstance(original_version, str) else []
+    if (
+        len(recorded) != 2 or not all(recorded) or recorded[1] == "none"
+        or current_version != recorded[0] or (not previous_absent and version != original_version)
+    ):
+        return [f"{label}: the detached rollout does not match the prior Key Vault versions. Nothing is applied. {RUNBOOK}"]
+    if deleting or previous_absent:
+        if deleting and actions != ["no-op"]:
+            return [
+                f"{label}: retain the applied detached rollout marker through deletion and cleanup; "
+                f"reset it only in a separate deployment. Nothing is applied. {RUNBOOK}"
+            ]
+        if errors := _rule_two(label, original_version, confirmed_version):
+            return errors
+        if drained_version.strip() != f"{original_version}+{rollout_id}":
+            return [
+                f"{label}: deleting the final previous-key secret requires CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION "
+                f"for the current detached rollout, after revisions are deactivated and job executions drained. Nothing is applied. {RUNBOOK}"
+            ]
+        if actions == ["delete"]:
+            return _check_consumers(plan, label, "reset", f"{current_version}+none", rollout_id)
+        return _check_consumers(plan, label, "deletion", original_version, rollout_id)
+    if actions == ["no-op"]:
+        return _check_consumers(plan, label, "detached deployment", version, rollout_id)
+    return _check_consumers(plan, label, "reattachment", version)
+
+
+def _unreadable(current: dict, previous: dict | None, current_after_unknown: bool, previous_after_unknown: bool) -> list[str]:
+    # Fail closed on a secret that exists but whose value the plan does not
+    # carry: reading it as "no key" would let rule 1 or rule 2 pass vacuously.
+    unreadable = []
+    if _malformed(current.get("before")):
+        unreadable.append("the current key as stored in Key Vault")
+    if previous is not None and _malformed(previous.get("before")):
+        unreadable.append("the previous-keys list as stored in Key Vault")
+    # A pure delete has a null `after`, which is not malformed.
+    if not current_after_unknown and _malformed(current.get("after")):
+        unreadable.append("the current key this apply writes")
+    if previous is not None and not previous_after_unknown and _malformed(previous.get("after")):
+        unreadable.append("the previous-keys list this apply writes")
+    return unreadable
+
+
+def _rule_one(
+    label: str, current_before: str | None, current_after: str | None, previous_before: set[str], previous_after: set[str]
+) -> list[str]:
+    """The outgoing current key is kept as a retired key."""
+    if current_before is None or current_before == current_after:
+        return []
+    if current_after is not None and current_before in previous_after:
+        if current_after in previous_before:
+            return []
+        return [
+            f"{label}: this plan promotes a credential key that was not staged as decrypt-only. "
+            "Deploy it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS while the current key stays unchanged "
+            f"before promoting it. Nothing is applied. {RUNBOOK}"
+        ]
+    return [
+        f"{label}: this plan replaces or removes the credential key currently stored in Key Vault "
+        "(cna-credential-encryption-key) without keeping it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. "
+        "Either CNA_CREDENTIAL_ENCRYPTION_KEY is out of sync with the vault for this environment, or the "
+        "previous-keys list was emptied in the same deploy that changes the current key. Applying would make "
+        f"stored credentials unreadable. Nothing is applied. {RUNBOOK}"
+    ]
+
+
+def _rule_two(label: str, version: str | None, confirmed_version: str) -> list[str]:
+    """A retired key leaves the consumers or the list only after re-encryption."""
+    if not version:
+        return [
+            f"{label}: this plan retires a credential key but the keyring version it replaces is not "
+            f"recorded in the plan, so the retirement cannot be confirmed. Nothing is applied. {RUNBOOK}"
+        ]
+    if confirmed_version.strip() == version:
+        return []
+    state = "is not set" if not confirmed_version.strip() else "does not match the keyring version this apply replaces"
+    return [
+        f"{label}: this plan detaches or removes a retired key, but "
+        f"CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION {state}. Set that variable on this environment "
+        "to the CNA_CREDENTIAL_KEYRING_VERSION the re-encrypt jobs ran under, and only after a dry run in "
+        f"this environment exited 0 with stale=0 and failed=0. Nothing is applied. {RUNBOOK}"
+    ]
+
+
+def check(
+    plan: dict, confirmed_version: str, label: str, drained_version: str = "", staged_version: str = "",
+) -> list[str]:
+    current = _find(plan, CURRENT)
+    previous = _find(plan, PREVIOUS)
+
+    if current is None:
+        # The workload configuration always declares the current key; a plan
+        # without it is not a plan this check understands.
+        return [f"{label}: the plan has no {CURRENT}; refusing rather than guessing."]
+
+    current_before = _value(current.get("before"))
+    current_after = _after_value(current)
+    current_after_unknown = _unknown(current, "value")
+
+    # The previous-keys list as it is now and as the apply leaves it.
+    previous_before = _keys(_value((previous or {}).get("before")))
+    previous_after = _keys(_after_value(previous))
+    previous_after_unknown = _unknown(previous, "value")
+
+    unreadable = _unreadable(current, previous, current_after_unknown, previous_after_unknown)
+    if unreadable:
+        return [
+            f"{label}: the plan records " + " and ".join(unreadable) + " without a readable value, so it cannot be "
+            f"checked for a lost key. Refusing rather than treating the key as absent. Nothing is applied. {RUNBOOK}"
+        ]
+
+    if current_after_unknown or previous_after_unknown:
+        return [
+            f"{label}: a credential key value is unknown at plan time, so the plan cannot be checked "
+            f"for a lost key. Credential keys come only from GitHub secrets and are always known. {RUNBOOK}"
+        ]
+
+    errors = _rule_one(label, current_before, current_after, previous_before, previous_after)
+    if errors:
+        return errors
+    version = _version(current, previous)
+    dropped = previous_before - previous_after - ({current_after} if current_after else set())
+    if dropped and (errors := _rule_two(label, version, confirmed_version)):
+        return errors
+    if errors := _api_mode_change_errors(plan, label):
+        return errors
+    if errors := _retirement_rollout_errors(plan, current, previous, confirmed_version, drained_version, label):
+        return errors
+    if current_before is not None and current_after != current_before:
+        if version is None:
+            return [f"{label}: the staged Key Vault versions are missing; cannot verify promotion. Nothing is applied. {RUNBOOK}"]
+        expected = _stage_confirmation(plan, version)
+        if expected is None or staged_version.strip() != expected:
+            return [
+                f"{label}: promotion requires CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION to match the staged "
+                "keyring and latest required app revisions, after verifying they are active and draining older revisions. "
+                f"Nothing is applied. {RUNBOOK}"
+            ]
+        return _check_consumers(plan, label, "promotion", version)
+    return []
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan_file", nargs="?")
+    parser.add_argument("--platform-ai-mode", choices=("saas", "byo-api"))
+    args = parser.parse_args()
+    label = os.environ.get("PLAN_LABEL", "workload plan")
+    confirmed = os.environ.get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION", "")
+    drained = os.environ.get("CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION", "")
+    staged = os.environ.get("CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION", "")
+
+    if args.plan_file:
+        with open(args.plan_file, encoding="utf-8") as f:
+            plan = json.load(f)
+    else:
+        plan = json.load(sys.stdin)
+
+    errors = (
+        check_platform_ai_mode(
+            plan, args.platform_ai_mode, label,
+            current_key=os.environ.get(CURRENT_ENV, ""),
+            detach_requested=os.environ.get("TF_VAR_credential_keyring_previous_detached", "false") != "false",
+        )
+        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged)
+    )
+    if errors:
+        for error in errors:
+            print(f"::error::{error}", file=sys.stderr)
+        return 1
+    if args.platform_ai_mode:
+        print(f"{label}: workload state permits the platform AI mode transition.")
+    else:
+        print(f"{label}: no credential encryption key is lost by this plan.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -235,6 +235,7 @@ jobs:
           CNA_ENTRA_CLIENT_SECRET: ${{ secrets.CNA_ENTRA_CLIENT_SECRET }}
           CNA_NEXTAUTH_SECRET: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CNA_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           LOCAL_ADMIN_PASSWORD: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           GH_APP_ID: ${{ secrets.GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -1040,6 +1041,8 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |
@@ -1465,6 +1468,16 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
+      # Refuse before platform changes can close the still-BYO API's egress.
+      # The later saved workload plan cannot protect an earlier platform apply.
+      - name: Check keyring mode transition before platform apply
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/pre-platform
+          CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+        run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" --platform-ai-mode "$AI_MODE"
+
       - name: Terraform apply (platform)
         run: terraform apply -auto-approve tfplan
 
@@ -1520,6 +1533,8 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |
@@ -1589,6 +1604,19 @@ jobs:
           PROTECTED_RESOURCE_ADDRESSES: module.ai[0].azapi_resource.foundry_project,module.ai.azapi_resource.foundry_project
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+      # Issue #140: never lose a credential encryption key. Refuses a plan that
+      # promotes an unconfirmed staged key or drops an outgoing key before
+      # re-encryption and, for final deletion, drainage are confirmed. These
+      # confirmations are environment variables, never secrets. The guard
+      # reads tfplan without printing keys. See the README rotation runbook.
+      - name: Refuse a workload plan that loses a credential key
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
+          CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
 
       # The binding itself (AZURE #126). The digest covers the planned values
@@ -1911,6 +1939,8 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
         run: |
@@ -2019,6 +2049,19 @@ jobs:
           PROTECTED_RESOURCE_ADDRESSES: module.ai[0].azapi_resource.foundry_project,module.ai.azapi_resource.foundry_project
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+      # Issue #140: never lose a credential encryption key. Refuses a plan that
+      # promotes an unconfirmed staged key or drops an outgoing key before
+      # re-encryption and, for final deletion, drainage are confirmed. These
+      # confirmations are environment variables, never secrets. The guard
+      # reads tfplan without printing keys. See the README rotation runbook.
+      - name: Refuse a workload plan that loses a credential key
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
+          CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
       - name: Terraform apply (workload)
         id: tf_apply

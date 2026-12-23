@@ -112,6 +112,8 @@ REQUIRED_GUARDS = (
     "test_verify_image_signature.sh",
     "test_validate_client_config.sh",
     "test_runner_firewall_window.sh",
+    "test_credential_keyring_wiring.py",
+    "test_refuse_credential_keyring_plan.py",
     "test_bootstrap_preflight.sh",
 )
 

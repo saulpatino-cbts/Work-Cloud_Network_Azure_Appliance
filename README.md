@@ -408,6 +408,8 @@ repository. Dispatch skips polling but still needs those repository variables.
 | `TFSTATE_USE_AZUREAD_AUTH` (optional Variable) | `true` or `false`; unset means `false` (Shared Key, unchanged). Any other value fails every state `terraform init`. Set `true` only by the cutover order in "Terraform state backend" below |
 | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` (Variables) | Client sign-in app UUID and `https://<client-owned-hostname>`; no trailing slash/path |
 | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. `100`, `210` and Terraform refuse placeholders (`placeholder`, `changeme`, `change-me`, `replace-me`, `your-secret`, `todo`, …) and enforce printable ASCII with no spaces or line breaks — a value saved with a trailing newline is refused — plus: Postgres password 8-128 characters with 3 of upper/lower/digit/symbol (the Azure flexible-server rule); `CNA_NEXTAUTH_SECRET` at least 32 characters; encryption key standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`). Never replace an existing key: re-save the same bytes, trimmed, or re-encrypt first (#140) |
+| `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (optional Secret) | Unset outside a key rotation. During one: comma-separated, no spaces, each entry base64 of exactly 32 bytes, no duplicates, never the current key. Set only by the "Rotating the credential encryption key" runbook below |
+| `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` (optional environment Variable) | Unset until a rotation retires a key. Then the `CNA_CREDENTIAL_KEYRING_VERSION` of the clean dry run, set on that environment (`dev`, or `hub` for prod) by the runbook below. Not a secret |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY`, `DOCKERHUB_TOKEN` (Secrets) | Approved App and pull-only registry credentials; never dispatch inputs |
 | `FOUNDRY_LOCATION` (Variable, `saas`) | Explicit client-approved region with quota; no inherited development-region default |
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
@@ -484,13 +486,17 @@ container-image/authentication path is production-ready.
 Use client-managed expiry/rotation windows and verify Key Vault reference refresh/revision rollout.
 The runtime Key Vault resources currently ignore `value` and `expiration_date` changes after
 creation: editing a GitHub Secret alone does **not** rotate that existing runtime secret.
+The two credential-keyring secrets are the exception: Terraform manages their `value`, under
+the guards described in "Rotating the credential encryption key" below, and every new version
+of either (a key change, or an edit of the previous keys) is written with a fresh expiry.
 Use an owner-approved Key Vault rotation/recovery procedure and synchronize the GitHub source;
 verify the active versions before the migrator or web tier consumes a changed break-glass hash.
 Database-password, Entra-secret and session-secret changes need coordinated application/identity
 updates; session rotation logs users out. Encryption-key rotation is **not a normal redeploy**:
-changing it without a core-supported migration makes stored cloud credentials and BYO keys
-unreadable. Preserve an authorized recoverable copy of the old key and matching DB backup or
-schedule secure credential re-entry; rehearse recovery with the client's Security owner.
+changing `CNA_CREDENTIAL_ENCRYPTION_KEY` alone makes stored cloud credentials and BYO keys
+unreadable. Follow "Rotating the credential encryption key" below, which keeps the old key as a
+decrypt-only key until re-encryption is proven complete. Preserve an authorized recoverable copy
+of the old key and matching DB backup; rehearse the rotation with the client's Security owner.
 R-006's historical plan artifacts require owner deletion and coordinated rotation even after this
 change; no past exposure has been removed by editing YAML.
 
@@ -784,7 +790,13 @@ deliberately before any teardown.
    image it rolls. An image the core did not build and sign is refused, whatever its tag says.
 
 Flipping `ai_mode` on a live environment destroys or creates the cloud AI resources — record the
-decision in a board issue first.
+decision in a board issue first. `210` also refuses a switch from `byo-api` to `saas`
+while the API still carries the previous-key secret, even if its latest template is detached.
+This check reads committed workload state before applying platform changes, so a rejected
+transition does not first remove the still-BYO API's provider egress. Finish approved
+retirement and reset the detached rollout before switching. The proposed current key must
+match the one recorded in workload state; do not combine this switch with a key change.
+The saved workload plan is checked again before workload apply.
 
 ### Staying current
 
@@ -797,6 +809,199 @@ hours as a safety net. It compares the core's build manifest with `.deployment-c
   the `210` dialog. A human runs it; the `hub` approval gate applies.
 
 An environment that has never been deployed is never touched by `230`.
+
+### Rotating the credential encryption key
+
+`CREDENTIAL_ENCRYPTION_KEY` encrypts stored cloud credentials and BYO AI keys.
+Since CORE #165 the app also reads `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`: retired keys it
+decrypts with but never encrypts with. Here both travel GitHub Secret → `TF_VAR_*` → Key Vault →
+Container Apps secret, to web always and to api in `byo-api`. The previous-keys Key Vault secret
+exists only while `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` is non-empty, so the app sees the
+variable unset otherwise. Both apps reference the two keyring secrets by Key Vault **version**,
+and one `210` workload apply updates web and api together, so they never run different keyrings
+after an apply. Every other runtime secret keeps its versionless reference.
+
+Every apply also refreshes two manual-trigger Container Apps jobs. They run the web image with the
+web app's identity, environment and secrets, and have no schedule and no retries:
+
+| Job | Runs |
+|---|---|
+| `<project>-<env>-<region>-reenc-dry` | `node credential-tools/scripts/reencrypt-credentials.mjs` (dry run; changes nothing) |
+| `<project>-<env>-<region>-reenc-apply` | the same with `--apply` (rewrites stale ciphertext under the current key) |
+
+For deployment prefixes longer than 20 characters, only the job names shorten:
+Terraform uses the first 11 characters (trimming a trailing hyphen), a hyphen,
+and the first eight hex characters of the prefix's SHA-256 before the `-reenc-*`
+suffix. Use the actual job name shown in the Container Apps environment.
+
+Start one with `az containerapp job start -n <job> -g rg-<project>-<env>-<region>`. Do not pass
+`--image`, `--command`, `--args` or `--env-vars`: an override replaces the template and can drop the
+keyring. Read the result with `az containerapp job execution list -n <job> -g <rg> -o table` and
+the execution's logs in the environment's Log Analytics workspace (`ContainerAppConsoleLogs_CL`,
+filtered on the execution name). The exit code and the reported `stale` and `failed` counts are
+the evidence; a job that merely started proves nothing.
+
+**Scope the keyring to one environment first.** The bootstrap script writes
+`CNA_CREDENTIAL_ENCRYPTION_KEY` as a **repository** secret, and dev and prod both read repository
+secrets. A key edit made there for a dev rehearsal is also the key prod's next `210` applies, and
+unsetting a repository-level `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` after dev's re-encryption
+would drop the old key from prod before prod was re-encrypted. So, before step 1 and for each
+environment you rotate, create both keyring secrets in that environment's GitHub environment,
+where they override the repository secrets of the same name. `210`'s jobs (and `350`) run in
+environment `dev` for dev; `210`'s jobs for prod (and `360`) run in environment **`hub`**, so prod's
+copies go there. Write each value from a file or stdin, never as an argument:
+
+```bash
+gh secret set CNA_CREDENTIAL_ENCRYPTION_KEY --env dev < current-key.txt
+gh secret set CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS --env dev < new-key.txt
+# prod: the same commands with --env hub
+```
+
+Generate a key straight into a file (`openssl rand -base64 32 | tr -d '\n' > new-key.txt`), keep
+the files only in the client's approved secret store, and delete the working copies afterwards.
+The environment copy of `CNA_CREDENTIAL_ENCRYPTION_KEY` must equal the key that environment's vault
+holds now; if it does not, `210` refuses the plan (below). Keep both secrets environment-scoped
+after the rotation: deleting an environment copy falls back to the repository value, which may be
+another environment's key. `100` checks only repository-level values and does not see these.
+
+Before changing either keyring secret, deploy and verify pinned web and API images that include
+CORE #165, and confirm that the web image contains the re-encryption script. Older images cannot
+read the previous keys, even if the deployment accepts their digests.
+
+Rotate in this order, with the owner's approval and every step recorded. Every key change is a
+GitHub secret edit in that environment followed by `210`; there is no out-of-band step. Never write
+a key into Key Vault yourself (`az keyvault secret set`), and never put a key in a command line, a
+dispatch input or a ticket. Terraform owns both keyring secrets, so an out-of-band write would be
+overwritten by the next apply, would carry no policy-compliant expiry, and is the one path where
+nothing checks the vault's key against `CNA_CREDENTIAL_ENCRYPTION_KEY`. A wrong key written there
+would pass the dry run (everything is consistently re-encrypted under it) and fail at the next
+rotation.
+
+1. **Add the new key as decrypt-only.** Set the environment's
+   `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to the new key, leave `CNA_CREDENTIAL_ENCRYPTION_KEY`
+   unchanged, clear any stale `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION`, and run `210`.
+   Before promotion, verify all active web revisions (and api revisions in `byo-api` mode)
+   carry the staged `CNA_CREDENTIAL_KEYRING_VERSION`. Deactivate older revisions, verify
+   they no longer receive traffic, and let their replicas and in-flight work drain.
+   Read the non-secret version from the active staged revisions, not the desired app template
+   or the vault alone. Stop unless each app's latest revision is active and reports the staged
+   version. Record `<CNA_CREDENTIAL_KEYRING_VERSION>+<web revision name>` in
+   `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` on the same GitHub environment
+   (`dev`, or `hub` for prod); in `byo-api`, append `+<API revision name>`. Never set it as a
+   repository variable. Reattaching creates new revisions even when the vault versions do not
+   change, so confirm the new revisions before promoting.
+2. **Make it current.** Set the environment's `CNA_CREDENTIAL_ENCRYPTION_KEY` to the new key and
+   its `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to the old key, and run `210`. Its single workload
+   apply writes both as new Key Vault versions, each with the run's fresh 90-day expiry
+   (Enforce-GR-KeyVault), and moves web and api together. An environment of any age can rotate:
+   the expiry comes from the run, not from the version being replaced. Clear the staging
+   confirmation after a successful promotion.
+3. **Drain.** Confirm only the new revisions of web and api are active, and that no older replica,
+   `220` swap or job execution started before step 2 is still running
+   (`az containerapp job execution list`; stop any with `az containerapp job stop`). Let in-flight
+   writes finish.
+4. **Re-encrypt.** Start the dry-run job and read its counts, then the apply job. Only after a
+   **later** dry run exits 0 with `stale=0` and `failed=0` may the old key be removed. Query the
+   completed execution, not the job's current template, for the non-secret version:
+   `az containerapp job execution show -n <dry-job> -g <rg> --job-execution-name <execution> --query "properties.template.containers[0].env[?name=='CNA_CREDENTIAL_KEYRING_VERSION'].value" -o tsv`.
+   If the execution does not report a single version, stop; do not substitute the current job's version.
+   Set it as that environment's confirmation variable,
+   `gh variable set CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION --env dev --body <version>`
+   (`--env hub` for prod).
+
+   **Hold before final-key retirement.** Staged retirement is not approved. Leave the final
+   previous key attached and do not set `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED`, set a drain
+   confirmation, or clear the previous-key secret. The owner must approve the retirement
+   procedure and a separate authorized dev rehearsal must verify it before any live retirement.
+   Plan the decision and rehearsal ahead of step 2's 90-day expiry.
+
+   For that review, the staged design keeps both Key Vault versions and the Container Apps
+   secret configuration in place while deploying web, BYO api, and both re-encryption job
+   templates without the previous-key environment reference. This first deployment requires
+   the re-encryption confirmation above. Before a separate deletion deployment, every old
+   referencing revision must be deactivated and every referencing job execution drained.
+   The environment's `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` must be
+   `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`, using both
+   non-secret values from the deployed detached dry-run job template. Reattaching the key
+   invalidates that rollout's confirmation. Clear the drain confirmation before any reattach
+   attempt; a new detach requires a new drain and confirmation.
+   The deletion deployment would clear the previous-key secret but leave
+   `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` true and keep both confirmations. This retains
+   the rollout ID and original vault versions while a retry finishes any interrupted cleanup,
+   even if the vault secret is already gone. Only after the vault secret and every app/job
+   secret reference are gone would a separate deployment clear the detach switch. Keep both
+   confirmations until that reset succeeds, then clear them.
+   Before any authorized clearing of an environment override, verify there is no repository-level
+   `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to fall back to. If it exists, move its value into
+   environment-scoped copies for every environment still relying on it before removing the
+   repository secret.
+   See [Azure's secret-deletion sequence](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets).
+5. **Reverting.** Before reverting, withdraw every unexpired portal link issued before the switch
+   (core review #306). If the old key may be compromised, never revert: finish re-encryption
+   under the new key instead.
+6. **After the switch,** republish client-portal publications through `320`. The app's
+   "Portal live" label can lag until core #308 lands; do not read it as proof.
+7. **Do not roll back** to an image digest older than CORE #165 while a rotation is in progress.
+   Such an image ignores the previous keys and cannot read data under the other key.
+
+Each key change is guarded, and a refused plan changes nothing. In Terraform:
+
+- While previous keys are configured, the plan reads the vault's live current key and refuses
+  to replace it unless the live key is one of the new previous keys. This catches a GitHub
+  secret that is out of sync with the vault, and a rotation that forgot to retire the old key.
+- It refuses a change of `CNA_CREDENTIAL_ENCRYPTION_KEY` alone, with no previous-keys change
+  (Terraform records a SHA-256 fingerprint of the key, never the key, against the previous-keys
+  list).
+- The previous keys may never contain the current key, and after the apply the vault's current
+  key must equal `CNA_CREDENTIAL_ENCRYPTION_KEY`.
+- Every apply that writes a new version of either secret gives it the expiry `210` pins for the
+  run: a key change (both secrets), and any edit of the previous keys (adding or dropping a
+  retired key), even when the version being replaced has already expired. A secret whose value
+  is unchanged keeps its expiry, so no metadata-only update is planned: the current key's comes
+  from the vault's ARM metadata (never a value), and the previous keys' is the date Terraform
+  recorded when it last wrote the list (replaced whenever the list's SHA-256 fingerprint
+  changes). Terraform reads no clock.
+
+In `210`, before every workload apply, `scripts/ci/refuse_credential_keyring_plan.py` reads the
+saved plan, which holds the key the vault has now, and refuses:
+
+- any plan that records a keyring secret without a readable value (fail closed rather than read
+  as "no key");
+- any change or removal of the vault's current key that does not keep the outgoing key in the
+  previous-keys list the apply leaves. This covers what Terraform cannot see: the first `210`
+  after this change on an existing environment (no fingerprint yet) with a secret out of sync
+  with the vault, and one run that both empties the previous keys and changes the current key;
+- any promotion unless the new key was staged in the previous-key list pinned by the deployed
+  web and BYO api templates, `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` matches the prior
+  vault versions and latest relevant app revision names, and the planned web, BYO api and job
+  templates retain the outgoing key as
+  decrypt-only. The confirmation records the operator's active-revision check; Terraform's
+  prior templates do not show which revisions are active or receiving traffic;
+- any removal of a previous key (other than the one being promoted) or initial detachment of
+  the list unless the environment's `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` equals the
+  prior Key Vault versions. Detachment cannot change either secret. The check does not print the
+  expected value; take it from the re-encrypt evidence.
+- deletion of the final previous-key secret unless the current app and job templates were already
+  deployed without the previous-key environment reference and the environment's
+  `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` matches both the vault versions and the rollout
+  ID in those templates. This confirmation is separate from re-encryption and records that older
+  revisions were deactivated and job executions drained. The guard checks the confirmation, not
+  live revision or execution status.
+
+The plan checks compare sensitive values without printing them. A Terraform apply run outside `210`
+does not run the plan check. If a key is ever overwritten anyway, Key Vault keeps the earlier
+version: an administrator can read it and add it back through
+`CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and `210`.
+
+Never start the apply job while another apply execution is running. Wait for the first to
+finish, and read its result, before starting another.
+
+The variable validation, the Key Vault guards, the plan check and the job wiring are tested
+offline (`tests/credential_keyring.tftest.hcl` in each workload root,
+`scripts/ci/test_refuse_credential_keyring_plan.py` and
+`scripts/ci/test_credential_keyring_wiring.py`). These tests do not prove Key Vault version
+refresh, revision rollout or the script's behaviour in a live environment. Final-key retirement
+remains on hold pending the owner's decision and an authorized dev rehearsal.
 
 ### Everything else
 
@@ -881,6 +1086,11 @@ Configuration comes from three places, in this order of authority:
 | Variable | `AZURE_FIREWALL_SKU_TIER` | `Standard` for new environments by default; set `Premium` before planning an upgrade of an existing Premium firewall and policy |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address Azure Monitor alerts are sent to. Unset, the action group is still created and every alert still points at it — the alerts fire and are visible in Azure Monitor, nobody is emailed. Set, `210` and both drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform adds it as an email receiver; unlike AWS SNS there is no confirmation step, so delivery starts at the first apply. Use a monitored role or distribution address, never an individual's: the value appears in CI logs and in the plan |
 | Secret | `LOCAL_ADMIN_PASSWORD` | Leave unset (Entra-only, #38); optional owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
+| Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional: retired, decrypt-only credential keys (`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, CORE #165) for web and, in `byo-api`, api. Unset means none. Used only during a key rotation; see "Rotating the credential encryption key" |
+| Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms an environment's re-encryption finished before `210` may detach or retire a previous key (#140). See "Rotating the credential encryption key" |
+| Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms the staged `CNA_CREDENTIAL_KEYRING_VERSION` and latest web revision name, plus the latest API revision name in `byo-api`, after older revisions drain (#140) |
+| Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: detaches consumers while retaining the final previous-key secret. Do not set while final-key retirement is on hold |
+| Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms drainage before final-key deletion as `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`. Do not set while final-key retirement is on hold |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |

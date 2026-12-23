@@ -11,6 +11,12 @@ locals {
   kv_secrets_list = [
     for name, uri in var.container_app_kv_secrets : { name = name, uri = uri }
   ]
+  # cna-api attaches every reference except the names the caller excludes for it
+  # (issue #140: no credential keyring on api in saas mode). Web and the jobs
+  # attach the full list.
+  api_kv_secrets_list = [
+    for s in local.kv_secrets_list : s if !contains(var.api_excluded_kv_secret_names, s.name)
+  ]
   container_apps_infra_resource_group_name = coalesce(
     var.container_app_environment_infrastructure_resource_group_name,
     "rg-${var.name_prefix}-cae-managed"
@@ -49,4 +55,19 @@ locals {
       secret_name = secret_name
     }
   ]
+
+  # Re-encryption jobs (issue #140): one per mode, so the mode is fixed by
+  # which job is started. Leave room for the 12-character apply suffix
+  # without renaming the apps or collapsing prefixes that share a stem.
+  credential_reencrypt_prefix = length(var.name_prefix) <= 20 ? var.name_prefix : "${trim(substr(var.name_prefix, 0, 11), "-")}-${substr(sha256(var.name_prefix), 0, 8)}"
+  credential_reencrypt_jobs = {
+    dry_run = {
+      name = "${local.credential_reencrypt_prefix}-reenc-dry"
+      args = []
+    }
+    apply = {
+      name = "${local.credential_reencrypt_prefix}-reenc-apply"
+      args = ["--apply"]
+    }
+  }
 }

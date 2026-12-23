@@ -22,6 +22,41 @@ locals {
     CNA_APPLIANCE_REPO          = "${var.github_owner}/${var.github_repository}"
   }
 
+  # ── Credential keyring (issue #140) ─────────────────────────────────────────
+  # The current key and the retired, decrypt-only keys travel together: every
+  # container that gets CREDENTIAL_ENCRYPTION_KEY gets
+  # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS too (web always, api in byo-api), and
+  # the retired list only while it is non-empty, so with none configured the
+  # app sees it unset. Key Vault cannot hold an empty secret, which is why
+  # module.runtime creates it only then.
+  credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")
+  credential_keys_previous_detached   = local.credential_keys_previous_configured && var.credential_keyring_previous_detached
+  credential_keyring_secret_env_vars = merge(
+    { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key" },
+    local.credential_keys_previous_configured && !local.credential_keys_previous_detached ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" } : {},
+  )
+  # Container App secrets are app-level configuration: changing which Key Vault
+  # version one points at does not start a revision. This plain, non-secret
+  # value names the two pinned versions, so a keyring change is a template
+  # change and web and api restart onto the new keyring in the same apply.
+  credential_keyring_version = "${module.runtime.credential_encryption_key_secret_version}+${coalesce(module.runtime.credential_encryption_keys_previous_secret_version, "none")}"
+  credential_keyring_env_vars = merge(
+    { CNA_CREDENTIAL_KEYRING_VERSION = local.credential_keyring_version },
+    var.credential_keyring_previous_detached ? { CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID = terraform_data.credential_keyring_detached_rollout[0].id } : {},
+  )
+  # Versioned, not versionless (see module.runtime outputs): with versionless
+  # references Container Apps refresh each secret on its own schedule, so a
+  # rotation's swap of current and previous could be seen half-done.
+  credential_keyring_kv_secrets = merge(
+    { "credential-encryption-key" = module.runtime.credential_encryption_key_secret_id },
+    local.credential_keys_previous_configured ? { "credential-encryption-keys-previous" = module.runtime.credential_encryption_keys_previous_secret_id } : {},
+  )
+  # Container App secrets are attached per app, not just mapped to env vars: in
+  # saas mode cna-api gets no keyring env var, so it must not carry the retired
+  # keys' Key Vault reference either. The current key's reference stays on api
+  # in every mode, as it did before #140 (unused there in saas).
+  api_excluded_kv_secret_names = local.ai_saas && local.credential_keys_previous_configured ? ["credential-encryption-keys-previous"] : []
+
   # ── AI mode ─────────────────────────────────────────────────────────────────
   ai_saas               = var.ai_mode == "saas"
   foundry_account_name  = var.foundry_account_name != "" ? var.foundry_account_name : "${local.name_prefix}-aif"
