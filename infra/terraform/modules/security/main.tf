@@ -283,7 +283,7 @@ data "azurerm_client_config" "dns_validation" {
   count = local.use_custom_domain_dns_zone ? 1 : 0
 }
 
-# #156 (Azure counterpart of AWS #184's Route 53 validation records). Writes only
+# #156 (Azure counterpart of the AWS Route 53 validation-record implementation). Writes only
 # the ownership TXT record into the customer's zone. Front Door can issue and
 # renew its managed certificate once domain validation and routing are complete.
 # The CNAME to the endpoint is the customer's: the appliance does not take over
