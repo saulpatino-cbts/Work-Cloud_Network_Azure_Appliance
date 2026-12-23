@@ -57,17 +57,16 @@ locals {
   ]
 
   # Re-encryption jobs (issue #140): one per mode, so the mode is fixed by
-  # which job is started. Container Apps job names are limited to 32
-  # characters; with the default project_name "cna" the longest is
-  # "cna-prod-<8-char region>-reenc-apply" (29). The job resource carries a
-  # precondition for longer project names.
+  # which job is started. Leave room for the 12-character apply suffix
+  # without renaming the apps or collapsing prefixes that share a stem.
+  credential_reencrypt_prefix = length(var.name_prefix) <= 20 ? var.name_prefix : "${trim(substr(var.name_prefix, 0, 11), "-")}-${substr(sha256(var.name_prefix), 0, 8)}"
   credential_reencrypt_jobs = {
     dry_run = {
-      name = "${var.name_prefix}-reenc-dry"
+      name = "${local.credential_reencrypt_prefix}-reenc-dry"
       args = []
     }
     apply = {
-      name = "${var.name_prefix}-reenc-apply"
+      name = "${local.credential_reencrypt_prefix}-reenc-apply"
       args = ["--apply"]
     }
   }

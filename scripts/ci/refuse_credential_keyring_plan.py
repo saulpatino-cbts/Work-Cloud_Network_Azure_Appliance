@@ -18,7 +18,9 @@ Rule 1 - a current key is never dropped. When the plan changes or deletes the
   Terraform guards cannot see: the first #140 deploy on an existing environment
   (no fingerprint recorded yet) with a GitHub secret out of sync with the vault,
   and a single deploy that empties the previous-keys list and changes the
-  current key. A first deploy, where the secret is created, is allowed.
+  current key. Also require the incoming key to be staged as decrypt-only by
+  the previous deploy, so both keys are readable during revision overlap.
+  A first deploy, where the secret is created, is allowed.
 
 Rule 2 - a retired key is only dropped after re-encryption. When the plan
   removes a key from the previous-keys list (or deletes the list), other than
@@ -125,10 +127,20 @@ def _unreadable(current: dict, previous: dict | None, current_after_unknown: boo
     return unreadable
 
 
-def _rule_one(label: str, current_before: str | None, current_after: str | None, previous_after: set[str]) -> list[str]:
+def _rule_one(
+    label: str, current_before: str | None, current_after: str | None, previous_before: set[str], previous_after: set[str]
+) -> list[str]:
     """The outgoing current key is kept as a retired key."""
-    if current_before is None or current_before == current_after or current_before in previous_after:
+    if current_before is None or current_before == current_after:
         return []
+    if current_after is not None and current_before in previous_after:
+        if current_after in previous_before:
+            return []
+        return [
+            f"{label}: this plan promotes a credential key that was not staged as decrypt-only. "
+            "Deploy it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS while the current key stays unchanged "
+            f"before promoting it. Nothing is applied. {RUNBOOK}"
+        ]
     return [
         f"{label}: this plan replaces or removes the credential key currently stored in Key Vault "
         "(cna-credential-encryption-key) without keeping it in CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. "
@@ -192,7 +204,7 @@ def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
         ]
 
     dropped = previous_before - previous_after - ({current_after} if current_after else set())
-    return _rule_one(label, current_before, current_after, previous_after) + _rule_two(
+    return _rule_one(label, current_before, current_after, previous_before, previous_after) + _rule_two(
         label, current, previous, dropped, confirmed_version
     )
 

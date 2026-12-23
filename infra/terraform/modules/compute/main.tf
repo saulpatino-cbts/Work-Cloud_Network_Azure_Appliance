@@ -282,7 +282,7 @@ resource "azurerm_container_app_job" "credential_reencrypt" {
   lifecycle {
     precondition {
       condition     = length(each.value.name) <= 32
-      error_message = "Container Apps job name ${each.value.name} exceeds 32 characters; shorten project_name or region_short."
+      error_message = "Generated Container Apps job name ${each.value.name} exceeds 32 characters."
     }
   }
 

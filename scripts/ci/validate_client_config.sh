@@ -172,7 +172,7 @@ if [[ "$MODE" == deploy ]]; then
     [[ "$CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS" != *, ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must not contain an empty entry."
     declare -A seen_previous=()
     for previous_key in "${previous_keys[@]}"; do
-      [[ "$previous_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must be comma-separated base64 keys that each decode to 32 bytes, with no spaces or empty entries."
+      [[ "$previous_key" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must be comma-separated canonical base64 keys that each decode to 32 bytes, with no spaces or empty entries."
       [[ -z "${seen_previous[$previous_key]:-}" ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS lists the same key more than once."
       [[ "$previous_key" != "$CNA_CREDENTIAL_ENCRYPTION_KEY" ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains the current CNA_CREDENTIAL_ENCRYPTION_KEY; it must hold only retired keys."
       seen_previous[$previous_key]=1

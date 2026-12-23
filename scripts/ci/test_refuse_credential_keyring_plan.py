@@ -85,6 +85,15 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
         )
         self.assertEqual(guard.check(p, "", "t"), [])
 
+    def test_promoting_an_unstaged_key_is_refused(self):
+        p = plan(
+            secret(["update"], KEY_OLD, KEY_NEW, "cur1"),
+            secret(["create"], None, KEY_OLD),
+        )
+        errors = guard.check(p, "", "t")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("not staged as decrypt-only", errors[0])
+
     def test_key_change_keeping_old_key_among_others_is_allowed(self):
         p = plan(
             secret(["update"], KEY_OLD, KEY_NEW, "cur1"),

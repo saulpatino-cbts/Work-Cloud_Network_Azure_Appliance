@@ -54,6 +54,7 @@ env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS= bash "$GUARD" deploy
 env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" bash "$GUARD" deploy
 env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$previous_key_b" bash "$GUARD" deploy
 expect_failure "malformed previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS=invalid bash "$GUARD" deploy
+expect_failure "noncanonical previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="${previous_key_a:0:42}F=" bash "$GUARD" deploy
 expect_failure "short previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$(printf '%016d' 1 | base64 | tr -d '\r\n')" bash "$GUARD" deploy
 expect_failure "duplicate previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$previous_key_a" bash "$GUARD" deploy
 expect_failure "previous keys hold the current key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$CNA_CREDENTIAL_ENCRYPTION_KEY" bash "$GUARD" deploy

@@ -161,8 +161,8 @@ variable "credential_encryption_keys_previous" {
   # no spaces and no empty entries. A regex because base64decode() requires the
   # decoded bytes to be UTF-8, which a random key is not.
   validation {
-    condition     = var.credential_encryption_keys_previous == "" || alltrue([for k in split(",", var.credential_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{43}=$", k))])
-    error_message = "credential_encryption_keys_previous must be empty or a comma-separated list of base64 keys that each decode to 32 bytes (openssl rand -base64 32), with no spaces or empty entries."
+    condition     = var.credential_encryption_keys_previous == "" || alltrue([for k in split(",", var.credential_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", k))])
+    error_message = "credential_encryption_keys_previous must be empty or a comma-separated list of canonical base64 keys that each decode to 32 bytes (openssl rand -base64 32), with no spaces or empty entries."
   }
 
   validation {

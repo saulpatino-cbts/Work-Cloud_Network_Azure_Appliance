@@ -129,6 +129,14 @@ run "malformed_previous_key_is_rejected" {
   expect_failures = [var.credential_encryption_keys_previous]
 }
 
+run "noncanonical_previous_key_is_rejected" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = "${substr(var.fixture_retired_a, 0, 42)}F="
+  }
+  expect_failures = [var.credential_encryption_keys_previous]
+}
+
 run "short_previous_key_is_rejected" {
   command = plan
   variables {
@@ -234,7 +242,7 @@ run "reencrypt_jobs_run_the_web_image_with_the_web_environment" {
   variables {
     resource_group_name             = "rg-cna-dev-weu"
     location                        = "westeurope"
-    name_prefix                     = "cna-dev-weu"
+    name_prefix                     = "assessment-dev-eastus"
     container_registry_server       = "docker.io"
     container_registry_username     = "upstream"
     log_analytics_workspace_id      = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.OperationalInsights/workspaces/law"
@@ -252,8 +260,8 @@ run "reencrypt_jobs_run_the_web_image_with_the_web_environment" {
     }
   }
   assert {
-    condition     = azurerm_container_app_job.credential_reencrypt["dry_run"].name == "cna-dev-weu-reenc-dry" && azurerm_container_app_job.credential_reencrypt["apply"].name == "cna-dev-weu-reenc-apply"
-    error_message = "One job per mode, named from name_prefix."
+    condition     = azurerm_container_app_job.credential_reencrypt["dry_run"].name == "assessment-85fa7ea8-reenc-dry" && azurerm_container_app_job.credential_reencrypt["apply"].name == "assessment-85fa7ea8-reenc-apply" && azurerm_container_app.web.name == "assessment-dev-eastus-ca-web"
+    error_message = "A long prefix must get distinct bounded job names without renaming the web app."
   }
   assert {
     condition     = length(azurerm_container_app_job.credential_reencrypt["dry_run"].template[0].container[0].args) == 0 && join(" ", azurerm_container_app_job.credential_reencrypt["apply"].template[0].container[0].args) == "--apply"
@@ -782,6 +790,23 @@ run "runtime_rotation_from_steady_state_writes_the_new_key" {
 }
 
 # ── Where the keyring lands, per AI mode (module.compute outputs) ─────────────
+run "saas_with_no_previous_keys_can_plan" {
+  command = plan
+  variables {
+    ai_mode                    = "saas"
+    byo_ai_providers           = []
+    ai_engine_default          = "azure-openai"
+    foundry_location           = "swedencentral"
+    foundry_allow_cross_region = true
+    foundry_chat_model_name    = "gpt-4o-mini"
+    foundry_chat_model_version = "2024-07-18"
+  }
+  assert {
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-keys-previous") && !contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
+    error_message = "SaaS with an empty previous-key list must plan without attaching a previous-keys secret to either app."
+  }
+}
+
 run "saas_api_carries_no_keyring" {
   command = plan
   variables {

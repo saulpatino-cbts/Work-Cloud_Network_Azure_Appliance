@@ -823,6 +823,11 @@ web app's identity, environment and secrets, and have no schedule and no retries
 | `<project>-<env>-<region>-reenc-dry` | `node credential-tools/scripts/reencrypt-credentials.mjs` (dry run; changes nothing) |
 | `<project>-<env>-<region>-reenc-apply` | the same with `--apply` (rewrites stale ciphertext under the current key) |
 
+For deployment prefixes longer than 20 characters, only the job names shorten:
+Terraform uses the first 11 characters (trimming a trailing hyphen), a hyphen,
+and the first eight hex characters of the prefix's SHA-256 before the `-reenc-*`
+suffix. Use the actual job name shown in the Container Apps environment.
+
 Start one with `az containerapp job start -n <job> -g rg-<project>-<env>-<region>`. Do not pass
 `--image`, `--command`, `--args` or `--env-vars`: an override replaces the template and can drop the
 keyring. Read the result with `az containerapp job execution list -n <job> -g <rg> -o table` and
@@ -853,6 +858,10 @@ holds now; if it does not, `210` refuses the plan (below). Keep both secrets env
 after the rotation: deleting an environment copy falls back to the repository value, which may be
 another environment's key. `100` checks only repository-level values and does not see these.
 
+Before changing either keyring secret, deploy and verify pinned web and API images that include
+CORE #165, and confirm that the web image contains the re-encryption script. Older images cannot
+read the previous keys, even if the deployment accepts their digests.
+
 Rotate in this order, with the owner's approval and every step recorded. Every key change is a
 GitHub secret edit in that environment followed by `210`; there is no out-of-band step. Never write
 a key into Key Vault yourself (`az keyvault secret set`), and never put a key in a command line, a
@@ -876,16 +885,20 @@ rotation.
    (`az containerapp job execution list`; stop any with `az containerapp job stop`). Let in-flight
    writes finish.
 4. **Re-encrypt.** Start the dry-run job and read its counts, then the apply job. Only after a
-   **later** dry run exits 0 with `stale=0` and `failed=0` may the old key be removed. Record that
-   run's keyring version, which is not a secret:
-   `az containerapp job show -n <project>-<env>-<region>-reenc-dry -g <rg> --query "properties.template.containers[0].env[?name=='CNA_CREDENTIAL_KEYRING_VERSION'].value" -o tsv`.
+   **later** dry run exits 0 with `stale=0` and `failed=0` may the old key be removed. Query the
+   completed execution, not the job's current template, for the non-secret version:
+   `az containerapp job execution show -n <dry-job> -g <rg> --job-execution-name <execution> --query "properties.template.containers[0].env[?name=='CNA_CREDENTIAL_KEYRING_VERSION'].value" -o tsv`.
+   If the execution does not report a single version, stop; do not substitute the current job's version.
    Set it as that environment's confirmation variable,
    `gh variable set CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION --env dev --body <version>`
-   (`--env hub` for prod), then unset `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` in that
-   environment (`gh secret delete CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS --env dev`) and run `210`.
-   Key Vault keeps the deleted secret soft-deleted for its 90-day retention under purge
-   protection, so the old key's material remains recoverable by vault administrators for that
-   time. Finish the rotation within the 90 days of step 2's expiry.
+   (`--env hub` for prod). Before clearing an environment override, verify there is no repository-level
+   `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to fall back to. If it exists, move its value into
+   environment-scoped copies for every environment still relying on it before removing the repository
+   secret. Do not clear the final previous key until an owner-approved staged retirement has been
+   rehearsed: [Azure requires](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)
+   rolling out revisions without the secret reference and deactivating older revisions before
+   deleting the secret. Drain the re-encryption jobs before deletion too. Finish the rotation within
+   the 90 days of step 2's expiry.
 5. **Reverting.** Before reverting, withdraw every unexpired portal link issued before the switch
    (core review #306). If the old key may be compromised, never revert: finish re-encryption
    under the new key instead.
@@ -921,6 +934,8 @@ saved plan, which holds the key the vault has now, and refuses:
   previous-keys list the apply leaves. This covers what Terraform cannot see: the first `210`
   after this change on an existing environment (no fingerprint yet) with a secret out of sync
   with the vault, and one run that both empties the previous keys and changes the current key;
+- any promotion of a new current key that was not staged in the previous-key list by the prior
+  deployment, so old and new revisions can both decrypt during rollout;
 - any removal of a previous key (other than the one being promoted) unless the environment's
   `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` equals the keyring version that apply
   replaces. Key Vault versions are per vault, so dev's confirmation cannot retire prod's key,

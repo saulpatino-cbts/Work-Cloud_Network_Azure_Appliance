@@ -186,7 +186,8 @@ class WorkloadRootTests(unittest.TestCase):
             with self.subTest(root=str(root)):
                 text = squash(root_code(root))
                 self.assertIn(
-                    'api_excluded_kv_secret_names = local.ai_saas ? ["credential-encryption-keys-previous"] : []',
+                    'api_excluded_kv_secret_names = local.ai_saas && local.credential_keys_previous_configured '
+                    '? ["credential-encryption-keys-previous"] : []',
                     text,
                 )
                 compute = squash(module_block(root_code(root), "compute"))
