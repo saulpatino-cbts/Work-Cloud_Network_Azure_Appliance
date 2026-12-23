@@ -33,6 +33,17 @@ data "azurerm_log_analytics_workspace" "platform" {
   resource_group_name = data.azurerm_resource_group.this.name
 }
 
+# Preserve the rollout ID and original vault versions through deletion and
+# any cleanup retry. Clearing the switch in a separate deployment resets it.
+resource "terraform_data" "credential_keyring_detached_rollout" {
+  count = var.credential_keyring_previous_detached ? 1 : 0
+  input = local.credential_keyring_version
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 module "storage" {
   source              = "../../../modules/storage"
   resource_group_name = data.azurerm_resource_group.this.name

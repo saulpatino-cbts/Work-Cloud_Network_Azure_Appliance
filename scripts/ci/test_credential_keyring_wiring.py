@@ -373,6 +373,10 @@ class WorkflowTests(unittest.TestCase):
             "CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: "
             "${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}"
         )
+        staged_binding = (
+            "CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: "
+            "${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}"
+        )
         drained_binding = (
             "CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: "
             "${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}"
@@ -393,6 +397,7 @@ class WorkflowTests(unittest.TestCase):
                         break
                     block.append(line.strip())
                 self.assertIn(check, block)
+                self.assertIn(staged_binding, block)
                 self.assertIn(binding, block)
                 self.assertIn(drained_binding, block)
                 self.assertNotIn("continue-on-error: true", block)

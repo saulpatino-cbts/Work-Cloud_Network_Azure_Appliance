@@ -854,6 +854,10 @@ run "byo_api_api_carries_the_keyring" {
     condition     = contains(module.compute.web_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_VERSION") && contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
     error_message = "cna-web always gets the whole keyring and the keyring version."
   }
+  assert {
+    condition     = !contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID") && !contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID")
+    error_message = "Attached consumers must not carry a detached rollout ID."
+  }
 }
 
 run "detached_previous_key_is_retained_without_app_references" {
@@ -873,5 +877,43 @@ run "detached_previous_key_is_retained_without_app_references" {
   assert {
     condition     = !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
     error_message = "In byo-api mode, the staged detach must remove the environment reference while retaining the API secret."
+  }
+  assert {
+    condition     = contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID") && contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID")
+    error_message = "Both detached keyring consumers must identify the detached rollout."
+  }
+}
+
+run "saas_api_is_not_a_detached_keyring_consumer" {
+  command = plan
+  variables {
+    ai_mode                              = "saas"
+    byo_ai_providers                     = []
+    ai_engine_default                    = "azure-openai"
+    foundry_location                     = "swedencentral"
+    foundry_allow_cross_region           = true
+    foundry_chat_model_name              = "gpt-4o-mini"
+    foundry_chat_model_version           = "2024-07-18"
+    credential_encryption_keys_previous  = var.fixture_retired_a
+    credential_keyring_previous_detached = true
+  }
+  assert {
+    condition     = contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID") && !contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID")
+    error_message = "Only the web app receives the detached rollout ID in SaaS mode."
+  }
+}
+
+run "deleting_the_previous_secret_keeps_the_rollout_in_consumer_templates" {
+  command = plan
+  variables {
+    credential_keyring_previous_detached = true
+  }
+  assert {
+    condition     = contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID") && contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID")
+    error_message = "The rollout ID must stay in the web and BYO API templates even after the previous secret is cleared."
+  }
+  assert {
+    condition     = !contains(module.compute.web_secret_names, "credential-encryption-keys-previous") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "The retained rollout marker must not keep the previous secret configured."
   }
 }

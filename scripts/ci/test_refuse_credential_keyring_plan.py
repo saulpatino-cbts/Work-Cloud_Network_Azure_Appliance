@@ -1,8 +1,8 @@
 """Offline synthetic-plan tests for refuse_credential_keyring_plan.py (issue #140).
 
-Each case builds the two resource changes the check reads, the current key and
-the previous-keys list, in the shape `terraform show -json` gives them, and
-asserts the verdict. The keys are fixture strings, not real keys; the check
+Each case builds the relevant secret, template and rollout changes in the
+shape `terraform show -json` gives them, and asserts the verdict. The keys
+are fixture strings, not real keys; the check
 compares them and must never print them, which `test_messages_never_contain_a_key`
 pins. The cases that refuse would pass without the check, which is the point:
 Terraform's own preconditions cannot see them.
@@ -25,6 +25,8 @@ import refuse_credential_keyring_plan as guard  # noqa: E402
 KEY_OLD = "fixture-key-old"
 KEY_NEW = "fixture-key-new"
 KEY_OLDER = "fixture-key-older"
+ROLLOUT_ID = "fixture-rollout"
+STAGED_VERSION = "cur1+prev1"
 
 
 def secret(actions, before, after, before_version="v-before", after_unknown=False):
@@ -41,32 +43,91 @@ def secret(actions, before, after, before_version="v-before", after_unknown=Fals
     }
 
 
-def plan(current=None, previous=None, previous_env_attached=False):
+def plan(current=None, previous=None):
     changes = []
     if current is not None:
         changes.append({"address": guard.CURRENT, "change": current})
     if previous is not None:
         changes.append({"address": guard.PREVIOUS, "change": previous})
-        if "delete" in (previous.get("actions") or []) and "create" not in (previous.get("actions") or []):
-            template = {"template": [{"container": [{"env": []}]}]}
-            if previous_env_attached:
-                template["template"][0]["container"][0]["env"].append({"name": guard.PREVIOUS_ENV})
-            for address in (
-                "module.compute.azurerm_container_app.web",
-                'module.compute.azurerm_container_app_job.credential_reencrypt["dry_run"]',
-                'module.compute.azurerm_container_app_job.credential_reencrypt["apply"]',
-            ):
-                changes.append(
-                    {
-                        "address": address,
-                        "change": {
-                            "actions": ["update"],
-                            "before": template,
-                            "after": {"template": [{"container": [{"env": []}]}]},
-                        },
-                    }
-                )
     return {"resource_changes": changes}
+
+
+def add_consumers(p, *, version, before_attached=True, after_attached=True,
+                  before_rollout=None, after_rollout=None, ai_mode="byo-api", delete_secret=False):
+    def template(address, attached, rollout):
+        env = [{"name": "CNA_AI_MODE", "value": ai_mode}]
+        secrets = []
+        if address != guard.API or ai_mode == "byo-api":
+            env.extend([
+                {"name": guard.VERSION_ENV, "value": version},
+                {"name": guard.CURRENT_ENV, "secret_name": guard.CURRENT_REF_NAME},
+            ])
+            secrets.extend(
+                {"name": name, "key_vault_secret_id": f"https://fixture.test/secrets/cna-{name}/{v}"}
+                for name, v in zip((guard.CURRENT_REF_NAME, guard.PREVIOUS_REF_NAME), version.split("+"))
+            )
+            if attached:
+                env.append({"name": guard.PREVIOUS_ENV, "secret_name": guard.PREVIOUS_REF_NAME})
+            if rollout is not None:
+                entry = {"name": guard.ROLLOUT_ENV}
+                if rollout:
+                    entry["value"] = rollout
+                env.append(entry)
+        return {"template": [{"container": [{"env": env}]}], "secret": secrets}
+
+    for address in guard.CONSUMERS:
+        before = template(address, before_attached, before_rollout)
+        after = template(address, after_attached, after_rollout)
+        if delete_secret:
+            after["secret"] = [s for s in after["secret"] if s["name"] != guard.PREVIOUS_REF_NAME]
+        if after_rollout == "" and (address != guard.API or ai_mode == "byo-api"):
+            env = after["template"][0]["container"][0]["env"]
+            mask = {"template": [{"container": [{"env": [{}] * (len(env) - 1) + [{"value": True}]}]}]}
+        else:
+            mask = {}
+        p["resource_changes"].append({
+            "address": address,
+            "change": {
+                "actions": ["update"], "before": before, "after": after, "after_unknown": mask,
+            },
+        })
+    return p
+
+
+def add_rollout(p, action, rollout_id=ROLLOUT_ID):
+    marker = {"id": rollout_id, "input": "cur2+prev2"}
+    p["resource_changes"].append({
+        "address": guard.ROLLOUT,
+        "change": {
+            "actions": [action],
+            "before": None if action == "create" else marker.copy(),
+            "after": marker.copy() if action == "no-op" else {} if action == "create" else None,
+            "after_unknown": {"id": True} if action == "create" else {},
+        },
+    })
+    return p
+
+
+def promotion(ai_mode="byo-api", **changes):
+    p = plan(
+        secret(["update"], KEY_OLD, KEY_NEW, "cur1"),
+        secret(["update"], KEY_NEW, KEY_OLD, "prev1"),
+    )
+    return add_consumers(p, version=STAGED_VERSION, ai_mode=ai_mode, **changes)
+
+
+def retirement(action, ai_mode="byo-api", rollout_id=ROLLOUT_ID):
+    deleting = action == "delete"
+    p = plan(
+        steady(KEY_NEW, "cur2"),
+        secret(["delete"] if deleting else ["no-op"], KEY_OLD, None if deleting else KEY_OLD, "prev2"),
+    )
+    return add_consumers(
+        add_rollout(p, "no-op" if deleting else action, rollout_id), version="cur2+prev2", ai_mode=ai_mode,
+        before_attached=action == "create", after_attached=False,
+        before_rollout=None if action == "create" else rollout_id,
+        after_rollout="" if action == "create" else rollout_id, delete_secret=deleting,
+    )
 
 
 def steady(key=KEY_OLD, version="cur1"):
@@ -98,11 +159,50 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
 
     def test_rotation_step_two_is_allowed(self):
         # New key promoted to current, old key kept as retired.
-        p = plan(
-            secret(["update"], KEY_OLD, KEY_NEW, "cur1"),
-            secret(["update"], KEY_NEW, KEY_OLD, "prev1"),
-        )
-        self.assertEqual(guard.check(p, "", "t"), [])
+        for ai_mode in ("byo-api", "saas"):
+            with self.subTest(ai_mode=ai_mode):
+                self.assertEqual(guard.check(promotion(ai_mode), "", "t", staged_version=STAGED_VERSION), [])
+
+    def test_promotion_requires_active_revision_confirmation(self):
+        for staged in ("", "cur1+wrong", "wrong+prev1"):
+            with self.subTest(staged=staged):
+                errors = guard.check(promotion(), "", "t", staged_version=staged)
+                self.assertIn("STAGE_CONFIRMED_VERSION", errors[0])
+        self.assertEqual(guard.check(promotion(), "", "t", staged_version=f" {STAGED_VERSION}\n"), [])
+
+    def test_promotion_without_successful_staging_is_refused(self):
+        for address in (guard.WEB, guard.API):
+            with self.subTest(address=address):
+                p = promotion()
+                before = guard._find(p, address)["before"]
+                env = before["template"][0]["container"][0]["env"]
+                next(e for e in env if e["name"] == guard.VERSION_ENV)["value"] = "cur1+stale"
+                self.assertIn("prior template", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+        errors = guard.check(promotion(before_attached=False), "", "t", staged_version=STAGED_VERSION)
+        self.assertIn("prior template", errors[0])
+
+    def test_promotion_requires_prior_pinned_vault_secret(self):
+        p = promotion()
+        secrets = guard._find(p, guard.WEB)["before"]["secret"]
+        secrets[-1]["key_vault_secret_id"] += "-stale"
+        self.assertIn("does not pin", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+
+    def test_promotion_refuses_if_a_planned_consumer_loses_outgoing_key(self):
+        for address in guard.CONSUMERS:
+            with self.subTest(address=address):
+                p = promotion()
+                guard._find(p, address)["after"]["template"][0]["container"][0]["env"].pop()
+                self.assertIn("planned template", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+
+    def test_promotion_refuses_unknown_template_blocks(self):
+        p = promotion()
+        guard._find(p, guard.API)["after_unknown"] = {"template": [{"container": [{"env": True}]}]}
+        self.assertTrue(guard.check(p, "", "t", staged_version=STAGED_VERSION))
+
+    def test_promotion_refuses_missing_planned_app_secret(self):
+        p = promotion()
+        guard._find(p, guard.WEB)["after"]["secret"].pop()
+        self.assertIn("planned secrets", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
 
     def test_promoting_an_unstaged_key_is_refused(self):
         p = plan(
@@ -118,7 +218,10 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
             secret(["update"], KEY_OLD, KEY_NEW, "cur1"),
             secret(["update"], f"{KEY_NEW},{KEY_OLDER}", f"{KEY_OLD},{KEY_OLDER}", "prev1"),
         )
-        self.assertEqual(guard.check(p, "", "t"), [])
+        self.assertEqual(
+            guard.check(add_consumers(p, version=STAGED_VERSION), "", "t", staged_version=STAGED_VERSION),
+            [],
+        )
 
     def test_replace_of_current_key_is_held_to_the_same_rule(self):
         errors = guard.check(plan(secret(["delete", "create"], KEY_OLD, KEY_NEW)), "", "t")
@@ -138,9 +241,9 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
 
 
 class RuleTwoRetirementConfirmed(unittest.TestCase):
-    def retire(self, confirmed, prev_actions=("delete",), prev_after=None):
-        p = plan(steady(KEY_NEW, "cur2"), secret(list(prev_actions), KEY_OLD, prev_after, "prev2"))
-        return guard.check(p, confirmed, "t", "cur2+prev2")
+    def retire(self, confirmed):
+        p = retirement("delete")
+        return guard.check(p, confirmed, "t", f"cur2+prev2+{ROLLOUT_ID}")
 
     def test_step_one_adding_a_decrypt_only_key_needs_no_confirmation(self):
         p = plan(steady(KEY_OLD, "cur1"), secret(["create"], None, KEY_NEW))
@@ -164,22 +267,6 @@ class RuleTwoRetirementConfirmed(unittest.TestCase):
         self.assertEqual(self.retire("cur2+prev2"), [])
         self.assertEqual(self.retire(" cur2+prev2\n"), [])
 
-    def test_final_deletion_without_drained_version_is_refused(self):
-        p = plan(steady(KEY_NEW, "cur2"), secret(["delete"], KEY_OLD, None, "prev2"))
-        errors = guard.check(p, "cur2+prev2", "t")
-        self.assertEqual(len(errors), 1)
-        self.assertIn("PREVIOUS_DRAINED_VERSION", errors[0])
-
-    def test_same_apply_detachment_and_deletion_is_refused(self):
-        p = plan(
-            steady(KEY_NEW, "cur2"),
-            secret(["delete"], KEY_OLD, None, "prev2"),
-            previous_env_attached=True,
-        )
-        errors = guard.check(p, "cur2+prev2", "t", "cur2+prev2")
-        self.assertEqual(len(errors), 1)
-        self.assertIn("still has or is removing", errors[0])
-
     def test_dropping_one_of_several_retired_keys_needs_confirmation(self):
         p = plan(steady(KEY_NEW, "cur2"), secret(["update"], f"{KEY_OLD},{KEY_OLDER}", KEY_OLD, "prev2"))
         self.assertEqual(len(guard.check(p, "", "t")), 1)
@@ -187,6 +274,163 @@ class RuleTwoRetirementConfirmed(unittest.TestCase):
 
     def test_reordering_the_list_needs_no_confirmation(self):
         p = plan(steady(KEY_NEW, "cur2"), secret(["update"], f"{KEY_OLD},{KEY_OLDER}", f"{KEY_OLDER},{KEY_OLD}", "prev2"))
+        self.assertEqual(guard.check(p, "", "t"), [])
+
+
+class DetachedRollout(unittest.TestCase):
+    def test_first_detach_requires_reencryption_even_if_values_do_not_change(self):
+        for ai_mode in ("byo-api", "saas"):
+            with self.subTest(ai_mode=ai_mode):
+                p = retirement("create", ai_mode)
+                self.assertIn("is not set", guard.check(p, "", "t")[0])
+                self.assertIn("does not match", guard.check(p, "cur2+stale", "t")[0])
+                self.assertEqual(guard.check(p, "cur2+prev2", "t"), [])
+
+    def test_detachment_and_reattachment_cannot_change_secrets(self):
+        for action in ("create", "delete", "no-op"):
+            for address in (guard.CURRENT, guard.PREVIOUS):
+                with self.subTest(action=action, address=address):
+                    p = retirement("no-op" if action == "delete" else action)
+                    guard._find(p, guard.ROLLOUT)["actions"] = [action]
+                    guard._find(p, address)["actions"] = ["update"]
+                    self.assertIn("keep both Key Vault secrets unchanged", guard.check(p, "cur2+prev2", "t")[0])
+
+    def test_detach_refuses_a_key_promotion_or_an_added_previous_key(self):
+        p = add_rollout(promotion(), "create")
+        self.assertIn("keep both Key Vault secrets unchanged", guard.check(p, "cur1+prev1", "t")[0])
+        p = retirement("create")
+        guard._find(p, guard.PREVIOUS).update(
+            secret(["update"], KEY_OLD, f"{KEY_OLD},{KEY_OLDER}", "prev2"),
+        )
+        self.assertIn("keep both Key Vault secrets unchanged", guard.check(p, "cur2+prev2", "t")[0])
+
+    def test_detached_state_is_stable(self):
+        self.assertEqual(guard.check(retirement("no-op"), "", "t"), [])
+
+    def test_detach_flag_without_valid_marker_is_refused(self):
+        p = retirement("create")
+        p["variables"] = {"credential_keyring_previous_detached": {"value": True}}
+        p["resource_changes"] = [item for item in p["resource_changes"] if item["address"] != guard.ROLLOUT]
+        self.assertIn("valid applied detached rollout marker", guard.check(p, "cur2+prev2", "t")[0])
+
+    def test_partial_reattachment_must_finish_before_another_detach(self):
+        p = retirement("no-op")
+        p_attached = promotion()
+        guard._find(p, guard.WEB)["before"] = guard._find(p_attached, guard.WEB)["before"]
+        self.assertIn("prior template", guard.check(p, "cur2+prev2", "t")[0])
+
+        guard._find(p, guard.ROLLOUT)["actions"] = ["delete"]
+        guard._find(p, guard.ROLLOUT)["after"] = None
+        for address in guard.CONSUMERS:
+            guard._find(p, address)["after"] = guard._find(p_attached, address)["after"]
+        self.assertEqual(guard.check(p, "", "t"), [])
+
+    def test_delete_requires_current_rollout_confirmation(self):
+        p = retirement("delete", ai_mode="saas", rollout_id="fixture-new-rollout")
+        for stale in ("", "cur2+prev2", f"cur2+prev2+{ROLLOUT_ID}", "cur2+stale+fixture-new-rollout"):
+            with self.subTest(stale=stale):
+                self.assertIn("PREVIOUS_DRAINED_VERSION", guard.check(p, "cur2+prev2", "t", stale)[0])
+        self.assertEqual(guard.check(p, "cur2+prev2", "t", "cur2+prev2+fixture-new-rollout"), [])
+
+    def test_delete_requires_a_separate_applied_detachment(self):
+        p = retirement("delete")
+        p["resource_changes"] = [item for item in p["resource_changes"] if item["address"] != guard.ROLLOUT]
+        errors = guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}")
+        self.assertIn("valid applied detached rollout marker", errors[0])
+
+    def test_first_delete_must_keep_rollout_marker(self):
+        p = retirement("delete")
+        guard._find(p, guard.ROLLOUT).update(actions=["delete"], after=None)
+        errors = guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}")
+        self.assertIn("reset it only in a separate deployment", errors[0])
+
+    def test_delete_requires_all_prior_and_planned_templates(self):
+        for address in guard.CONSUMERS:
+            with self.subTest(address=address):
+                p = retirement("delete")
+                change = guard._find(p, address)
+                prior = change["before"]["template"][0]["container"][0]["env"]
+                prior.append({"name": guard.PREVIOUS_ENV, "secret_name": guard.PREVIOUS_REF_NAME})
+                drained = f"cur2+prev2+{ROLLOUT_ID}"
+                self.assertIn("prior template", guard.check(p, "cur2+prev2", "t", drained)[0])
+                prior.pop()
+                change["after"]["template"][0]["container"][0]["env"].append(
+                    {"name": "ANOTHER_NAME", "secret_name": guard.PREVIOUS_REF_NAME},
+                )
+                self.assertTrue(guard.check(p, "cur2+prev2", "t", drained))
+
+    def test_delete_requires_same_rollout_in_prior_job_templates(self):
+        p = retirement("delete")
+        change = guard._find(p, guard.CONSUMERS[-1])
+        env = change["before"]["template"][0]["container"][0]["env"]
+        next(e for e in env if e["name"] == guard.ROLLOUT_ENV)["value"] = "fixture-other-rollout"
+        self.assertIn("prior template", guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}")[0])
+
+    def test_delete_refuses_replacement_that_would_remove_previous_secret(self):
+        p = plan(steady(KEY_NEW, "cur2"), secret(["delete", "create"], KEY_OLD, KEY_OLD, "prev2"))
+        self.assertIn("replacing the previous-key secret", guard.check(p, "cur2+prev2", "t")[0])
+
+
+class DeletionRetry(unittest.TestCase):
+    @staticmethod
+    def cleaned(side, *, keep_marker=True):
+        env = side["template"][0]["container"][0]["env"]
+        next(e for e in env if e["name"] == guard.VERSION_ENV)["value"] = "cur2+none"
+        if not keep_marker:
+            env[:] = [e for e in env if e["name"] != guard.ROLLOUT_ENV]
+        side["secret"] = [s for s in side["secret"] if s["name"] != guard.PREVIOUS_REF_NAME]
+
+    def retry(self, *, vault_deleted, reset=False):
+        p = retirement("delete")
+        if vault_deleted:
+            p["resource_changes"] = [item for item in p["resource_changes"] if item["address"] != guard.PREVIOUS]
+        for address in guard.CONSUMERS:
+            change = guard._find(p, address)
+            self.cleaned(change["after"], keep_marker=not reset)
+            if address == guard.WEB or reset:
+                self.cleaned(change["before"])
+        if reset:
+            guard._find(p, guard.ROLLOUT).update(actions=["delete"], after=None)
+        return p
+
+    def test_retry_after_web_cleanup_with_or_without_vault_secret(self):
+        for vault_deleted in (False, True):
+            with self.subTest(vault_deleted=vault_deleted):
+                p = self.retry(vault_deleted=vault_deleted)
+                self.assertEqual(guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}"), [])
+                self.assertTrue(guard.check(p, "cur2+prev2", "t", "cur2+prev2+other-rollout"))
+                self.assertTrue(guard.check(p, "", "t", f"cur2+prev2+{ROLLOUT_ID}"))
+
+    def test_retry_refuses_previous_key_reference_even_after_vault_deletion(self):
+        p = self.retry(vault_deleted=True)
+        env = guard._find(p, guard.WEB)["before"]["template"][0]["container"][0]["env"]
+        env.append({"name": guard.PREVIOUS_ENV, "secret_name": guard.PREVIOUS_REF_NAME})
+        errors = guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}")
+        self.assertIn("prior template", errors[0])
+
+    def test_retry_refuses_changed_current_key_version(self):
+        p = self.retry(vault_deleted=True)
+        guard._find(p, guard.CURRENT)["before"]["version"] = "wrong-current"
+        errors = guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}")
+        self.assertIn("does not match the prior Key Vault versions", errors[0])
+
+    def test_delete_refuses_if_previous_vault_version_changed_after_detach(self):
+        p = self.retry(vault_deleted=False)
+        guard._find(p, guard.PREVIOUS)["before"]["version"] = "wrong-prev"
+        errors = guard.check(p, "cur2+wrong-prev", "t", f"cur2+wrong-prev+{ROLLOUT_ID}")
+        self.assertIn("does not match the prior Key Vault versions", errors[0])
+
+    def test_reset_waits_until_cleanup_is_complete(self):
+        p = self.retry(vault_deleted=True, reset=True)
+        prior_web = guard._find(p, guard.WEB)["before"]
+        self.cleaned(prior_web, keep_marker=False)  # Partial reset; other consumers still carry it.
+        self.assertEqual(guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}"), [])
+        prior_web["secret"].append({"name": guard.PREVIOUS_REF_NAME})
+        self.assertTrue(guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}"))
+
+    def test_steady_state_after_completed_reset_needs_no_retirement_proof(self):
+        p = self.retry(vault_deleted=True, reset=True)
+        p["resource_changes"] = [item for item in p["resource_changes"] if item["address"] != guard.ROLLOUT]
         self.assertEqual(guard.check(p, "", "t"), [])
 
 
@@ -225,10 +469,11 @@ class FailClosedOnUnreadableValues(unittest.TestCase):
 
 
 class CommandLine(unittest.TestCase):
-    def run_script(self, p, confirmed=""):
+    def run_script(self, p, confirmed="", staged=""):
         env = dict(
             os.environ,
             PLAN_LABEL="dev/workload",
+            CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION=staged,
             CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION=confirmed,
             CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION="cur2+prev2",
         )
@@ -245,16 +490,24 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_script(plan(steady())).returncode, 0)
         self.assertEqual(self.run_script(plan(secret(["update"], KEY_OLD, KEY_NEW))).returncode, 1)
 
+    def test_stage_confirmation_is_read_from_environment(self):
+        result = self.run_script(promotion())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("STAGE_CONFIRMED_VERSION", result.stderr)
+        self.assertNotIn(STAGED_VERSION, result.stderr)
+        self.assertEqual(self.run_script(promotion(), staged=STAGED_VERSION).returncode, 0)
+
     def test_messages_never_contain_a_key_or_the_expected_version(self):
         cases = [
-            plan(secret(["update"], KEY_OLD, KEY_NEW, "cur1")),
-            plan(steady(KEY_NEW, "cur2"), secret(["delete"], KEY_OLD, None, "prev2")),
+            (plan(secret(["update"], KEY_OLD, KEY_NEW, "cur1")), ""),
+            (retirement("delete"), "wrong"),
+            (retirement("delete"), "cur2+prev2"),
         ]
-        for p in cases:
-            result = self.run_script(p, "wrong")
+        for p, confirmed in cases:
+            result = self.run_script(p, confirmed)
             self.assertEqual(result.returncode, 1)
             output = result.stdout + result.stderr
-            for forbidden in (KEY_OLD, KEY_NEW, "cur2+prev2"):
+            for forbidden in (KEY_OLD, KEY_NEW, "cur2+prev2", ROLLOUT_ID):
                 self.assertNotIn(forbidden, output)
 
 

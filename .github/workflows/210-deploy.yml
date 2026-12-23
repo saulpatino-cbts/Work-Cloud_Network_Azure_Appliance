@@ -1595,15 +1595,15 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
       # Issue #140: never lose a credential encryption key. Refuses a plan that
-      # replaces the vault's current key without keeping it as a retired key,
-      # and one that retires a key before this environment confirmed its
-      # re-encryption (CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION, an
-      # environment variable, never a secret). Read-only on tfplan; prints no
-      # key. See the README credential-key rotation runbook.
+      # promotes an unconfirmed staged key or drops an outgoing key before
+      # re-encryption and, for final deletion, drainage are confirmed. These
+      # confirmations are environment variables, never secrets. The guard
+      # reads tfplan without printing keys. See the README rotation runbook.
       - name: Refuse a workload plan that loses a credential key
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
           PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
@@ -2040,15 +2040,15 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
       # Issue #140: never lose a credential encryption key. Refuses a plan that
-      # replaces the vault's current key without keeping it as a retired key,
-      # and one that retires a key before this environment confirmed its
-      # re-encryption (CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION, an
-      # environment variable, never a secret). Read-only on tfplan; prints no
-      # key. See the README credential-key rotation runbook.
+      # promotes an unconfirmed staged key or drops an outgoing key before
+      # re-encryption and, for final deletion, drainage are confirmed. These
+      # confirmations are environment variables, never secrets. The guard
+      # reads tfplan without printing keys. See the README rotation runbook.
       - name: Refuse a workload plan that loses a credential key
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
           PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"

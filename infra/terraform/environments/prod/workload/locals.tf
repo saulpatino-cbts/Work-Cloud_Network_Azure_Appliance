@@ -39,9 +39,11 @@ locals {
   # version one points at does not start a revision. This plain, non-secret
   # value names the two pinned versions, so a keyring change is a template
   # change and web and api restart onto the new keyring in the same apply.
-  credential_keyring_env_vars = {
-    CNA_CREDENTIAL_KEYRING_VERSION = "${module.runtime.credential_encryption_key_secret_version}+${coalesce(module.runtime.credential_encryption_keys_previous_secret_version, "none")}"
-  }
+  credential_keyring_version = "${module.runtime.credential_encryption_key_secret_version}+${coalesce(module.runtime.credential_encryption_keys_previous_secret_version, "none")}"
+  credential_keyring_env_vars = merge(
+    { CNA_CREDENTIAL_KEYRING_VERSION = local.credential_keyring_version },
+    var.credential_keyring_previous_detached ? { CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID = terraform_data.credential_keyring_detached_rollout[0].id } : {},
+  )
   # Versioned, not versionless (see module.runtime outputs): with versionless
   # references Container Apps refresh each secret on its own schedule, so a
   # rotation's swap of current and previous could be seen half-done.
