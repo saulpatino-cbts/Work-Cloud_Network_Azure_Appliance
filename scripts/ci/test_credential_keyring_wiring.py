@@ -404,6 +404,23 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(any(line.startswith("if:") for line in block))
         self.assertEqual(sum(check in line for line in lines), 2)
 
+    def test_mode_preflight_precedes_platform_apply(self):
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  apply_platform:", 1)[1].split("\n  apply:", 1)[0]
+        preflight = "- name: Check keyring mode transition before platform apply"
+        init = "- name: Terraform init"
+        apply = "- name: Terraform apply (platform)"
+        self.assertLess(job.index(init), job.index(preflight))
+        self.assertLess(job.index(preflight), job.index(apply))
+        block = job.split(preflight, 1)[1].split("- name:", 1)[0]
+        self.assertIn("working-directory: infra/terraform/environments/${{ inputs.environment }}/workload", block)
+        self.assertIn(
+            'run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" '
+            '--platform-ai-mode "$AI_MODE"', block,
+        )
+        self.assertNotIn("continue-on-error:", block)
+        self.assertNotIn("if:", block)
+
     def test_retired_keys_only_ever_appear_as_env_values(self):
         allowed = re.compile(
             r"^\s*(TF_VAR_credential_encryption_keys_previous|%s): "

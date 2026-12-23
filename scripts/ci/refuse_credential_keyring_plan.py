@@ -53,6 +53,7 @@ printed either, so the confirmation has to come from the re-encrypt evidence.
 
 Usage:
   terraform show -json tfplan | python3 refuse_credential_keyring_plan.py
+  terraform show -json | python3 refuse_credential_keyring_plan.py --platform-ai-mode saas
   python3 refuse_credential_keyring_plan.py plan.json
 
 Environment:
@@ -66,6 +67,7 @@ Exit status 0 when the plan keeps every key it must keep, 1 otherwise.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -219,6 +221,53 @@ def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
             f"previous-key secret. Finish approved retirement before switching modes. Nothing is applied. {RUNBOOK}"
         ]
     return []
+
+
+def check_platform_ai_mode(state: dict, target: str, label: str) -> list[str]:
+    """Check committed workload state before platform egress can change."""
+    invalid = [f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"]
+    if not isinstance(state, dict) or not isinstance(state.get("format_version"), str):
+        return invalid
+    if "values" not in state:
+        # `terraform show -json` on a new backend emits only format_version.
+        return [] if set(state) <= {"format_version", "terraform_version"} else invalid
+    values = state["values"]
+    if not isinstance(values, dict) or not isinstance(values.get("root_module"), dict):
+        return invalid
+    pending = [values["root_module"]]
+    apis = []
+    while pending:
+        module = pending.pop()
+        if not isinstance(module, dict):
+            return invalid
+        resources = module.get("resources", [])
+        children = module.get("child_modules", [])
+        if not isinstance(resources, list) or not isinstance(children, list):
+            return invalid
+        for resource in resources:
+            if not isinstance(resource, dict) or not isinstance(resource.get("address"), str):
+                return invalid
+            if resource["address"] == API:
+                apis.append(resource.get("values"))
+        pending.extend(children)
+    if not apis:
+        return []
+    if len(apis) != 1 or not isinstance(apis[0], dict):
+        return invalid
+    api = apis[0]
+    transition = {
+        "resource_changes": [{
+            "address": API,
+            "change": {
+                "before": api,
+                "after": {"template": [{"container": [{"env": [{"name": "CNA_AI_MODE", "value": target}]}]}]},
+            },
+        }],
+    }
+    before_env = _template_env(transition["resource_changes"][0]["change"], "before")
+    if _plain(before_env or {}, "CNA_AI_MODE") not in ("byo-api", "saas"):
+        return invalid
+    return _api_mode_change_errors(transition, label)
 
 
 def _pinned_before(change: dict, version: str, *, cleanup: bool = False) -> bool:
@@ -482,23 +531,33 @@ def check(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan_file", nargs="?")
+    parser.add_argument("--platform-ai-mode", choices=("saas", "byo-api"))
+    args = parser.parse_args()
     label = os.environ.get("PLAN_LABEL", "workload plan")
     confirmed = os.environ.get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION", "")
     drained = os.environ.get("CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION", "")
     staged = os.environ.get("CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION", "")
 
-    if len(sys.argv) > 1:
-        with open(sys.argv[1], encoding="utf-8") as f:
+    if args.plan_file:
+        with open(args.plan_file, encoding="utf-8") as f:
             plan = json.load(f)
     else:
         plan = json.load(sys.stdin)
 
-    errors = check(plan, confirmed, label, drained, staged)
+    errors = (
+        check_platform_ai_mode(plan, args.platform_ai_mode, label)
+        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged)
+    )
     if errors:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)
         return 1
-    print(f"{label}: no credential encryption key is lost by this plan.")
+    if args.platform_ai_mode:
+        print(f"{label}: workload state permits the platform AI mode transition.")
+    else:
+        print(f"{label}: no credential encryption key is lost by this plan.")
     return 0
 
 

@@ -1468,6 +1468,14 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
+      # Refuse before platform changes can close the still-BYO API's egress.
+      # The later saved workload plan cannot protect an earlier platform apply.
+      - name: Check keyring mode transition before platform apply
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/pre-platform
+        run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" --platform-ai-mode "$AI_MODE"
+
       - name: Terraform apply (platform)
         run: terraform apply -auto-approve tfplan
 
