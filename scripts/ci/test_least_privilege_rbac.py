@@ -647,5 +647,123 @@ class GatewayBgpDepthOptInTests(unittest.TestCase):
                 )
 
 
+class StateAccountRoleTests(unittest.TestCase):
+    """Azure #41: the deploy identity's state-account role cannot delete the shared state."""
+
+    # https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-account-contributor
+    # (checked 2026-12-21). Copied so the custom role cannot quietly gain an action.
+    BUILT_IN_ACTIONS = {
+        "Microsoft.Authorization/*/read",
+        "Microsoft.Insights/alertRules/*",
+        "Microsoft.Insights/diagnosticSettings/*",
+        "Microsoft.Network/virtualNetworks/subnets/joinViaServiceEndpoint/action",
+        "Microsoft.ResourceHealth/availabilityStatuses/read",
+        "Microsoft.Resources/deployments/*",
+        "Microsoft.Resources/subscriptions/resourceGroups/read",
+        "Microsoft.Storage/storageAccounts/*",
+        "Microsoft.Support/*",
+    }
+    REQUIRED_NOT_ACTIONS = {
+        "Microsoft.Storage/storageAccounts/delete",
+        "Microsoft.Storage/storageAccounts/blobServices/containers/delete",
+    }
+
+    def setUp(self):
+        self.lines = powershell_code_lines(BOOTSTRAP)
+        self.text = "\n".join(self.lines)
+
+    def table(self, name):
+        indices = paren_block_indices(
+            self.lines, re.compile(r"^\s*\$script:%s\s*=\s*@\(" % re.escape(name))
+        )
+        self.assertIsNotNone(indices, "%s must declare $script:%s as an @( ) list" % (BOOTSTRAP, name))
+        return {
+            value
+            for index in indices
+            for value in re.findall(r'"([^"]+)"', self.lines[index])
+        }
+
+    def test_the_role_keeps_the_built_in_actions_and_excludes_both_deletes(self):
+        self.assertEqual(self.table("CnaStateOperatorActions"), self.BUILT_IN_ACTIONS)
+        self.assertEqual(
+            self.table("CnaStateOperatorNotActions"),
+            self.REQUIRED_NOT_ACTIONS,
+            "Dev and prod share the state account; the steady-state identity must not be able "
+            "to delete it or its containers (Azure #41).",
+        )
+
+    def test_the_helper_writes_and_enforces_not_actions(self):
+        self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
+        # Guard condition and its throw together: deleting the `if`, or making it
+        # unreachable, must fail here rather than leave a message with no trigger.
+        self.assertRegex(
+            self.text,
+            r"if \(\$missing\.Count -gt 0\) \{\s*throw \"[^\"]*exists without required NotActions",
+        )
+        self.assertRegex(
+            self.text,
+            r"if \(\$extra\.Count -gt 0\) \{\s*throw \"[^\"]*exists with actions outside its definition",
+        )
+        self.assertRegex(
+            self.text,
+            r"if \(\$shape\.data -ne 0 -or \$shape\.notData -ne 0 -or "
+            r"\$shape\.scopes -ne \$SubscriptionScope\) \{\s*throw",
+        )
+
+    def test_the_legacy_removal_is_confirmed_not_assumed(self):
+        self.assertRegex(
+            self.text,
+            r'if \(\$LASTEXITCODE -ne 0 -or \$legacyCount -ne "0"\) \{\s*'
+            r"throw \"Could not confirm that Storage Account Contributor was removed",
+            "Remove-CnaRoleAssignmentIfExists returns silently on a list failure; the "
+            "state-account call must confirm the delete-capable role is gone (Azure #41).",
+        )
+
+    def test_storage_account_contributor_is_never_assigned_only_removed(self):
+        assigned = []
+        for index, line in enumerate(self.lines):
+            if not re.search(r'--role\s+"Storage Account Contributor"', line):
+                continue
+            # Attribute the flag to the nearest preceding `az role assignment <verb>`.
+            for previous in reversed(self.lines[max(0, index - 8):index]):
+                verb = re.search(r"az role assignment (\w+)", previous)
+                if verb:
+                    if verb.group(1) == "create":
+                        assigned.append(line.strip())
+                    break
+        self.assertEqual(
+            assigned,
+            [],
+            "Storage Account Contributor carries storageAccounts/delete; assign "
+            "$script:CnaStateOperatorRoleName instead (Azure #41).",
+        )
+        create = self.text.find("--role $stateRoleName")
+        remove = self.text.find(
+            'Remove-CnaRoleAssignmentIfExists -AssigneeAppId $EnvClientId '
+            '-RoleName "Storage Account Contributor" -Scope $storageId'
+        )
+        self.assertNotEqual(create, -1, "the narrowed state role is never assigned")
+        self.assertNotEqual(remove, -1, "the legacy Storage Account Contributor is never removed")
+        self.assertLess(create, remove, "remove the legacy grant only after the replacement exists")
+        self.assertRegex(
+            self.text,
+            r"Confirm-CnaCustomRole -Name \$stateRoleName[\s\S]{0,400}"
+            r"-NotActions \$script:CnaStateOperatorNotActions",
+        )
+
+    def test_the_readme_documents_the_separate_destroy_grant(self):
+        readme = README.read_text(encoding="utf-8")
+        for phrase in (
+            "CNA Terraform State Operator",
+            "destroy_tfstate_backend",
+            "Never grant it permanently",
+            # The container data role still carries containers/delete; the README must not
+            # claim a protection the grants do not deliver.
+            "What #41 does not yet remove",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, readme)
+
+
 if __name__ == "__main__":
     unittest.main()

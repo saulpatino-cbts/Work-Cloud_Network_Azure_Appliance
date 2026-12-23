@@ -611,8 +611,27 @@ that is not permitted. `000` runs under `environment:` (dev, or `hub` for prod),
 that environment's `AZURE_CLIENT_ID`, which usually cannot assign roles.
 `scripts/Initialize-CnaGitHubSecrets.ps1` grants the container-scoped role to the CI identity and
 the environment deploy identity. Account-scope Storage Blob Data Contributor grants made by earlier
-versions, and the deploy identity's Storage Account Contributor, are **left in place**; removing
-them is a later operator step, once nothing depends on them.
+versions are **left in place**; removing them is a later operator step, once nothing depends on them.
+
+**State-account role (#41).** On the state account itself the deploy identity holds the custom
+role **CNA Terraform State Operator**: the built-in Storage Account Contributor (which includes
+`listKeys`, for Shared Key mode, and the blob-service settings `000` writes) **minus**
+`Microsoft.Storage/storageAccounts/delete` and `…/blobServices/containers/delete`. Dev and prod
+normally share this account, so the built-in role let either environment's identity delete the
+whole state account. Re-running the bootstrap creates the custom role, assigns it, removes the
+deploy identity's earlier Storage Account Contributor assignment on the account, and fails if it
+cannot confirm that removal. Consequently
+`330` with `destroy_tfstate_backend: true` **fails at the delete** under the steady-state
+identity. Deleting a backend is a deliberate operator action: grant that environment's identity a
+role that permits `storageAccounts/delete` and `resourceGroups/delete` on the state resource
+group for that run only, run `330`, then remove the grant. Never grant it permanently.
+
+**What #41 does not yet remove.** Account deletion is blocked; a purge of the state is not. The
+container's Storage Blob Data Contributor itself carries `…/blobServices/containers/delete`, so
+the container stays deletable; `blobServices/write` can shorten soft-delete first; and while Shared
+Key is enabled, `listKeys` gives full data-plane delete, blob versions included. Closing that path
+needs a narrowed state-data role (which `000`'s grant check must recognise) and the Shared Key
+cutover below; it is tracked in #157.
 
 `TFSTATE_USE_AZUREAD_AUTH` may be set per environment (the dev environment, and `hub` for prod) or
 at repository level; an environment value overrides the repository value for jobs that run under
