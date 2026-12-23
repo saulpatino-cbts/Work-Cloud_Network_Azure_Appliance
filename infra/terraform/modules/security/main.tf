@@ -5,6 +5,21 @@ locals {
   use_custom_domain_dns_zone = local.use_custom_domain && var.frontdoor_custom_domain_dns_zone_id != null
   use_customer_managed_tls   = var.frontdoor_secret_versionless_id != null && var.frontdoor_certificate_type == "CustomerCertificate"
 
+  # #156: the `_dnsauth` record Front Door validates the custom domain with,
+  # named `_dnsauth.{subdomain}` relative to the zone, `_dnsauth` at the apex
+  # (https://learn.microsoft.com/azure/frontdoor/domain#domain-validation,
+  # updated 2026-12-15, read 2026-12-22). Empty when no zone is given.
+  dns_zone_parts = local.use_custom_domain_dns_zone ? regex(
+    "(?i)^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\\.Network/dnszones/([^/]+)$",
+    var.frontdoor_custom_domain_dns_zone_id
+  ) : []
+  dns_zone_subscription_id   = local.use_custom_domain_dns_zone ? lower(local.dns_zone_parts[0]) : ""
+  dns_zone_resource_group    = local.use_custom_domain_dns_zone ? local.dns_zone_parts[1] : ""
+  dns_zone_name              = local.use_custom_domain_dns_zone ? lower(trimsuffix(local.dns_zone_parts[2], ".")) : ""
+  custom_domain_host         = lower(trimsuffix(var.frontdoor_custom_domain_host_name, "."))
+  custom_domain_in_dns_zone  = local.use_custom_domain_dns_zone && (local.custom_domain_host == local.dns_zone_name || endswith(local.custom_domain_host, ".${local.dns_zone_name}"))
+  dns_validation_record_name = local.custom_domain_host == local.dns_zone_name ? "_dnsauth" : "_dnsauth.${trimsuffix(local.custom_domain_host, ".${local.dns_zone_name}")}"
+
   # Private endpoints on Azure Container Apps only support inbound HTTP traffic
   # (https://learn.microsoft.com/azure/container-apps/how-to-integrate-with-azure-front-door#add-a-route).
   # "HttpsOnly" forwarding would break the origin the moment Private Link is
@@ -261,6 +276,51 @@ resource "azurerm_cdn_frontdoor_custom_domain" "platform" {
     certificate_type        = var.frontdoor_certificate_type
     minimum_version         = var.frontdoor_minimum_tls_version
     cdn_frontdoor_secret_id = local.use_customer_managed_tls ? azurerm_cdn_frontdoor_secret.platform[0].id : null
+  }
+}
+
+data "azurerm_client_config" "dns_validation" {
+  count = local.use_custom_domain_dns_zone ? 1 : 0
+}
+
+# #156 (Azure counterpart of AWS #184's Route 53 validation records). Writes only
+# the ownership TXT record into the customer's zone. Front Door can issue and
+# renew its managed certificate once domain validation and routing are complete.
+# The CNAME to the endpoint is the customer's: the appliance does not take over
+# traffic routing.
+# If Front Door regenerates the token (Pending revalidation), the next plan
+# shows this record changing and 350/360 report it as drift until applied.
+resource "azurerm_dns_txt_record" "frontdoor_validation" {
+  count               = local.use_custom_domain_dns_zone ? 1 : 0
+  name                = local.dns_validation_record_name
+  zone_name           = local.dns_zone_name
+  resource_group_name = local.dns_zone_resource_group
+  ttl                 = var.frontdoor_custom_domain_dns_txt_ttl
+
+  record {
+    value = azurerm_cdn_frontdoor_custom_domain.platform[0].validation_token
+  }
+
+  dynamic "record" {
+    for_each = var.frontdoor_custom_domain_dns_txt_additional_values
+    content {
+      value = record.value
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.custom_domain_in_dns_zone
+      error_message = "frontdoor_custom_domain_host_name '${var.frontdoor_custom_domain_host_name}' is not inside DNS zone '${local.dns_zone_name}' named by frontdoor_custom_domain_dns_zone_id."
+    }
+    precondition {
+      condition     = lower(local.dns_zone_resource_group) == lower(var.resource_group_name)
+      error_message = "The Azure DNS zone must be in the workload resource group '${var.resource_group_name}', where the environment deploy identity has Network Contributor. A zone in another resource group needs an explicitly scoped DNS Zone Contributor grant before this feature can support it."
+    }
+    precondition {
+      condition     = local.dns_zone_subscription_id == lower(data.azurerm_client_config.dns_validation[0].subscription_id)
+      error_message = "The DNS zone in frontdoor_custom_domain_dns_zone_id is in subscription '${local.dns_zone_subscription_id}', not the deployment subscription. Move the zone, or leave the variable unset and create the _dnsauth TXT record by hand."
+    }
   }
 }
 
