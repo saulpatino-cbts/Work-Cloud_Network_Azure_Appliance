@@ -44,6 +44,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checking only the first folded name for a sentinel collision. The vector
   tests compare digests without their presentation dashes. The fingerprint
   algorithm and workflow steps are unchanged.
+- **The deploy identity can no longer delete the shared Terraform state
+  account
+  ([#41](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/41)).**
+  `Initialize-CnaGitHubSecrets.ps1` granted each environment's deploy identity
+  Storage Account Contributor on the state account, which includes deleting
+  the account; dev and prod normally share that account. It now assigns the
+  custom role `CNA Terraform State Operator` (the same actions minus account
+  and container delete), removes the earlier built-in assignment and fails if
+  it cannot confirm the removal, and refuses an existing custom role whose
+  exclusions were dropped or whose actions were widened.
+  `330 destroy_tfstate_backend` therefore needs a separate, per-run operator
+  grant. Container deletion through Storage Blob Data Contributor and purge
+  through Shared Key remain, tracked in
+  [#157](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/157)
+  (README "Terraform state
+  backend"). Re-run the bootstrap per environment to apply it. Azure-only: no
+  sibling mirror.
 - **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,
   and refuses locked resource groups
   ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**
