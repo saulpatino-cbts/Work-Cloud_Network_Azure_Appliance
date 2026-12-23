@@ -1474,6 +1474,8 @@ jobs:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
           PLAN_LABEL: ${{ inputs.environment }}/pre-platform
+          CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
         run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" --platform-ai-mode "$AI_MODE"
 
       - name: Terraform apply (platform)

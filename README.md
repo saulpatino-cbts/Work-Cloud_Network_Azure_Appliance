@@ -793,9 +793,10 @@ Flipping `ai_mode` on a live environment destroys or creates the cloud AI resour
 decision in a board issue first. `210` also refuses a switch from `byo-api` to `saas`
 while the API still carries the previous-key secret, even if its latest template is detached.
 This check reads committed workload state before applying platform changes, so a rejected
-transition does not first remove the still-BYO API's provider egress. The saved workload plan
-is checked again before workload apply. Wait for approved retirement and cleanup before
-switching in that case.
+transition does not first remove the still-BYO API's provider egress. Finish approved
+retirement and reset the detached rollout before switching. The proposed current key must
+match the one recorded in workload state; do not combine this switch with a key change.
+The saved workload plan is checked again before workload apply.
 
 ### Staying current
 

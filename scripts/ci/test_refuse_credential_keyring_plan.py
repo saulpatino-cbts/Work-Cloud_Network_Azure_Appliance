@@ -511,50 +511,78 @@ class PrePlatformModeTransition(unittest.TestCase):
         return {
             "format_version": "1.0",
             "values": {"root_module": {"child_modules": [{
-                "resources": [{"address": guard.API, "values": api}],
+                "resources": [
+                    {"address": guard.API, "values": api},
+                    {"address": guard.CURRENT, "values": {"value": KEY_OLD}},
+                ],
             }]}},
         }
 
     def test_attached_or_detached_api_secret_blocks_platform_saas_switch(self):
         for attached, configured in ((True, True), (False, True), (True, False)):
             with self.subTest(attached=attached, configured=configured):
-                errors = guard.check_platform_ai_mode(self.state(attached=attached, configured=configured), "saas", "t")
+                errors = guard.check_platform_ai_mode(
+                    self.state(attached=attached, configured=configured), "saas", "t", current_key=KEY_OLD,
+                )
                 self.assertIn("cannot switch to saas", errors[0])
 
     def test_cleanup_and_unchanged_modes_are_allowed(self):
-        self.assertEqual(guard.check_platform_ai_mode(self.state(attached=False, configured=False), "saas", "t"), [])
-        self.assertEqual(guard.check_platform_ai_mode(self.state(), "byo-api", "t"), [])
+        self.assertEqual(guard.check_platform_ai_mode(
+            self.state(attached=False, configured=False), "saas", "t", current_key=KEY_OLD,
+        ), [])
+        self.assertEqual(guard.check_platform_ai_mode(self.state(), "byo-api", "t", current_key=""), [])
         for target in ("byo-api", "saas"):
-            self.assertEqual(guard.check_platform_ai_mode(self.state(mode="saas"), target, "t"), [])
+            self.assertEqual(guard.check_platform_ai_mode(self.state(mode="saas"), target, "t", current_key=""), [])
+
+    def test_platform_switch_requires_the_recorded_current_key(self):
+        state = self.state(attached=False, configured=False)
+        for candidate in ("", KEY_NEW):
+            errors = guard.check_platform_ai_mode(state, "saas", "t", current_key=candidate)
+            self.assertIn("does not match", errors[0])
+            self.assertNotIn(KEY_NEW, errors[0])
+            self.assertNotIn(KEY_OLD, errors[0])
+        state["values"]["root_module"]["child_modules"][0]["resources"].pop()
+        self.assertTrue(guard.check_platform_ai_mode(state, "saas", "t", current_key=KEY_OLD))
+
+    def test_platform_switch_requires_a_separate_rollout_reset(self):
+        state = self.state(attached=False, configured=False)
+        self.assertIn("rollout reset", guard.check_platform_ai_mode(
+            state, "saas", "t", current_key=KEY_OLD, detach_requested=True,
+        )[0])
+        state["values"]["root_module"]["resources"] = [{"address": guard.ROLLOUT, "values": {}}]
+        self.assertIn("rollout reset", guard.check_platform_ai_mode(state, "saas", "t", current_key=KEY_OLD)[0])
+        self.assertEqual(guard.check_platform_ai_mode(state, "byo-api", "t", current_key=KEY_OLD), [])
 
     def test_greenfield_backend_and_partial_workload_without_api_are_allowed(self):
-        self.assertEqual(guard.check_platform_ai_mode({"format_version": "1.0"}, "saas", "t"), [])
+        self.assertEqual(guard.check_platform_ai_mode({"format_version": "1.0"}, "saas", "t", current_key=""), [])
         state = self.state()
         state["values"]["root_module"]["child_modules"][0]["resources"] = []
-        self.assertEqual(guard.check_platform_ai_mode(state, "saas", "t"), [])
+        self.assertEqual(guard.check_platform_ai_mode(state, "saas", "t", current_key=""), [])
 
     def test_unreadable_or_ambiguous_state_fails_closed(self):
         for state in (None, {}, {"format_version": "1.0", "values": None}, {
             "format_version": "1.0", "resource_changes": [],
         }, {"format_version": "1.0", "values": {"root_module": {"child_modules": [None]}}}):
             with self.subTest(state=state):
-                self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t")[0])
+                self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t", current_key="")[0])
         state = self.state()
         module = state["values"]["root_module"]["child_modules"][0]
         module["resources"] *= 2
-        self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t")[0])
+        self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t", current_key="")[0])
         state = self.state(mode="unknown")
-        self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t")[0])
+        self.assertIn("unreadable", guard.check_platform_ai_mode(state, "saas", "t", current_key="")[0])
 
 
 class CommandLine(unittest.TestCase):
-    def run_script(self, p, confirmed="", staged="", platform_mode=None):
+    def run_script(self, p, confirmed="", staged="", platform_mode=None, current_key=KEY_OLD):
         env = dict(
             os.environ,
             PLAN_LABEL="dev/workload",
             CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION=staged,
             CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION=confirmed,
             CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION="cur2+prev2",
+            CREDENTIAL_ENCRYPTION_KEY=current_key,
+            TF_VAR_credential_keyring_previous_detached="false",
         )
         command = [sys.executable, str(SCRIPT)]
         if platform_mode is not None:
@@ -581,9 +609,6 @@ class CommandLine(unittest.TestCase):
 
     def test_platform_preflight_refuses_before_mutation_without_printing_state(self):
         state = PrePlatformModeTransition().state()
-        state["values"]["root_module"]["child_modules"][0]["resources"].append({
-            "address": guard.CURRENT, "values": {"value": KEY_OLD},
-        })
         result = self.run_script(state, platform_mode="saas")
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot switch to saas", result.stderr)
@@ -591,6 +616,11 @@ class CommandLine(unittest.TestCase):
         self.assertNotIn(STAGED_VERSION, result.stdout + result.stderr)
         self.assertEqual(self.run_script(state, platform_mode="byo-api").returncode, 0)
         self.assertEqual(self.run_script({"format_version": "1.0"}, platform_mode="saas").returncode, 0)
+        clean = PrePlatformModeTransition().state(attached=False, configured=False)
+        result = self.run_script(clean, platform_mode="saas", current_key=KEY_NEW)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(KEY_NEW, result.stdout + result.stderr)
+        self.assertEqual(self.run_script(clean, platform_mode="saas").returncode, 0)
 
     def test_messages_never_contain_a_key_or_the_expected_version(self):
         cases = [

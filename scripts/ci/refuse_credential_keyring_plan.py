@@ -223,7 +223,9 @@ def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
     return []
 
 
-def check_platform_ai_mode(state: dict, target: str, label: str) -> list[str]:
+def check_platform_ai_mode(
+    state: dict, target: str, label: str, *, current_key: str, detach_requested: bool = False,
+) -> list[str]:
     """Check committed workload state before platform egress can change."""
     invalid = [f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"]
     if not isinstance(state, dict) or not isinstance(state.get("format_version"), str):
@@ -235,7 +237,7 @@ def check_platform_ai_mode(state: dict, target: str, label: str) -> list[str]:
     if not isinstance(values, dict) or not isinstance(values.get("root_module"), dict):
         return invalid
     pending = [values["root_module"]]
-    apis = []
+    tracked = {API: [], CURRENT: [], ROLLOUT: []}
     while pending:
         module = pending.pop()
         if not isinstance(module, dict):
@@ -247,9 +249,10 @@ def check_platform_ai_mode(state: dict, target: str, label: str) -> list[str]:
         for resource in resources:
             if not isinstance(resource, dict) or not isinstance(resource.get("address"), str):
                 return invalid
-            if resource["address"] == API:
-                apis.append(resource.get("values"))
+            if resource["address"] in tracked:
+                tracked[resource["address"]].append(resource.get("values"))
         pending.extend(children)
+    apis = tracked[API]
     if not apis:
         return []
     if len(apis) != 1 or not isinstance(apis[0], dict):
@@ -265,9 +268,25 @@ def check_platform_ai_mode(state: dict, target: str, label: str) -> list[str]:
         }],
     }
     before_env = _template_env(transition["resource_changes"][0]["change"], "before")
-    if _plain(before_env or {}, "CNA_AI_MODE") not in ("byo-api", "saas"):
+    before_mode = _plain(before_env or {}, "CNA_AI_MODE")
+    if before_mode not in ("byo-api", "saas"):
         return invalid
-    return _api_mode_change_errors(transition, label)
+    if before_mode != "byo-api" or target != "saas":
+        return []
+    if errors := _api_mode_change_errors(transition, label):
+        return errors
+    if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in (before_env or {}):
+        return [
+            f"{label}: finish the detached keyring rollout reset in a separate BYO deployment "
+            f"before switching to saas. Nothing is applied. {RUNBOOK}"
+        ]
+    keys = tracked[CURRENT]
+    if len(keys) != 1 or not current_key or _value(keys[0]) != current_key:
+        return [
+            f"{label}: the proposed current key is missing or does not match the recorded workload key. "
+            f"Resolve key alignment before switching to saas. Nothing is applied. {RUNBOOK}"
+        ]
+    return []
 
 
 def _pinned_before(change: dict, version: str, *, cleanup: bool = False) -> bool:
@@ -547,7 +566,11 @@ def main() -> int:
         plan = json.load(sys.stdin)
 
     errors = (
-        check_platform_ai_mode(plan, args.platform_ai_mode, label)
+        check_platform_ai_mode(
+            plan, args.platform_ai_mode, label,
+            current_key=os.environ.get(CURRENT_ENV, ""),
+            detach_requested=os.environ.get("TF_VAR_credential_keyring_previous_detached", "false") != "false",
+        )
         if args.platform_ai_mode else check(plan, confirmed, label, drained, staged)
     )
     if errors:

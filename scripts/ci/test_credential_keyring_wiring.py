@@ -363,7 +363,7 @@ class WorkflowTests(unittest.TestCase):
                             "${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}",
                         )
         self.assertGreaterEqual(bound, 5, "expected 210 x3, 350 and 360 to bind the current key")
-        self.assertGreaterEqual(detached_bound, 5, "deploy and drift plans must share the detach switch")
+        self.assertGreaterEqual(detached_bound, 6, "deploy preflight and deploy/drift plans must share the detach switch")
 
     def test_keyring_plan_check_follows_every_workload_refusal(self):
         lines = read(WORKFLOWS / "210-deploy.yml").splitlines()
@@ -414,6 +414,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(job.index(preflight), job.index(apply))
         block = job.split(preflight, 1)[1].split("- name:", 1)[0]
         self.assertIn("working-directory: infra/terraform/environments/${{ inputs.environment }}/workload", block)
+        self.assertIn("CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}", block)
+        self.assertIn("TF_VAR_credential_keyring_previous_detached:", block)
         self.assertIn(
             'run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" '
             '--platform-ai-mode "$AI_MODE"', block,
