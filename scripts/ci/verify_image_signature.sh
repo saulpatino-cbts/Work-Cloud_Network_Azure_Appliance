@@ -193,7 +193,7 @@ if ! cosign_verify_with_either_timestamp "$WORK/signatures.json" verify \
        --certificate-identity "$IDENTITY" \
        --certificate-oidc-issuer "$ISSUER" \
        --output json "$REF" > /dev/null 2>&1; then
-    echo "::error::${ROLE}: ${REF} is signed by ${IDENTITY}, but not as role '${ROLE}': it verified without the role requirement and not with it, so the signature carries no role annotation or names another role. A digest published before core #207 has none; keep REQUIRE_SIGNED_IMAGE_ROLE off until every rollback-reachable digest carries it." >&2
+    echo "::error::${ROLE}: ${REF} is signed by ${IDENTITY}, but not as role '${ROLE}': it verified without the role requirement and not with it, so the signature carries no role annotation or names another role. First check that the reference names the intended role and digest: a digest signed as another role is exactly what this check exists to refuse. One possible cause is a legacy digest published before core #207, which carries no role annotation at all." >&2
   else
     echo "::error::${ROLE}: no signature from the expected identity ${IDENTITY} could be verified on ${REF}; the cosign output above gives the cause (an unsigned or foreign image, or a Rekor, TUF or registry failure)." >&2
   fi
