@@ -30,9 +30,10 @@ locals {
   # app sees it unset. Key Vault cannot hold an empty secret, which is why
   # module.runtime creates it only then.
   credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")
+  credential_keys_previous_detached   = local.credential_keys_previous_configured && var.credential_keyring_previous_detached
   credential_keyring_secret_env_vars = merge(
     { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key" },
-    local.credential_keys_previous_configured ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" } : {},
+    local.credential_keys_previous_configured && !local.credential_keys_previous_detached ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" } : {},
   )
   # Container App secrets are app-level configuration: changing which Key Vault
   # version one points at does not start a revision. This plain, non-secret

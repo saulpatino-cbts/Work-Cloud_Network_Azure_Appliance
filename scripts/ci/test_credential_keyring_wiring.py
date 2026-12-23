@@ -100,13 +100,25 @@ class WorkloadRootTests(unittest.TestCase):
                 )
                 self.assertRegex(
                     text,
-                    r"local\.credential_keys_previous_configured \? \{ "
+                    r"local\.credential_keys_previous_configured && !local\.credential_keys_previous_detached \? \{ "
                     r'CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = "credential-encryption-keys-previous" \} : \{\}',
                     "the retired keys must be injected exactly when configured",
                 )
                 self.assertIn(
                     'credential_keys_previous_configured = nonsensitive(var.credential_encryption_keys_previous != "")',
                     text,
+                )
+                self.assertIn(
+                    "credential_keys_previous_detached = local.credential_keys_previous_configured && "
+                    "var.credential_keyring_previous_detached",
+                    text,
+                )
+                self.assertIsNotNone(
+                    block_body(
+                        root_code(root),
+                        r'^\s*variable\s+"credential_keyring_previous_detached"\s*\{',
+                    ),
+                    "the staged previous-key detachment switch must exist in both roots",
                 )
 
     def test_web_gets_keyring_always_and_api_unless_saas(self):
@@ -329,6 +341,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_current_key_binding_has_the_retired_keys_beside_it(self):
         bound = 0
+        detached_bound = 0
         for path in self.workflows():
             lines = read(path).splitlines()
             for index, line in enumerate(lines):
@@ -341,7 +354,16 @@ class WorkflowTests(unittest.TestCase):
                         self.assertEqual(
                             len(lines[index + 1]) - len(lines[index + 1].lstrip()), indent
                         )
+                if line.strip().startswith("TF_VAR_credential_keyring_previous_detached:"):
+                    detached_bound += 1
+                    with self.subTest(workflow=path.name, line=index + 1):
+                        self.assertEqual(
+                            line.strip(),
+                            "TF_VAR_credential_keyring_previous_detached: "
+                            "${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}",
+                        )
         self.assertGreaterEqual(bound, 5, "expected 210 x3, 350 and 360 to bind the current key")
+        self.assertGreaterEqual(detached_bound, 5, "deploy and drift plans must share the detach switch")
 
     def test_keyring_plan_check_follows_every_workload_refusal(self):
         lines = read(WORKFLOWS / "210-deploy.yml").splitlines()
@@ -350,6 +372,10 @@ class WorkflowTests(unittest.TestCase):
         binding = (
             "CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: "
             "${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}"
+        )
+        drained_binding = (
+            "CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: "
+            "${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}"
         )
         workload_refusals = [
             i for i, line in enumerate(lines)
@@ -368,6 +394,7 @@ class WorkflowTests(unittest.TestCase):
                     block.append(line.strip())
                 self.assertIn(check, block)
                 self.assertIn(binding, block)
+                self.assertIn(drained_binding, block)
                 self.assertNotIn("continue-on-error: true", block)
                 self.assertFalse(any(line.startswith("if:") for line in block))
         self.assertEqual(sum(check in line for line in lines), 2)

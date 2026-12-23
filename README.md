@@ -894,11 +894,23 @@ rotation.
    (`--env hub` for prod). Before clearing an environment override, verify there is no repository-level
    `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to fall back to. If it exists, move its value into
    environment-scoped copies for every environment still relying on it before removing the repository
-   secret. Do not clear the final previous key until an owner-approved staged retirement has been
-   rehearsed: [Azure requires](https://learn.microsoft.com/en-us/azure/container-apps/manage-secrets)
-   rolling out revisions without the secret reference and deactivating older revisions before
-   deleting the secret. Drain the re-encryption jobs before deletion too. Finish the rotation within
-   the 90 days of step 2's expiry.
+   secret. For the final previous key, set the environment variable with
+   `gh variable set CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED --env dev --body true`
+   (`--env hub` for prod) and run `210` with the previous-key secret unchanged. This deploys web,
+   api and both re-encryption job templates without the previous-key environment reference while
+   retaining the Key Vault secret. Confirm only the new revisions are active, deactivate older
+   revisions, and verify no re-encryption job execution is running. Then set
+   `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` to that deployment's
+   `CNA_CREDENTIAL_KEYRING_VERSION`, read from the detached dry-run job template with
+   `az containerapp job show -n <dry-job> -g <rg> --query "properties.template.containers[0].env[?name=='CNA_CREDENTIAL_KEYRING_VERSION'].value" -o tsv`.
+   Record it with `gh variable set CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION --env dev --body <version>`
+   (`--env hub` for prod). Set `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` to `false` with
+   `gh variable set CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED --env dev --body false`
+   (`--env hub` for prod), clear
+   `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, and run `210` again. The saved-plan guard refuses the
+   deletion unless the deployed app and job templates no longer reference the key and the
+   drained-version confirmation matches the current keyring. Finish the rotation within the 90 days
+   of step 2's expiry.
 5. **Reverting.** Before reverting, withdraw every unexpired portal link issued before the switch
    (core review #306). If the old key may be compromised, never revert: finish re-encryption
    under the new key instead.
@@ -941,6 +953,11 @@ saved plan, which holds the key the vault has now, and refuses:
   replaces. Key Vault versions are per vault, so dev's confirmation cannot retire prod's key,
   and a confirmation left from an earlier rotation never matches a later one. The check does not
   print the expected value; take it from the re-encrypt evidence.
+- deletion of the final previous-key secret unless the current app and job templates were already
+  deployed without the previous-key environment reference and the environment's
+  `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` matches the keyring being retired. This is a
+  separate confirmation from re-encryption: it records that older revisions were deactivated and
+  job executions drained before Key Vault deletion.
 
 Both checks compare sensitive values without printing them. A Terraform apply run outside `210`
 does not run the plan check. If a key is ever overwritten anyway, Key Vault keeps the earlier
@@ -1042,6 +1059,8 @@ Configuration comes from three places, in this order of authority:
 | Secret | `LOCAL_ADMIN_PASSWORD` | Leave unset (Entra-only, #38); optional owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional: retired, decrypt-only credential keys (`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, CORE #165) for web and, in `byo-api`, api. Unset means none. Used only during a key rotation; see "Rotating the credential encryption key" |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms an environment's re-encryption finished before `210` may retire a previous key (#140). See "Rotating the credential encryption key" |
+| Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: set `true` for the first of two `210` applies when retiring the final previous key; set `false` before clearing that secret. See "Rotating the credential encryption key" |
+| Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms old revisions and re-encryption job executions were drained before deleting the final previous-key secret. Must match the `CNA_CREDENTIAL_KEYRING_VERSION` being retired |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |

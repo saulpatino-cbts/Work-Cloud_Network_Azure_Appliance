@@ -60,6 +60,7 @@ import sys
 
 CURRENT = "module.runtime.azurerm_key_vault_secret.credential_encryption_key"
 PREVIOUS = "module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0]"
+PREVIOUS_ENV = "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
 RUNBOOK = "See the README credential-key rotation runbook."
 
 
@@ -109,6 +110,58 @@ def _after_value(change: dict | None) -> str | None:
     if "delete" in actions and "create" not in actions:
         return None
     return _value(change.get("after"))
+
+
+def _contains_previous_env(value: object) -> bool:
+    if isinstance(value, dict):
+        if value.get("name") == PREVIOUS_ENV:
+            return True
+        return any(_contains_previous_env(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_previous_env(item) for item in value)
+    return False
+
+
+def _previous_secret_deletion_errors(plan: dict, previous: dict, drained_version: str, label: str) -> list[str]:
+    actions = set(previous.get("actions") or [])
+    if "delete" not in actions or "create" in actions:
+        return []
+
+    current_change = _find(plan, CURRENT)
+    current_version = ((current_change or {}).get("before") or {}).get("version") or ""
+    previous_version = (previous.get("before") or {}).get("version") or ""
+    expected_version = f"{current_version}+{previous_version}"
+    if not current_version or not previous_version or drained_version.strip() != expected_version:
+        return [
+            f"{label}: deleting the final previous-key secret requires "
+            "CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION to match the keyring version being retired, "
+            f"after revisions are deactivated and job executions are drained. Nothing is applied. {RUNBOOK}"
+        ]
+
+    changes = {item.get("address"): item.get("change") or {} for item in plan.get("resource_changes") or []}
+    required = (
+        "module.compute.azurerm_container_app.web",
+        'module.compute.azurerm_container_app_job.credential_reencrypt["dry_run"]',
+        'module.compute.azurerm_container_app_job.credential_reencrypt["apply"]',
+    )
+    addresses = list(required)
+    api_address = "module.compute.azurerm_container_app.api"
+    if api_address in changes:
+        addresses.append(api_address)
+    for address in addresses:
+        change = changes.get(address)
+        if change is None or not isinstance(change.get("before"), dict):
+            return [
+                f"{label}: the plan does not contain prior state for {address}, so it cannot verify that "
+                f"the previous-key reference was removed before secret deletion. Nothing is applied. {RUNBOOK}"
+            ]
+        if _contains_previous_env(change.get("before")) or _contains_previous_env(change.get("after")):
+            return [
+                f"{label}: {address} still has or is removing the previous-key environment reference in "
+                "the same plan that deletes the Key Vault secret. Deploy without that reference first, "
+                f"deactivate older revisions, and drain job executions. Nothing is applied. {RUNBOOK}"
+            ]
+    return []
 
 
 def _unreadable(current: dict, previous: dict | None, current_after_unknown: bool, previous_after_unknown: bool) -> list[str]:
@@ -172,7 +225,7 @@ def _rule_two(label: str, current: dict, previous: dict | None, dropped: set[str
     ]
 
 
-def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
+def check(plan: dict, confirmed_version: str, label: str, drained_version: str = "") -> list[str]:
     current = _find(plan, CURRENT)
     previous = _find(plan, PREVIOUS)
 
@@ -204,13 +257,17 @@ def check(plan: dict, confirmed_version: str, label: str) -> list[str]:
         ]
 
     dropped = previous_before - previous_after - ({current_after} if current_after else set())
-    return _rule_one(label, current_before, current_after, previous_before, previous_after) + _rule_two(
+    errors = _rule_one(label, current_before, current_after, previous_before, previous_after) + _rule_two(
         label, current, previous, dropped, confirmed_version
     )
+    if errors:
+        return errors
+    return _previous_secret_deletion_errors(plan, previous, drained_version, label) if previous is not None else []
 
 def main() -> int:
     label = os.environ.get("PLAN_LABEL", "workload plan")
     confirmed = os.environ.get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION", "")
+    drained = os.environ.get("CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION", "")
 
     if len(sys.argv) > 1:
         with open(sys.argv[1], encoding="utf-8") as f:
@@ -218,7 +275,7 @@ def main() -> int:
     else:
         plan = json.load(sys.stdin)
 
-    errors = check(plan, confirmed, label)
+    errors = check(plan, confirmed, label, drained)
     if errors:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)

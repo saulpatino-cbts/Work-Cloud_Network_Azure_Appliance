@@ -41,12 +41,31 @@ def secret(actions, before, after, before_version="v-before", after_unknown=Fals
     }
 
 
-def plan(current=None, previous=None):
+def plan(current=None, previous=None, previous_env_attached=False):
     changes = []
     if current is not None:
         changes.append({"address": guard.CURRENT, "change": current})
     if previous is not None:
         changes.append({"address": guard.PREVIOUS, "change": previous})
+        if "delete" in (previous.get("actions") or []) and "create" not in (previous.get("actions") or []):
+            template = {"template": [{"container": [{"env": []}]}]}
+            if previous_env_attached:
+                template["template"][0]["container"][0]["env"].append({"name": guard.PREVIOUS_ENV})
+            for address in (
+                "module.compute.azurerm_container_app.web",
+                'module.compute.azurerm_container_app_job.credential_reencrypt["dry_run"]',
+                'module.compute.azurerm_container_app_job.credential_reencrypt["apply"]',
+            ):
+                changes.append(
+                    {
+                        "address": address,
+                        "change": {
+                            "actions": ["update"],
+                            "before": template,
+                            "after": {"template": [{"container": [{"env": []}]}]},
+                        },
+                    }
+                )
     return {"resource_changes": changes}
 
 
@@ -121,7 +140,7 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
 class RuleTwoRetirementConfirmed(unittest.TestCase):
     def retire(self, confirmed, prev_actions=("delete",), prev_after=None):
         p = plan(steady(KEY_NEW, "cur2"), secret(list(prev_actions), KEY_OLD, prev_after, "prev2"))
-        return guard.check(p, confirmed, "t")
+        return guard.check(p, confirmed, "t", "cur2+prev2")
 
     def test_step_one_adding_a_decrypt_only_key_needs_no_confirmation(self):
         p = plan(steady(KEY_OLD, "cur1"), secret(["create"], None, KEY_NEW))
@@ -144,6 +163,22 @@ class RuleTwoRetirementConfirmed(unittest.TestCase):
     def test_retirement_with_matching_confirmation_is_allowed(self):
         self.assertEqual(self.retire("cur2+prev2"), [])
         self.assertEqual(self.retire(" cur2+prev2\n"), [])
+
+    def test_final_deletion_without_drained_version_is_refused(self):
+        p = plan(steady(KEY_NEW, "cur2"), secret(["delete"], KEY_OLD, None, "prev2"))
+        errors = guard.check(p, "cur2+prev2", "t")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("PREVIOUS_DRAINED_VERSION", errors[0])
+
+    def test_same_apply_detachment_and_deletion_is_refused(self):
+        p = plan(
+            steady(KEY_NEW, "cur2"),
+            secret(["delete"], KEY_OLD, None, "prev2"),
+            previous_env_attached=True,
+        )
+        errors = guard.check(p, "cur2+prev2", "t", "cur2+prev2")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("still has or is removing", errors[0])
 
     def test_dropping_one_of_several_retired_keys_needs_confirmation(self):
         p = plan(steady(KEY_NEW, "cur2"), secret(["update"], f"{KEY_OLD},{KEY_OLDER}", KEY_OLD, "prev2"))
@@ -191,7 +226,12 @@ class FailClosedOnUnreadableValues(unittest.TestCase):
 
 class CommandLine(unittest.TestCase):
     def run_script(self, p, confirmed=""):
-        env = dict(os.environ, PLAN_LABEL="dev/workload", CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION=confirmed)
+        env = dict(
+            os.environ,
+            PLAN_LABEL="dev/workload",
+            CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION=confirmed,
+            CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION="cur2+prev2",
+        )
         return subprocess.run(
             [sys.executable, str(SCRIPT)],
             input=json.dumps(p),

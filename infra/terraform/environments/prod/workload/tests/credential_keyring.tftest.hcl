@@ -855,3 +855,23 @@ run "byo_api_api_carries_the_keyring" {
     error_message = "cna-web always gets the whole keyring and the keyring version."
   }
 }
+
+run "detached_previous_key_is_retained_without_app_references" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = var.fixture_retired_a
+    credential_keyring_previous_detached = true
+  }
+  assert {
+    condition     = !contains(module.compute.web_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS")
+    error_message = "The staged detach must remove the previous-key reference from the web template."
+  }
+  assert {
+    condition     = contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
+    error_message = "The staged detach must retain the previous-key Key Vault secret."
+  }
+  assert {
+    condition     = !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "In byo-api mode, the staged detach must remove the environment reference while retaining the API secret."
+  }
+}
