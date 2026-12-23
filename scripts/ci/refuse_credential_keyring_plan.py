@@ -21,7 +21,8 @@ Rule 1 - a current key is never dropped. When the plan changes or deletes the
   current key. Also require the incoming key to be staged in the deployed
   web and (in BYO mode) API templates and the planned consumers to keep the
   outgoing key. Require an environment-scoped confirmation of the staged
-  versions after older, unstaged revisions have been drained.
+  versions and the latest web and (in BYO mode) API revision names after
+  older, unstaged revisions have been drained.
   A first deploy, where the secret is created, is allowed.
 
 Rule 2 - a retired key is only dropped or detached after re-encryption. When
@@ -188,6 +189,36 @@ def _prior_version(change: dict | None) -> str | None:
 def _version(current: dict, previous: dict | None) -> str | None:
     current_version, previous_version = _prior_version(current), _prior_version(previous)
     return f"{current_version}+{previous_version}" if current_version and previous_version else None
+
+
+def _stage_confirmation(plan: dict, version: str) -> str | None:
+    parts = [version]
+    for address in (WEB, API):
+        change = _find(plan, address) or {}
+        if address == API and _plain(_template_env(change, "before") or {}, "CNA_AI_MODE") == "saas":
+            continue
+        revision = (change.get("before") or {}).get("latest_revision_name")
+        if not isinstance(revision, str) or not revision or "+" in revision:
+            return None
+        parts.append(revision)
+    return "+".join(parts)
+
+
+def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
+    api = _find(plan, API) or {}
+    before_env = _template_env(api, "before") or {}
+    after_env = _template_env(api, "after") or {}
+    if _plain(before_env, "CNA_AI_MODE") != "byo-api" or _plain(after_env, "CNA_AI_MODE") != "saas":
+        return []
+    before_secrets = _named_blocks(api["before"].get("secret"))
+    if before_secrets is None or PREVIOUS_REF_NAME in before_secrets or any(
+        entry.get("secret_name") == PREVIOUS_REF_NAME for entry in before_env.values()
+    ):
+        return [
+            f"{label}: the API cannot switch to saas while its prior revisions may still reference the "
+            f"previous-key secret. Finish approved retirement before switching modes. Nothing is applied. {RUNBOOK}"
+        ]
+    return []
 
 
 def _pinned_before(change: dict, version: str, *, cleanup: bool = False) -> bool:
@@ -432,15 +463,18 @@ def check(
     dropped = previous_before - previous_after - ({current_after} if current_after else set())
     if dropped and (errors := _rule_two(label, version, confirmed_version)):
         return errors
+    if errors := _api_mode_change_errors(plan, label):
+        return errors
     if errors := _retirement_rollout_errors(plan, current, previous, confirmed_version, drained_version, label):
         return errors
     if current_before is not None and current_after != current_before:
         if version is None:
             return [f"{label}: the staged Key Vault versions are missing; cannot verify promotion. Nothing is applied. {RUNBOOK}"]
-        if staged_version.strip() != version:
+        expected = _stage_confirmation(plan, version)
+        if expected is None or staged_version.strip() != expected:
             return [
                 f"{label}: promotion requires CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION to match the staged "
-                "keyring, after verifying the active revisions and draining older revisions. "
+                "keyring and latest required app revisions, after verifying they are active and draining older revisions. "
                 f"Nothing is applied. {RUNBOOK}"
             ]
         return _check_consumers(plan, label, "promotion", version)

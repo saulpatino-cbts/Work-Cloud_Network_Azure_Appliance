@@ -27,6 +27,10 @@ KEY_NEW = "fixture-key-new"
 KEY_OLDER = "fixture-key-older"
 ROLLOUT_ID = "fixture-rollout"
 STAGED_VERSION = "cur1+prev1"
+WEB_REVISION = "web--fixture-staged"
+API_REVISION = "api--fixture-staged"
+SAAS_STAGE_PROOF = f"{STAGED_VERSION}+{WEB_REVISION}"
+BYO_STAGE_PROOF = f"{SAAS_STAGE_PROOF}+{API_REVISION}"
 
 
 def secret(actions, before, after, before_version="v-before", after_unknown=False):
@@ -77,6 +81,8 @@ def add_consumers(p, *, version, before_attached=True, after_attached=True,
 
     for address in guard.CONSUMERS:
         before = template(address, before_attached, before_rollout)
+        if address in (guard.WEB, guard.API):
+            before["latest_revision_name"] = WEB_REVISION if address == guard.WEB else API_REVISION
         after = template(address, after_attached, after_rollout)
         if delete_secret:
             after["secret"] = [s for s in after["secret"] if s["name"] != guard.PREVIOUS_REF_NAME]
@@ -141,6 +147,20 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
     def test_steady_state_is_allowed(self):
         self.assertEqual(guard.check(plan(steady()), "", "t"), [])
 
+    def test_api_mode_switch_waits_for_previous_key_secret_cleanup(self):
+        for attached, still_configured in ((True, True), (False, True), (False, False)):
+            with self.subTest(attached=attached, still_configured=still_configured):
+                previous = secret(["no-op"], KEY_NEW, KEY_NEW, "prev1") if still_configured else None
+                p = add_consumers(plan(steady(), previous), version=STAGED_VERSION, before_attached=attached)
+                api = guard._find(p, guard.API)
+                api["after"]["template"][0]["container"][0]["env"] = [{"name": "CNA_AI_MODE", "value": "saas"}]
+                api["after"]["secret"].pop()
+                if still_configured:
+                    self.assertIn("cannot switch to saas", guard.check(p, "", "t")[0])
+                else:
+                    api["before"]["secret"].pop()
+                    self.assertEqual(guard.check(p, "", "t"), [])
+
     def test_first_deploy_out_of_sync_secret_is_refused(self):
         # The first deploy after AZURE #140 on an existing environment: no previous keys and
         # a GitHub secret that differs from the vault. Terraform has no
@@ -161,14 +181,28 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
         # New key promoted to current, old key kept as retired.
         for ai_mode in ("byo-api", "saas"):
             with self.subTest(ai_mode=ai_mode):
-                self.assertEqual(guard.check(promotion(ai_mode), "", "t", staged_version=STAGED_VERSION), [])
+                proof = BYO_STAGE_PROOF if ai_mode == "byo-api" else SAAS_STAGE_PROOF
+                self.assertEqual(guard.check(promotion(ai_mode), "", "t", staged_version=proof), [])
 
     def test_promotion_requires_active_revision_confirmation(self):
-        for staged in ("", "cur1+wrong", "wrong+prev1"):
+        for staged in ("", STAGED_VERSION, f"wrong+prev1+{WEB_REVISION}+{API_REVISION}"):
             with self.subTest(staged=staged):
                 errors = guard.check(promotion(), "", "t", staged_version=staged)
                 self.assertIn("STAGE_CONFIRMED_VERSION", errors[0])
-        self.assertEqual(guard.check(promotion(), "", "t", staged_version=f" {STAGED_VERSION}\n"), [])
+        self.assertEqual(guard.check(promotion(), "", "t", staged_version=f" {BYO_STAGE_PROOF}\n"), [])
+
+    def test_promotion_rejects_replayed_proof_after_reattachment(self):
+        for address, prior in ((guard.WEB, WEB_REVISION), (guard.API, API_REVISION)):
+            with self.subTest(address=address):
+                p = promotion()
+                before = guard._find(p, address)["before"]
+                before["latest_revision_name"] = f"{prior}-reattached"
+                errors = guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)
+                self.assertIn("STAGE_CONFIRMED_VERSION", errors[0])
+                fresh = BYO_STAGE_PROOF.replace(prior, before["latest_revision_name"])
+                self.assertEqual(guard.check(p, "", "t", staged_version=fresh), [])
+                del before["latest_revision_name"]
+                self.assertTrue(guard.check(p, "", "t", staged_version=fresh))
 
     def test_promotion_without_successful_staging_is_refused(self):
         for address in (guard.WEB, guard.API):
@@ -177,32 +211,32 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
                 before = guard._find(p, address)["before"]
                 env = before["template"][0]["container"][0]["env"]
                 next(e for e in env if e["name"] == guard.VERSION_ENV)["value"] = "cur1+stale"
-                self.assertIn("prior template", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
-        errors = guard.check(promotion(before_attached=False), "", "t", staged_version=STAGED_VERSION)
+                self.assertIn("prior template", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
+        errors = guard.check(promotion(before_attached=False), "", "t", staged_version=BYO_STAGE_PROOF)
         self.assertIn("prior template", errors[0])
 
     def test_promotion_requires_prior_pinned_vault_secret(self):
         p = promotion()
         secrets = guard._find(p, guard.WEB)["before"]["secret"]
         secrets[-1]["key_vault_secret_id"] += "-stale"
-        self.assertIn("does not pin", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+        self.assertIn("does not pin", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
 
     def test_promotion_refuses_if_a_planned_consumer_loses_outgoing_key(self):
         for address in guard.CONSUMERS:
             with self.subTest(address=address):
                 p = promotion()
                 guard._find(p, address)["after"]["template"][0]["container"][0]["env"].pop()
-                self.assertIn("planned template", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+                self.assertIn("planned template", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
 
     def test_promotion_refuses_unknown_template_blocks(self):
         p = promotion()
         guard._find(p, guard.API)["after_unknown"] = {"template": [{"container": [{"env": True}]}]}
-        self.assertTrue(guard.check(p, "", "t", staged_version=STAGED_VERSION))
+        self.assertTrue(guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF))
 
     def test_promotion_refuses_missing_planned_app_secret(self):
         p = promotion()
         guard._find(p, guard.WEB)["after"]["secret"].pop()
-        self.assertIn("planned secrets", guard.check(p, "", "t", staged_version=STAGED_VERSION)[0])
+        self.assertIn("planned secrets", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
 
     def test_promoting_an_unstaged_key_is_refused(self):
         p = plan(
@@ -219,7 +253,7 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
             secret(["update"], f"{KEY_NEW},{KEY_OLDER}", f"{KEY_OLD},{KEY_OLDER}", "prev1"),
         )
         self.assertEqual(
-            guard.check(add_consumers(p, version=STAGED_VERSION), "", "t", staged_version=STAGED_VERSION),
+            guard.check(add_consumers(p, version=STAGED_VERSION), "", "t", staged_version=BYO_STAGE_PROOF),
             [],
         )
 
@@ -495,7 +529,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("STAGE_CONFIRMED_VERSION", result.stderr)
         self.assertNotIn(STAGED_VERSION, result.stderr)
-        self.assertEqual(self.run_script(promotion(), staged=STAGED_VERSION).returncode, 0)
+        self.assertEqual(self.run_script(promotion(), staged=BYO_STAGE_PROOF).returncode, 0)
 
     def test_messages_never_contain_a_key_or_the_expected_version(self):
         cases = [

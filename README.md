@@ -790,7 +790,9 @@ deliberately before any teardown.
    image it rolls. An image the core did not build and sign is refused, whatever its tag says.
 
 Flipping `ai_mode` on a live environment destroys or creates the cloud AI resources — record the
-decision in a board issue first.
+decision in a board issue first. `210` also refuses a switch from `byo-api` to `saas`
+while the API still carries the previous-key secret, even if its latest template is detached.
+Wait for approved retirement and cleanup before switching in that case.
 
 ### Staying current
 
@@ -877,12 +879,13 @@ rotation.
    Before promotion, verify all active web revisions (and api revisions in `byo-api` mode)
    carry the staged `CNA_CREDENTIAL_KEYRING_VERSION`. Deactivate older revisions, verify
    they no longer receive traffic, and let their replicas and in-flight work drain.
-   Read the non-secret version from the active staged revision, not the desired app template
-   or the vault alone. If the active revisions do not all report the same staged version,
-   stop. Record that value in `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` on the same
-   GitHub environment (`dev`, or `hub` for prod), never as a repository variable. A failed
-   deploy can leave old revisions
-   without the new decrypt-only key even after the vault write succeeds.
+   Read the non-secret version from the active staged revisions, not the desired app template
+   or the vault alone. Stop unless each app's latest revision is active and reports the staged
+   version. Record `<CNA_CREDENTIAL_KEYRING_VERSION>+<web revision name>` in
+   `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` on the same GitHub environment
+   (`dev`, or `hub` for prod); in `byo-api`, append `+<API revision name>`. Never set it as a
+   repository variable. Reattaching creates new revisions even when the vault versions do not
+   change, so confirm the new revisions before promoting.
 2. **Make it current.** Set the environment's `CNA_CREDENTIAL_ENCRYPTION_KEY` to the new key and
    its `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to the old key, and run `210`. Its single workload
    apply writes both as new Key Vault versions, each with the run's fresh 90-day expiry
@@ -966,7 +969,8 @@ saved plan, which holds the key the vault has now, and refuses:
   with the vault, and one run that both empties the previous keys and changes the current key;
 - any promotion unless the new key was staged in the previous-key list pinned by the deployed
   web and BYO api templates, `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` matches the prior
-  vault versions, and the planned web, BYO api and job templates retain the outgoing key as
+  vault versions and latest relevant app revision names, and the planned web, BYO api and job
+  templates retain the outgoing key as
   decrypt-only. The confirmation records the operator's active-revision check; Terraform's
   prior templates do not show which revisions are active or receiving traffic;
 - any removal of a previous key (other than the one being promoted) or initial detachment of
@@ -1080,7 +1084,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `LOCAL_ADMIN_PASSWORD` | Leave unset (Entra-only, #38); optional owner-approved PBKDF2 break-glass hash only; see recovery limitations above |
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional: retired, decrypt-only credential keys (`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, CORE #165) for web and, in `byo-api`, api. Unset means none. Used only during a key rotation; see "Rotating the credential encryption key" |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms an environment's re-encryption finished before `210` may detach or retire a previous key (#140). See "Rotating the credential encryption key" |
-| Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms that active revisions carry the staged `CNA_CREDENTIAL_KEYRING_VERSION` and older revisions are drained before `210` may promote the new key (#140) |
+| Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms the staged `CNA_CREDENTIAL_KEYRING_VERSION` and latest web revision name, plus the latest API revision name in `byo-api`, after older revisions drain (#140) |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: detaches consumers while retaining the final previous-key secret. Do not set while final-key retirement is on hold |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms drainage before final-key deletion as `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`. Do not set while final-key retirement is on hold |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
