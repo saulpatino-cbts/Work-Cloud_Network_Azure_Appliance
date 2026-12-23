@@ -859,7 +859,7 @@ run "byo_api_api_carries_the_keyring" {
 run "detached_previous_key_is_retained_without_app_references" {
   command = plan
   variables {
-    credential_encryption_keys_previous = var.fixture_retired_a
+    credential_encryption_keys_previous  = var.fixture_retired_a
     credential_keyring_previous_detached = true
   }
   assert {
