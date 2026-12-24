@@ -89,6 +89,8 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+      CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
       # Bind dispatch inputs to env so no run: block interpolates ${{ inputs.* }}
       # into shell (DEVOPS-005); steps reference the shell variables below.
       ENVIRONMENT: ${{ inputs.environment }}
@@ -198,7 +200,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi
@@ -426,14 +432,17 @@ jobs:
           if [[ "$EXISTS" == "true" ]]; then
             echo "Blob container '${TFSTATE_CONTAINER}' already exists; skipping creation."
           elif [[ "$EXISTS" == "false" ]]; then
-            az storage container-rm create \
+            if ! az storage container-rm create \
               --name "${TFSTATE_CONTAINER}" \
               --storage-account "${TFSTATE_STORAGE_ACCOUNT}" \
               --resource-group "$TFSTATE_RG" \
               --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
               --public-access off \
               --only-show-errors \
-              --output none
+              --output none; then
+              echo "::error::Could not create state container '${TFSTATE_CONTAINER}'. The environment identity intentionally has no containers/write permission; ask a state-backend owner to provision the container, then rerun 000."
+              exit 1
+            fi
           else
             echo "::error::Could not determine whether container '${TFSTATE_CONTAINER}' exists (got '$EXISTS')."
             exit 1
@@ -646,11 +655,27 @@ jobs:
             exit 0
           fi
           CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv) || CLIENT_OID=""
-          SHARED_KEY_ROLE_ID=$(az role definition list \
-            --name "$SHARED_KEY_STATE_ROLE_NAME" \
-            --custom-role-only true \
-            --scope "/subscriptions/$SUBSCRIPTION_ID" \
-            --query "[0].name" --output tsv) || SHARED_KEY_ROLE_ID=""
+          ROLE_NAMES=("$SHARED_KEY_STATE_ROLE_NAME" "$SHARED_KEY_STATE_ROLE_NAME ${SUBSCRIPTION_ID,,}")
+          ROLE_IDS=()
+          ROLE_LABELS=()
+          for role_name in "${ROLE_NAMES[@]}"; do
+            if ! role_id=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[0].name" --output tsv); then
+              echo "::warning::Could not resolve state role '$role_name'; the post-cutover role check did not run."
+              exit 0
+            fi
+            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
+              ROLE_IDS+=("${role_id,,}")
+              ROLE_LABELS+=("$role_name")
+            fi
+          done
+          if (( ${#ROLE_IDS[@]} == 0 )); then
+            echo "::warning::Could not resolve either Shared Key state-role definition; the post-cutover role check did not run."
+            exit 0
+          fi
           if [[ -z "$CLIENT_OID" ]] || ! HELD=$(az role assignment list \
             --assignee-object-id "$CLIENT_OID" \
             --scope "$STORAGE_ID" \
@@ -663,9 +688,12 @@ jobs:
           while IFS= read -r id; do
             guid="${id##*/}"
             guid="${guid,,}"
-            if [[ -n "$SHARED_KEY_ROLE_ID" && "$guid" == "${SHARED_KEY_ROLE_ID,,}" ]]; then
-              LEFT+=("$SHARED_KEY_STATE_ROLE_NAME")
-            elif [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
+            for index in "${!ROLE_IDS[@]}"; do
+              if [[ "$guid" == "${ROLE_IDS[$index]}" ]]; then
+                LEFT+=("${ROLE_LABELS[$index]}")
+              fi
+            done
+            if [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
               LEFT+=("Storage Account Contributor")
             fi
           done <<< "$HELD"
@@ -784,6 +812,19 @@ jobs:
           echo "The $PEER_ENVIRONMENT environment shares '$TARGET_STORAGE_ACCOUNT' and is configured for Entra ID; proving its identity next."
           echo "shares=true" >> "$GITHUB_OUTPUT"
 
+      - name: Verify dev/prod subscription isolation before Azure login
+        if: ${{ steps.share.outputs.shares == 'true' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment == 'prod' && 'dev' || 'prod' }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
       - name: Azure login with OIDC (peer environment identity)
         if: ${{ steps.share.outputs.shares == 'true' }}
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
@@ -837,6 +878,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
 
       - name: Refuse proofs from an earlier run attempt
         # "Re-run failed jobs" re-runs only this job and hands it the outputs
@@ -941,3 +994,67 @@ jobs:
           fi
           echo "Shared Key is disabled and Entra ID access to the state container is verified."
           echo "Shared Key access on \`${TFSTATE_STORAGE_ACCOUNT}\`: \`disabled\` (Entra ID proven for this environment and the peer environment before the change)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warn if a write-capable state role remains after Shared Key cutover
+        env:
+          SHARED_KEY_STATE_ROLE_NAME: CNA Terraform State Operator
+          BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID: 17d1049b-9a84-46fb-8f53-869881c3d3ab
+        run: |
+          SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+          STORAGE_ID=$(az storage account show \
+            --name "$TFSTATE_STORAGE_ACCOUNT" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query id --output tsv) || {
+            echo "::warning::Shared Key was disabled, but the state account could not be read for the post-cutover role check."
+            exit 0
+          }
+          CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv) || CLIENT_OID=""
+          ROLE_NAMES=("$SHARED_KEY_STATE_ROLE_NAME" "$SHARED_KEY_STATE_ROLE_NAME ${SUBSCRIPTION_ID,,}")
+          ROLE_IDS=()
+          ROLE_LABELS=()
+          for role_name in "${ROLE_NAMES[@]}"; do
+            if ! role_id=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[0].name" --output tsv); then
+              echo "::warning::Could not resolve state role '$role_name'; the post-cutover role check did not run."
+              exit 0
+            fi
+            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
+              ROLE_IDS+=("${role_id,,}")
+              ROLE_LABELS+=("$role_name")
+            fi
+          done
+          if (( ${#ROLE_IDS[@]} == 0 )); then
+            echo "::warning::Could not resolve either Shared Key state-role definition; the post-cutover role check did not run."
+            exit 0
+          fi
+          if [[ -z "$CLIENT_OID" ]] || ! HELD=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$STORAGE_ID" \
+            --include-inherited \
+            --query "[].roleDefinitionId" --output tsv); then
+            echo "::warning::Shared Key was disabled, but this identity's roles could not be listed; the post-cutover role check did not run."
+            exit 0
+          fi
+          LEFT=()
+          while IFS= read -r id; do
+            guid="${id##*/}"
+            guid="${guid,,}"
+            for index in "${!ROLE_IDS[@]}"; do
+              if [[ "$guid" == "${ROLE_IDS[$index]}" ]]; then
+                LEFT+=("${ROLE_LABELS[$index]}")
+              fi
+            done
+            if [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
+              LEFT+=("Storage Account Contributor")
+            fi
+          done <<< "$HELD"
+          if (( ${#LEFT[@]} > 0 )); then
+            echo "::warning::Shared Key is disabled, but this identity still holds: ${LEFT[*]}. Ask a state-backend owner to rerun scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to replace the Shared Key role with the read-only Entra ID role."
+            echo "Post-cutover cleanup required: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No write-capable state role remains on '$TFSTATE_STORAGE_ACCOUNT' for this identity."
+          fi

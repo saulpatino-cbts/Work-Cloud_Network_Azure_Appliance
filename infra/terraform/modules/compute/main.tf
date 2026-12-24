@@ -62,7 +62,7 @@ resource "azurerm_container_app" "api" {
   }
 
   dynamic "secret" {
-    for_each = local.kv_secrets_list
+    for_each = local.api_kv_secrets_list
     content {
       name                = secret.value.name
       key_vault_secret_id = secret.value.uri
@@ -253,6 +253,105 @@ resource "azurerm_container_app" "web" {
     traffic_weight {
       latest_revision = true
       percentage      = 100
+    }
+  }
+}
+
+# ─── credential re-encryption jobs (issue #140, CORE #165) ───────────────────
+# Manual-trigger jobs that run the web image's re-encrypt script with exactly
+# the web app's identity, registry, secrets and environment, so they hold the
+# same credential keyring the web app holds after the same apply. One job per
+# mode rather than one job started with an `--args` override: a start-time
+# template override replaces the container definition, and an operator who
+# forgets to restate the environment would run the script without the keyring.
+# The dry run changes nothing; `--apply` rewrites stale ciphertext under the
+# current key. Neither has a schedule and neither runs on deploy. See the
+# README credential-key rotation runbook for when to start each.
+resource "azurerm_container_app_job" "credential_reencrypt" {
+  for_each = local.credential_reencrypt_jobs
+
+  name                         = each.value.name
+  location                     = var.location
+  resource_group_name          = var.resource_group_name
+  container_app_environment_id = azurerm_container_app_environment.this.id
+  replica_timeout_in_seconds   = var.credential_reencrypt_replica_timeout_seconds
+  # A failed re-encrypt is read and rerun by a person, not retried blind.
+  replica_retry_limit = 0
+  tags                = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(each.value.name) <= 32
+      error_message = "Generated Container Apps job name ${each.value.name} exceeds 32 characters."
+    }
+  }
+
+  manual_trigger_config {
+    parallelism              = 1
+    replica_completion_count = 1
+  }
+
+  identity {
+    type         = local.identity_type
+    identity_ids = local.uai_ids
+  }
+
+  registry {
+    server               = var.container_registry_server
+    username             = local.use_registry_credentials ? var.container_registry_username : null
+    password_secret_name = local.use_registry_credentials ? "container-registry-password" : null
+    identity             = local.use_registry_credentials ? null : "system"
+  }
+
+  dynamic "secret" {
+    for_each = local.use_registry_credentials ? [{ name = "container-registry-password" }] : []
+    content {
+      name  = secret.value.name
+      value = var.container_registry_password
+    }
+  }
+
+  dynamic "secret" {
+    for_each = [for name in nonsensitive(keys(var.container_app_secrets)) : { name = name }]
+    content {
+      name  = secret.value.name
+      value = var.container_app_secrets[secret.value.name]
+    }
+  }
+
+  dynamic "secret" {
+    for_each = local.kv_secrets_list
+    content {
+      name                = secret.value.name
+      key_vault_secret_id = secret.value.uri
+      identity            = var.key_vault_reference_identity_id
+    }
+  }
+
+  template {
+    container {
+      name    = "cna-credential-reencrypt"
+      image   = var.web_image
+      cpu     = 0.5
+      memory  = "1Gi"
+      command = var.credential_reencrypt_command
+      args    = each.value.args
+
+      dynamic "env" {
+        for_each = local.web_plain_env_vars
+        content {
+          name  = env.value.name
+          value = env.value.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.web_secret_env_vars
+        content {
+          name        = env.value.name
+          secret_name = env.value.secret_name
+        }
+      }
     }
   }
 }

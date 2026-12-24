@@ -6,6 +6,8 @@ export ENVIRONMENT=dev DEFAULT_BRANCH=trunk GITHUB_REF=refs/heads/trunk
 export ARM_CLIENT_ID=11111111-1111-4111-8111-111111111111
 export ARM_TENANT_ID=22222222-2222-4222-8222-222222222222
 export ARM_SUBSCRIPTION_ID=33333333-3333-4333-8333-333333333333
+export CNA_AZURE_SUBSCRIPTION_ID_DEV=33333333-3333-4333-8333-333333333333
+export CNA_AZURE_SUBSCRIPTION_ID_PROD=55555555-5555-4555-8555-555555555555
 export TFSTATE_RESOURCE_GROUP=rg-cna-dev-weu-tfstate TFSTATE_STORAGE_ACCOUNT=clientstate1234 TFSTATE_CONTAINER=tfstate
 export AZURE_REGION_SHORT=weu AZURE_LOCATION=westeurope
 export DOCKERHUB_NAMESPACE=upstream DOCKERHUB_TOKEN=synthetic-test-only
@@ -46,6 +48,23 @@ expect_failure "placeholder domain" env CNA_NEXTAUTH_URL=https://cna.example.com
 expect_failure "cross-environment backend" env TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" deploy
 expect_failure "plaintext break glass" env LOCAL_ADMIN_PASSWORD=not-a-hash bash "$GUARD" deploy
 expect_failure "bad encryption key" env CNA_CREDENTIAL_ENCRYPTION_KEY=invalid bash "$GUARD" deploy
+# Optional retired keys (issue #140): blank is none; every entry is a distinct
+# 32-byte base64 key that is not the current one.
+previous_key_a="$(printf '%032d' 1 | base64 | tr -d '\r\n')"
+previous_key_b="$(printf '%032d' 2 | base64 | tr -d '\r\n')"
+env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS= bash "$GUARD" deploy
+env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" bash "$GUARD" deploy
+env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$previous_key_b" bash "$GUARD" deploy
+expect_failure "malformed previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS=invalid bash "$GUARD" deploy
+expect_failure "noncanonical previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="${previous_key_a:0:42}F=" bash "$GUARD" deploy
+expect_failure "short previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$(printf '%016d' 1 | base64 | tr -d '\r\n')" bash "$GUARD" deploy
+expect_failure "duplicate previous key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$previous_key_a" bash "$GUARD" deploy
+expect_failure "previous keys hold the current key" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,$CNA_CREDENTIAL_ENCRYPTION_KEY" bash "$GUARD" deploy
+expect_failure "empty previous key entry" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a,,$previous_key_b" bash "$GUARD" deploy
+expect_failure "trailing previous key separator" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a," bash "$GUARD" deploy
+expect_failure "spaced previous keys" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a, $previous_key_b" bash "$GUARD" deploy
+expect_failure "multi-line previous keys" env CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a
+$previous_key_b" bash "$GUARD" deploy
 # Issue #147 (AWS #183): runtime-secret placeholders, floors and shapes.
 # Values sit in neutral names first so detect-secrets' keyword scan does not
 # take the synthetic fixtures for real credentials.
@@ -94,7 +113,10 @@ expect_failure "half-pinned model" env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandar
 expect_failure "invalid firewall tier" env AZURE_FIREWALL_SKU_TIER=Basic bash "$GUARD" deploy
 env FOUNDRY_LOCATION=swedencentral FOUNDRY_ALLOW_CROSS_REGION=true bash "$GUARD" deploy
 expect_failure "prod feature branch" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate GITHUB_REF=refs/heads/feature bash "$GUARD" refresh
-env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
+env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate ARM_SUBSCRIPTION_ID=55555555-5555-4555-8555-555555555555 bash "$GUARD" teardown
+expect_failure "prod run in the dev subscription" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
+expect_failure "dev and prod share a subscription" env CNA_AZURE_SUBSCRIPTION_ID_PROD=33333333-3333-4333-8333-333333333333 bash "$GUARD" deploy
+expect_failure "unregistered prod subscription" env -u CNA_AZURE_SUBSCRIPTION_ID_PROD bash "$GUARD" refresh
 expect_failure "empty BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='[]' bash "$GUARD" deploy
 expect_failure "missing BYO approval" env -u CNA_BYO_AI_PROVIDERS AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai bash "$GUARD" deploy
 expect_failure "placeholder BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='<CLIENT_APPROVED_PROVIDERS>' bash "$GUARD" deploy
@@ -145,6 +167,11 @@ env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"
     FOUNDRY_LOCATION= FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" deploy
 AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_byo_ai_providers=["openai"]' "$ENV_FILE"
+CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
+if grep -Fq "$previous_key_a" "$ENV_FILE"; then
+  echo "FAIL: a retired credential key was persisted in the Terraform environment export" >&2
+  exit 1
+fi
 if grep -Fq 'synthetic-test-only' "$ENV_FILE"; then
   echo "FAIL: a runtime secret was persisted in the Terraform environment export" >&2
   exit 1

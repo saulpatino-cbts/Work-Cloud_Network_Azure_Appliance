@@ -43,6 +43,8 @@ jobs:
           ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
           TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
           TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
           TFSTATE_CONTAINER: ${{ vars.TFSTATE_CONTAINER }}
@@ -272,6 +274,8 @@ jobs:
           TF_VAR_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}

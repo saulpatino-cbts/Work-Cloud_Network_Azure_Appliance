@@ -191,5 +191,38 @@ class WorkloadRootParityTests(unittest.TestCase):
         self.assertEqual(pinned, [], "a Foundry account name suffix is pinned in: %s" % pinned)
 
 
+    def test_byo_ai_providers_reach_the_images_in_configured_order(self):
+        """AZURE #29 / AWS #52: CNA_BYO_AI_PROVIDERS is never sorted.
+
+        The core reads the array order as the tie-break between providers, and
+        the AWS appliance preserves it. A `sort()` here, or a `set(string)`
+        variable (which Terraform orders for you), silently reorders the
+        client's preference.
+        """
+        for main in workload_mains():
+            root = main.parent
+            with self.subTest(root=str(root)):
+                self.assertRegex(
+                    "\n".join(code_lines(root / "locals.tf")),
+                    r"\bCNA_BYO_AI_PROVIDERS\s*=\s*jsonencode\(\s*var\.byo_ai_providers\s*\)",
+                    "%s must pass jsonencode(var.byo_ai_providers) unchanged" % root,
+                )
+                sorted_uses = [
+                    str(path)
+                    for path in terraform_files(root)
+                    if re.search(r"\bsort\s*\([^)]*byo_ai_providers", "\n".join(code_lines(path)))
+                ]
+                self.assertEqual(sorted_uses, [], "byo_ai_providers is sorted in: %s" % sorted_uses)
+                body = block_body(
+                    code_lines(root / "variables.tf"), r'^\s*variable\s+"byo_ai_providers"\s*\{'
+                )
+                self.assertIsNotNone(body, "%s declares no byo_ai_providers variable" % root)
+                self.assertRegex(
+                    "\n".join(body),
+                    r"(?m)^\s*type\s*=\s*list\(string\)\s*$",
+                    "%s: byo_ai_providers must stay list(string); a set loses the order" % root,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

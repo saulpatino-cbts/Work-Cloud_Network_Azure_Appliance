@@ -63,6 +63,8 @@ env:
   ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
   ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+  CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
   DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
   TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
@@ -297,6 +299,18 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -312,7 +326,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi
@@ -416,6 +434,18 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -486,7 +516,6 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        if: inputs.purge_soft_deleted_ai_accounts == 'purge-only'
         with:
           persist-credentials: false
 
@@ -512,6 +541,18 @@ jobs:
           path: ${{ runner.temp }}/reviewed-ai-purge
           github-token: ${{ github.token }}
           run-id: ${{ inputs.purge_preview_run_id }}
+
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
 
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
         with:
@@ -583,6 +624,20 @@ jobs:
     # Missing rights must fail rather than switch to an ungated identity.
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -598,7 +653,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi

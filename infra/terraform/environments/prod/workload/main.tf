@@ -33,6 +33,17 @@ data "azurerm_log_analytics_workspace" "platform" {
   resource_group_name = data.azurerm_resource_group.this.name
 }
 
+# Preserve the rollout ID and original vault versions through deletion and
+# any cleanup retry. Clearing the switch in a separate deployment resets it.
+resource "terraform_data" "credential_keyring_detached_rollout" {
+  count = var.credential_keyring_previous_detached ? 1 : 0
+  input = local.credential_keyring_version
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 module "storage" {
   source              = "../../../modules/storage"
   resource_group_name = data.azurerm_resource_group.this.name
@@ -132,6 +143,7 @@ module "compute" {
     },
     local.azure_ai_env_vars,
     local.ai_mode_env_vars,
+    local.ai_saas ? {} : local.credential_keyring_env_vars,
   )
 
   # CNA_API_INTERNAL_URL below is spelled `http://` on purpose. That is the scheme cna-web
@@ -160,6 +172,7 @@ module "compute" {
     local.azure_ai_env_vars,
     local.ai_mode_env_vars,
     local.image_update_env_vars,
+    local.credential_keyring_env_vars,
   )
 
   # ── Secret-backed env vars (reference Container App secrets by name) ─────────
@@ -167,12 +180,12 @@ module "compute" {
   # bootstrapped for this environment (var.local_admin_password != null).
   web_secret_env_vars = merge(
     {
-      DATABASE_URL              = "database-url"
-      AUTH_SECRET               = "nextauth-secret" # Auth.js v5 canonical name (was NEXTAUTH_SECRET)
-      AZURE_AD_CLIENT_SECRET    = "entra-client-secret"
-      CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key"
-      CNA_API_TOKEN             = "api-token" # bearer token cna-web sends to cna-api
+      DATABASE_URL           = "database-url"
+      AUTH_SECRET            = "nextauth-secret" # Auth.js v5 canonical name (was NEXTAUTH_SECRET)
+      AZURE_AD_CLIENT_SECRET = "entra-client-secret"
+      CNA_API_TOKEN          = "api-token" # bearer token cna-web sends to cna-api
     },
+    local.credential_keyring_secret_env_vars,
     nonsensitive(var.local_admin_password != null) ? { LOCAL_ADMIN_PASSWORD = "local-admin-password" } : {},
     # Same Container App secret the registry block pulls with (compute module).
     local.use_registry_credentials ? { CNA_IMAGE_REGISTRY_TOKEN = "container-registry-password" } : {},
@@ -180,7 +193,8 @@ module "compute" {
 
   # cna-api needs DATABASE_URL to read/write discovery jobs and findings. In
   # byo-api mode it also decrypts the admin-entered AI keys from AppSetting, so
-  # it needs the same encryption key the web tier uses (secret already exists).
+  # it needs the same credential keyring the web tier uses: the current key and,
+  # when configured, the retired decrypt-only keys (issue #140).
   api_secret_env_vars = merge(
     {
       DATABASE_URL = "database-url"
@@ -188,25 +202,28 @@ module "compute" {
       # /ready (SEC-001/ARCH-002). cna-web presents the same token.
       CNA_API_TOKEN = "api-token"
     },
-    local.ai_saas ? {} : { CREDENTIAL_ENCRYPTION_KEY = "credential-encryption-key" },
+    local.ai_saas ? {} : local.credential_keyring_secret_env_vars,
   )
 
   # ── Key Vault secret references ──────────────────────────────────────────────
+  # The credential keyring (local.credential_keyring_kv_secrets) is pinned to
+  # versions instead; see locals.tf. Everything else:
   # Versionless URIs — Azure auto-refreshes the injected value within 30 minutes
   # when a new KV secret version is created (rotation, credential change, etc.).
   # The user-assigned managed identity (key_vault_reference_identity_id) must have
   # Key Vault Secrets User on the vault; Key Vault Secrets Officer covers this.
   container_app_kv_secrets = merge(
     {
-      "database-url"              = "${module.identity.key_vault_uri}secrets/cna-database-url"
-      "nextauth-secret"           = "${module.identity.key_vault_uri}secrets/cna-nextauth-secret"
-      "entra-client-secret"       = "${module.identity.key_vault_uri}secrets/cna-entra-client-secret"
-      "credential-encryption-key" = "${module.identity.key_vault_uri}secrets/cna-credential-encryption-key"
-      "api-token"                 = "${module.identity.key_vault_uri}secrets/cna-api-token"
+      "database-url"        = "${module.identity.key_vault_uri}secrets/cna-database-url"
+      "nextauth-secret"     = "${module.identity.key_vault_uri}secrets/cna-nextauth-secret"
+      "entra-client-secret" = "${module.identity.key_vault_uri}secrets/cna-entra-client-secret"
+      "api-token"           = "${module.identity.key_vault_uri}secrets/cna-api-token"
     },
+    local.credential_keyring_kv_secrets,
     nonsensitive(var.local_admin_password != null) ? { "local-admin-password" = "${module.identity.key_vault_uri}secrets/cna-local-admin-password" } : {}
   )
   key_vault_reference_identity_id = module.identity.managed_identity_id
+  api_excluded_kv_secret_names    = local.api_excluded_kv_secret_names
 
   # depends_on ensures KV secrets (created by module.runtime) exist before
   # Container Apps reference them. Without this, a fresh deploy would race.
@@ -285,9 +302,11 @@ module "runtime" {
   nextauth_secret               = var.nextauth_secret
   entra_client_secret           = var.entra_client_secret
   credential_encryption_key     = var.credential_encryption_key
-  api_token                     = random_password.api_token.result
-  local_admin_password          = var.local_admin_password
-  secret_expiration_date        = var.secret_expiration_date
+  # Already validated by the variable; passed through, never transformed.
+  credential_encryption_keys_previous = var.credential_encryption_keys_previous
+  api_token                           = random_password.api_token.result
+  local_admin_password                = var.local_admin_password
+  secret_expiration_date              = var.secret_expiration_date
 }
 
 # ─── Container App RBAC ───────────────────────────────────────────────────────

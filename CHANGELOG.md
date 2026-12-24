@@ -20,7 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `listKeys`, account write for the Shared Key cutover),
   `CNA Terraform State Operator (Entra ID)` (read only, assigned once Shared
   Key is disabled) and, on the container, `CNA Terraform State Data Operator`
-  (blob read, write, delete) in place of Storage Blob Data Contributor. None
+  (blob read, write, delete) in place of Storage Blob Data Contributor. Role
+  definitions are subscription-scoped; the installer reuses a base role name
+  only when its assignable scope is exactly the selected subscription and
+  otherwise uses a lowercase subscription-ID suffix. Cleanup checks the base
+  and selected-subscription names but removes only this identity's assignments
+  at exact state-account/container scopes. None
   can delete the account or container, change versioning or soft-delete,
   write a lifecycle policy, or delete blob versions. The bootstrap reads
   `allowSharedKeyAccess` to pick the account role, assigns before it removes,
@@ -32,10 +37,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Re-run the bootstrap per environment, and again after the Shared Key
   cutover. Until both, the Shared Key role's `listKeys` (the key can switch
   blob soft-delete off through the data plane and delete versions) and
-  account write remain; `000` warns "step 5 pending" if the Shared Key role
-  outlives the cutover. A #41 wildcard definition is narrowed in place.
+  account write remain; `000` checks both role-name forms before cutover and
+  warns after cutover if the Shared Key role or Storage Account Contributor
+  remains. Failed role-definition lookup is an incomplete check, not a clean
+  result. A #41 wildcard definition is narrowed in place when its assignable
+  scope is exactly the selected subscription.
   `000`'s protection check now fails on an unreadable account instead of
-  reporting it unprotected. Azure-only; the AWS appliance is notified, not mirrored.
+  reporting it unprotected. A missing container that the environment identity
+  cannot create now reports that a state-backend owner must provision it before
+  rerunning `000`. Azure-only.
+- **Existing configured backends are validated before reuse.** The installer
+  now rejects incomplete repository or environment backend settings, confirms
+  the selected subscription contains the configured storage account and
+  container, and refuses to suffix or recreate an unverifiable backend (the
+  error names the remedy: dispatch `000` with those values when the backend was
+  never created or was torn down, or delete the variables and re-run).
+  `Separate` never replaces a backend an environment already has. With
+  `-SkipAzureSetup` nothing is checked in Azure and configured backends are
+  kept; `Adopt` is refused there.
+- **The destructive-plan guard validates Terraform plan shape and version.**
+  Only format `1.2` with a `planned_values.root_module` object is accepted;
+  unsupported or malformed documents fail closed.
+- **Subscription ID comparisons accept GUID letter-case differences** in the
+  target-subscription checks.
+- **Subscription-name checks follow environment credentials.** The installer
+  sets the selected environment's name and disables the ambiguous repository
+  fallback; repository-only preflight still checks the subscription ID.
+- **Installer custom roles are subscription-qualified.** New role definitions
+  have distinct names per subscription; existing role assignments are retained.
+- **`000` verifies subscription isolation in each cutover job.** The peer proof
+  and cutover now validate their own environment's subscription secret against
+  the distinct dev/prod registry before signing in; a non-sharing peer still
+  clears without a login or peer subscription secret.
+- **The approval-gate golden vectors are checked as a shared file
+  ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
+  mirroring [AWS #203](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/203)).**
+  `scripts/ci/plan_fingerprint_vectors.json` is now the fourteenth entry in
+  `sibling_shared_files.py`. Both appliances retain the same first twenty
+  vectors and add cases that catch ignoring deposed-object ordering and
+  checking only the first folded name for a sentinel collision. The vector
+  tests compare digests without their presentation dashes. The fingerprint
+  algorithm and workflow steps are unchanged.
 - **The deploy identity can no longer delete the shared Terraform state
   account
   ([#41](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/41)).**
@@ -53,15 +95,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (README "Terraform state
   backend"). Re-run the bootstrap per environment to apply it. Azure-only: no
   sibling mirror.
-- **The approval-gate golden vectors are checked as a shared file
-  ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
-  mirroring [AWS #203](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/203)).**
-  `scripts/ci/plan_fingerprint_vectors.json` is now the fourteenth entry in
-  `sibling_shared_files.py`. Both appliances retain the same first twenty
-  vectors and add cases that catch ignoring deposed-object ordering and
-  checking only the first folded name for a sentinel collision. The vector
-  tests compare digests without their presentation dashes. The fingerprint
-  algorithm and workflow steps are unchanged.
 - **`330` keeps soft-deleted AI accounts recoverable unless a purge is chosen,
   and refuses locked resource groups
   ([#37](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/37)).**
@@ -123,6 +156,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - AWS #187's other hardening, running the check in both `210` modes, was
     already in place here: neither the token step nor the check step has an
     `if:`.
+- **Credential encryption key rotation
+  ([#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/140),
+  CORE #165, mirror
+  [AWS #181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
+  New optional GitHub secret `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (retired,
+  decrypt-only keys) flows through `TF_VAR_credential_encryption_keys_previous`
+  in `210`, `350` and `360` into a Key Vault secret. That secret exists only when
+  the list is non-empty. It is mapped as `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to
+  web always and to api in `byo-api`, the same containers that get
+  `CREDENTIAL_ENCRYPTION_KEY`. Both keyring secrets are now referenced by Key
+  Vault version, with a `CNA_CREDENTIAL_KEYRING_VERSION` env var, so one apply
+  moves web and api to a new keyring together. The first deploy restarts both
+  apps once for that change.
+  - The workload variable, `validate_client_config.sh` and a runtime-module
+    precondition reject malformed, duplicate or current-key entries.
+  - Terraform now manages the value and expiry of both keyring Key Vault secrets
+    (no `ignore_changes`), so key changes go only through the GitHub secrets and
+    `210`. Plan-time guards refuse to overwrite a live key that is not retired
+    and a change of the current key alone. A postcondition proves the vault's
+    current key equals `CNA_CREDENTIAL_ENCRYPTION_KEY`. The api app in `saas` no
+    longer gets the previous-keys Container App secret.
+  - Every new version of either secret carries the run's pinned
+    `secret_expiration_date`: a key change (both secrets) and any edit of the
+    previous keys alone (adding or dropping a retired key). Otherwise the
+    current key keeps its live expiry, read from the vault's ARM metadata
+    (`azapi_resource_list`, no values; a key that exists without an expiry is
+    not treated as absent), and the previous keys keep the date Terraform
+    recorded when it last wrote them (`terraform_data`, replaced on each change
+    of the list's fingerprint). So environments of any age can rotate and no
+    metadata-only update is planned. The earlier
+    7-day expiry precondition and its `plantimestamp()` are gone; Terraform
+    reads no clock.
+  - New `scripts/ci/refuse_credential_keyring_plan.py` runs in `210` after each
+    workload destructive-plan refusal (**workflow change; AWS #181 to mirror**).
+    It refuses a plan that replaces the vault's current key without keeping it
+    as a retired key, which covers the first deploy on an existing environment
+    and emptying the previous keys while changing the current key. It also
+    refuses to retire a previous key unless the environment variable
+    `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` equals the keyring
+    version being replaced; Key Vault versions are per vault, so one
+    environment's confirmation cannot retire another's key. A plan that records
+    a keyring secret without a readable value is refused (fail closed). Tested by
+    `scripts/ci/test_refuse_credential_keyring_plan.py`, wired into `300`.
+  - The runbook requires both keyring secrets to be environment-scoped (`dev`;
+    `hub` for prod) during a rotation, because repository secrets are shared by
+    dev and prod.
+  - New manual-trigger Container Apps jobs `<prefix>-reenc-dry` and
+    `<prefix>-reenc-apply` run the web image's
+    `credential-tools/scripts/reencrypt-credentials.mjs` with the web app's
+    environment and secrets.
+  - README adds the rotation runbook.
+  - Covered by `tests/credential_keyring.tftest.hcl` in both workload roots,
+    now run by `300`'s `terraform test`, and by
+    `scripts/ci/test_credential_keyring_wiring.py`.
 - **Upgrade note for keyless AWS discovery
   ([#146](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/146),
   from [CORE #193](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/193);
@@ -182,6 +269,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first. `CNA_NEXTAUTH_SECRET` may be rotated, but doing so signs every user
   out. `CNA_POSTGRES_ADMIN_PASSWORD` may be rotated, but the new password must
   also be applied to the flexible server itself.
+- **AWS parity audit, four fixes
+  ([#29](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/29),
+  from [AWS #52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)).**
+  (1) `CNA_BYO_AI_PROVIDERS` is passed in the configured order instead of
+  `sort()`ed: the core reads the order as the tie-break, and AWS preserves it;
+  `byo_ai_providers` is now a `list(string)` validated as distinct in both
+  workload roots. (2) New `scripts/ci/assert_distinct_azure_subscriptions.sh`,
+  called by `validate_client_config.sh`, refuses a run unless the new
+  repository variables `CNA_AZURE_SUBSCRIPTION_ID_DEV` and
+  `CNA_AZURE_SUBSCRIPTION_ID_PROD` are set, differ, and the target matches its
+  environment's entry (AWS R-016). `Initialize-CnaGitHubSecrets.ps1` now
+  writes the target environment's entry (default: the subscription it just
+  used), asks for the other when missing, and refuses an environment-scoped
+  copy of either. **Rollout: before merging or upgrading, set both repository
+  variables** (never per environment); every mutating and drift workflow fails
+  closed until then. A dev-only client must still register the distinct
+  subscription it intends for prod.
+  (3) Every "Verify target subscription" step (`000`, `210`, `330`) now fails
+  when `AZURE_SUBSCRIPTION_ID` is empty or `none` instead of skipping the check.
+  (4) `refuse_destructive_plan.py` refuses an input that is not a plan document
+  (`{}`, `[]`, `null`, or the state `terraform show -json` prints without the
+  plan file) instead of passing it unexamined; its docstring records why the
+  AWS teardown-path protection has no counterpart here.
+  (5) The installer writes `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`
+  and `TFSTATE_CONTAINER` to the environment it installs (`dev`, or `prod` and
+  `hub`); every job that reads them runs under one of those. An existing
+  repository copy is kept, never overwritten. It is adopted for an environment
+  without values of its own only when it names that environment's own derived
+  resource group. **Upgrade impact:** any other repository backend (the shared
+  account a pre-#29 dev-then-prod install used, with prod's state under
+  `prod.*` keys, or a custom resource group) makes the installer refuse until
+  the operator passes `-ExistingTfstateBackend Adopt` (keep using it; allowed
+  only when the account is in the subscription being installed, which is
+  checked, so prod in its own subscription cannot adopt a dev-subscription
+  backend) or `Separate` (create this environment's own
+  backend, which starts empty — migrate into it with
+  `terraform init -migrate-state` after that run, or the next `210` plan recreates the
+  estate). Silently falling back to the defaults would have done exactly that.
+  Both checks run before the GitHub App, Entra secret or any role assignment
+  is created, so a refused run leaves no orphaned credentials, and an adopted
+  account keeps its exact name rather than being renamed as "taken".
+  Install prod before running a dev Shared Key cutover: until prod has its own
+  backend, `hub` resolves dev's repository copy, the peer proof treats it as
+  sharing the account, and the guard refuses (fail closed, nothing changed).
+  The `GitHub environment listing` parser also re-wraps a single page, which
+  Windows PowerShell 5.1 unrolled and then failed on at startup.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror
