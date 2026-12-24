@@ -113,6 +113,8 @@ REQUIRED_GUARDS = (
     "test_validate_client_config.sh",
     "test_assert_distinct_azure_subscriptions.sh",
     "test_runner_firewall_window.sh",
+    "test_credential_keyring_wiring.py",
+    "test_refuse_credential_keyring_plan.py",
     "test_bootstrap_preflight.sh",
 )
 

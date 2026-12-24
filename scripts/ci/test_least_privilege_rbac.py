@@ -859,6 +859,37 @@ if (-not $refused) { throw 'A custom backend resource group was accepted without
 """,
         )
 
+    def test_bootstrap_region_matches_repository_and_both_production_scopes(self):
+        self.assert_powershell_passes(
+            ["Confirm-BootstrapRegionShort"],
+            r"""
+$repository = @{ AZURE_REGION_SHORT = 'eus' }
+$environments = [ordered]@{ prod = @{}; hub = @{ AZURE_REGION_SHORT = 'eus' } }
+Confirm-BootstrapRegionShort -RegionShort eus -RepositoryValues $repository -EnvironmentVariableSets $environments
+Confirm-BootstrapRegionShort -RegionShort weu -RepositoryValues @{} -EnvironmentVariableSets @{}
+
+$refused = $false
+try {
+    Confirm-BootstrapRegionShort -RegionShort weu -RepositoryValues $repository -EnvironmentVariableSets @{}
+} catch {
+    $refused = $_.Exception.Message -match "repository's AZURE_REGION_SHORT"
+}
+if (-not $refused) { throw 'A new backend could conflict with the retained repository region.' }
+
+foreach ($scope in 'prod', 'hub') {
+    $mismatch = @{ prod = @{}; hub = @{} }
+    $mismatch[$scope]['AZURE_REGION_SHORT'] = 'weu'
+    $refused = $false
+    try {
+        Confirm-BootstrapRegionShort -RegionShort eus -RepositoryValues $repository -EnvironmentVariableSets $mismatch
+    } catch {
+        $refused = $_.Exception.Message -match "GitHub environment '$scope'"
+    }
+    if (-not $refused) { throw "A conflicting region override in $scope was accepted." }
+}
+""",
+        )
+
     def test_production_backend_writes_roll_back_a_partial_sync(self):
         self.assert_powershell_passes(
             ["Get-TfstateVariableNames", "Set-SynchronizedTfstateEnvironmentVariables"],
@@ -1004,6 +1035,7 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
         # orphaned credentials behind (#153 review N1/N2).
         source = BOOTSTRAP.read_text(encoding="utf-8")
         early = source.index("$tfstateBackendSource = Get-TfstateBackendSource `")
+        region_contract = source.index("Confirm-BootstrapRegionShort `")
         contract = source.index("Confirm-TfstateResourceGroupContract `", early)
         verify_backend = source.index('if ($tfstateBackendSource -in @("environment", "repository", "adopted"))')
         adopt = source.index("if ($tfstateBackendSource -eq \"adopted\") {")
@@ -1011,6 +1043,9 @@ if (-not $refused) { throw 'A failed container lookup was accepted.' }
         workload_group = source.index('Write-Step "Ensuring workload resource group"')
         region = source.index('Write-Step "Choosing your Azure region"')
         self.assertLess(region, early, "the default backend name needs the region short code")
+        self.assertLess(region, region_contract)
+        self.assertLess(region_contract, early, "both Adopt and Separate require a compatible region")
+        self.assertLess(contract, source.index("Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName"))
         self.assertLess(early, app)
         self.assertLess(contract, app, "unsupported resource groups must stop before any provisioned resources")
         self.assertLess(verify_backend, app)
@@ -1378,9 +1413,47 @@ class StateAccountRoleTests(unittest.TestCase):
         self.assertEqual(
             self.table("CnaStateOperatorNotActions"),
             self.REQUIRED_NOT_ACTIONS,
-            "Dev and prod share the state account; the steady-state identity must not be able "
+            "On a legacy shared backend, the steady-state identity must not be able "
             "to delete it or its containers (Azure #41).",
         )
+
+    def test_state_role_reuses_legacy_only_in_its_own_subscription(self):
+        result = run_bootstrap_powershell_functions(
+            ["Get-CnaStateOperatorRoleName"],
+            r"""
+$dev = '11111111-1111-4111-8111-111111111111'
+$prod = '2AAAAAAA-2222-4222-8222-222222222222'
+$legacyName = 'CNA Terraform State Operator'
+$script:LookupFails = $false
+function az {
+    $subscription = $args[8]
+    $expected = @('role', 'definition', 'list', '--name', $legacyName, '--scope', "/subscriptions/$subscription",
+                  '--subscription', $subscription, '--query', '[0].assignableScopes', '-o', 'tsv')
+    if (($args -join '|') -cne ($expected -join '|')) {
+        throw 'Expected a scope-bound lookup of the legacy role.'
+    }
+    $global:LASTEXITCODE = if ($script:LookupFails) { 1 } else { 0 }
+    # A visible role can still be unassignable in the selected subscription.
+    if (-not $script:LookupFails) { "/subscriptions/$dev" }
+}
+if ((Get-CnaStateOperatorRoleName -SubscriptionId $dev) -ne $legacyName) {
+    throw 'An installed legacy definition was not reused.'
+}
+$newName = "$legacyName $($prod.ToLowerInvariant())"
+if ((Get-CnaStateOperatorRoleName -SubscriptionId $prod) -cne $newName) {
+    throw 'Another subscription needs its own normalized role name.'
+}
+$script:LookupFails = $true
+$refused = $false
+try { Get-CnaStateOperatorRoleName -SubscriptionId $prod } catch {
+    $refused = $_.Exception.Message -match "Failed to look up"
+}
+if (-not $refused) { throw 'Failed role lookup was treated as absence.' }
+""",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("$stateRoleName = Get-CnaStateOperatorRoleName -SubscriptionId $SubscriptionId", self.text)
+        self.assertIn("[?roleDefinitionName=='$stateRoleName'] | length(@)", self.text)
 
     def test_the_helper_writes_and_enforces_not_actions(self):
         self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
@@ -1425,7 +1498,7 @@ class StateAccountRoleTests(unittest.TestCase):
             assigned,
             [],
             "Storage Account Contributor carries storageAccounts/delete; assign "
-            "$script:CnaStateOperatorRoleName instead (Azure #41).",
+            "the subscription's state-operator role instead (Azure #41).",
         )
         create = self.text.find("--role $stateRoleName")
         remove = self.text.find(

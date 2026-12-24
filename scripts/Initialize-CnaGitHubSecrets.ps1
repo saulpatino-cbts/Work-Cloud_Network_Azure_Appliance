@@ -1303,6 +1303,26 @@ function Get-TfstateEnvironmentNames {
     return @($EnvironmentName)
 }
 
+function Confirm-BootstrapRegionShort {
+    param(
+        [string]$RegionShort,
+        [System.Collections.IDictionary]$RepositoryValues,
+        [System.Collections.IDictionary]$EnvironmentVariableSets
+    )
+
+    # Environment-free jobs still use the repository region code. Do not
+    # change it or provision a backend that those jobs would refuse.
+    $repositoryRegionShort = ([string]$RepositoryValues["AZURE_REGION_SHORT"]).Trim()
+    if ($repositoryRegionShort -and $repositoryRegionShort -cne $RegionShort) {
+        throw "The selected -BootstrapRegionShort does not match the repository's AZURE_REGION_SHORT. Re-run with the configured code; changing it for an existing installation requires a separate migration."
+    }
+    foreach ($entry in $EnvironmentVariableSets.GetEnumerator()) {
+        if ($entry.Value.Contains("AZURE_REGION_SHORT") -and [string]$entry.Value["AZURE_REGION_SHORT"] -cne $RegionShort) {
+            throw "The selected -BootstrapRegionShort does not match AZURE_REGION_SHORT in GitHub environment '$($entry.Key)'. Reconcile the environment's region and backend before re-running."
+        }
+    }
+}
+
 function Confirm-TfstateResourceGroupContract {
     param(
         [string]$EnvironmentName,
@@ -2026,7 +2046,6 @@ function Confirm-ResourceGroup {
 # (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-account-contributor,
 # checked 2026-12-21); NotActions remove deleting the account and its blob
 # containers. scripts/ci/test_least_privilege_rbac.py pins both lists.
-$script:CnaStateOperatorRoleName = "CNA Terraform State Operator"
 $script:CnaStateOperatorActions = @(
     "Microsoft.Authorization/*/read",
     "Microsoft.Insights/alertRules/*",
@@ -2042,6 +2061,19 @@ $script:CnaStateOperatorNotActions = @(
     "Microsoft.Storage/storageAccounts/delete",
     "Microsoft.Storage/storageAccounts/blobServices/containers/delete"
 )
+
+function Get-CnaStateOperatorRoleName {
+    param([string]$SubscriptionId)
+
+    $legacyRoleName = "CNA Terraform State Operator"
+    $scope = "/subscriptions/$SubscriptionId"
+    # Reuse the original definition only in its own subscription. The caller
+    # still checks its permissions and scopes before assigning it.
+    $legacyScopes = & az role definition list --name $legacyRoleName --scope $scope --subscription $SubscriptionId --query "[0].assignableScopes" -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "Failed to look up the existing Terraform state operator role in the target subscription." }
+    if (@($legacyScopes) -contains $scope) { return $legacyRoleName }
+    return "$legacyRoleName $($SubscriptionId.ToLowerInvariant())"
+}
 
 function Confirm-CnaCustomRole {
     # Idempotently creates a custom RBAC role definition for permissions that
@@ -2335,9 +2367,9 @@ function Confirm-TfstateBackendResources {
     # "CNA Terraform State Operator": the built-in Storage Account Contributor
     # (Microsoft.Storage/storageAccounts/*, which includes listKeys for Shared
     # Key mode and the blob-service writes workflow 000 makes) MINUS account
-    # delete and container delete. Dev and prod normally share this account, so
-    # with the built-in role either environment's identity could delete the
-    # other's state account (#41). The container-delete exclusion takes full
+    # delete and container delete. On a legacy shared backend, the built-in
+    # role could let either identity delete both environments' state (#41).
+    # The container-delete exclusion takes full
     # effect only once the Storage Blob Data Contributor below is narrowed too:
     # that built-in role also carries blobServices/containers/delete (tracked
     # in #157). Deleting the backend (330 destroy_tfstate_backend) is
@@ -2350,7 +2382,7 @@ function Confirm-TfstateBackendResources {
     if (-not [string]::IsNullOrWhiteSpace($EnvClientId)) {
         $envObjectId = & az ad sp show --id $EnvClientId --query id --output tsv 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($envObjectId)) {
-            $stateRoleName = $script:CnaStateOperatorRoleName
+            $stateRoleName = Get-CnaStateOperatorRoleName -SubscriptionId $SubscriptionId
             Confirm-CnaCustomRole -Name $stateRoleName `
                 -Description "CNA environment deploy identity on the Terraform state storage account: Storage Account Contributor without storageAccounts/delete or blobServices/containers/delete." `
                 -Actions $script:CnaStateOperatorActions `
@@ -2491,31 +2523,6 @@ foreach ($githubEnvironment in @("dev", "prod", "hub")) {
         }
     }
 }
-$legacyDockerHubSecretName = "DOCKERHUB" + "_USERNAME"
-$hadLegacyDockerHubSecret = $existingSecrets.ContainsKey($legacyDockerHubSecretName)
-Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
-$existingSecrets.Remove($legacyDockerHubSecretName)
-$createdGitHubEnvironments = [System.Collections.Generic.List[string]]::new()
-foreach ($environmentName in @("dev", "prod")) {
-    if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName $environmentName) {
-        $createdGitHubEnvironments.Add($environmentName) | Out-Null
-    }
-}
-
-# 'hub' is the approval gate for the prod apply job in workflow 210. It must
-# require a manual reviewer so prod never deploys unattended. Default the reviewer
-# to the repository owner; override by setting CNA_HUB_REVIEWERS (comma-separated
-# GitHub logins) in the environment before running this script.
-$hubReviewers = if (-not [string]::IsNullOrWhiteSpace($env:CNA_HUB_REVIEWERS)) {
-    @($env:CNA_HUB_REVIEWERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-} else {
-    @(($Repo -split '/')[0])
-}
-if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName "hub" -RequiredReviewers $hubReviewers) {
-    $createdGitHubEnvironments.Add("hub") | Out-Null
-}
-$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
-
 # Region is never assumed for you. If you did not pass -BootstrapLocation /
 # -BootstrapRegionShort, ask now, before any value is used. These feed your
 # resource-group names, the tfstate backend and the GitHub variables below.
@@ -2555,6 +2562,10 @@ foreach ($tfstateEnvironmentName in (Get-TfstateEnvironmentNames -EnvironmentNam
         @{}
     }
 }
+Confirm-BootstrapRegionShort `
+    -RegionShort $BootstrapRegionShort `
+    -RepositoryValues $existingVariables `
+    -EnvironmentVariableSets $selectedEnvironmentVariableSets
 $selectedEnvironmentVariables = Resolve-TfstateEnvironmentValues `
     -EnvironmentName $Environment `
     -VariableSets $selectedEnvironmentVariableSets
@@ -2576,6 +2587,31 @@ Confirm-TfstateResourceGroupContract `
     -RegionShort $BootstrapRegionShort `
     -ResourceGroupName $effectiveTfstateResourceGroup
 Write-Info "Terraform state backend for ${Environment}: $tfstateBackendSource"
+
+$legacyDockerHubSecretName = "DOCKERHUB" + "_USERNAME"
+$hadLegacyDockerHubSecret = $existingSecrets.ContainsKey($legacyDockerHubSecretName)
+Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
+$existingSecrets.Remove($legacyDockerHubSecretName)
+$createdGitHubEnvironments = [System.Collections.Generic.List[string]]::new()
+foreach ($environmentName in @("dev", "prod")) {
+    if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName $environmentName) {
+        $createdGitHubEnvironments.Add($environmentName) | Out-Null
+    }
+}
+
+# 'hub' is the approval gate for the prod apply job in workflow 210. It must
+# require a manual reviewer so prod never deploys unattended. Default the reviewer
+# to the repository owner; override by setting CNA_HUB_REVIEWERS (comma-separated
+# GitHub logins) in the environment before running this script.
+$hubReviewers = if (-not [string]::IsNullOrWhiteSpace($env:CNA_HUB_REVIEWERS)) {
+    @($env:CNA_HUB_REVIEWERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+} else {
+    @(($Repo -split '/')[0])
+}
+if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName "hub" -RequiredReviewers $hubReviewers) {
+    $createdGitHubEnvironments.Add("hub") | Out-Null
+}
+$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
 
 $tenantId = ""
 $resolvedSubscriptionId = ""

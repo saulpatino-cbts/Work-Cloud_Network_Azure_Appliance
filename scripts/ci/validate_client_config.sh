@@ -165,6 +165,23 @@ if [[ "$MODE" == deploy ]]; then
   done
   key_bytes="$(printf '%s' "$CNA_CREDENTIAL_ENCRYPTION_KEY" | base64 -d 2>/dev/null | wc -c)" || fail "CNA_CREDENTIAL_ENCRYPTION_KEY must be base64."
   [[ "$key_bytes" -eq 32 ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEY must decode to 32 bytes."
+  # Optional retired, decrypt-only keys (issue #140). Unset or empty means none.
+  # Same rules the Terraform variable and the app enforce, checked here first so
+  # a bad value fails before any plan: comma-separated, no spaces or empty
+  # entries, each canonical base64 of 32 bytes, no duplicates, never the
+  # current key. Nothing here prints a value.
+  if [[ -n "${CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS:-}" ]]; then
+    [[ "$CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS" != *[[:space:]]* ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must not contain spaces or line breaks."
+    IFS=, read -r -a previous_keys <<< "$CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"
+    [[ "$CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS" != *, ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must not contain an empty entry."
+    declare -A seen_previous=()
+    for previous_key in "${previous_keys[@]}"; do
+      [[ "$previous_key" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS must be comma-separated canonical base64 keys that each decode to 32 bytes, with no spaces or empty entries."
+      [[ -z "${seen_previous[$previous_key]:-}" ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS lists the same key more than once."
+      [[ "$previous_key" != "$CNA_CREDENTIAL_ENCRYPTION_KEY" ]] || fail "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains the current CNA_CREDENTIAL_ENCRYPTION_KEY; it must hold only retired keys."
+      seen_previous[$previous_key]=1
+    done
+  fi
   if [[ -n "${LOCAL_ADMIN_PASSWORD:-}" ]]; then
     [[ "$LOCAL_ADMIN_PASSWORD" =~ ^pbkdf2\$sha256\$210000\$[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=$ ]] || fail "LOCAL_ADMIN_PASSWORD must be the supported PBKDF2 hash, never plaintext."
   fi
