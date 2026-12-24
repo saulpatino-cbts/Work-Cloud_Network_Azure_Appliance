@@ -2209,11 +2209,11 @@ function Confirm-CnaCustomRole {
                     throw "Custom role '$Name' exists without required actions: $($absent -join ', '). Restore it before re-running."
                 }
             }
-            $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{data: length(permissions[0].dataActions), notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
-            if ($LASTEXITCODE -ne 0) { throw "Failed to read the data actions and scopes of custom role '$Name'." }
+            $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{permissions: length(permissions), data: length(permissions[0].dataActions), notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to read the permission blocks, data actions and scopes of custom role '$Name'." }
             $shape = ($existingShape -join "`n") | ConvertFrom-Json
-            if ($shape.data -ne 0 -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
-                throw "Custom role '$Name' exists with data actions or assignable scopes outside its definition. Restore it before re-running."
+            if ($shape.permissions -ne 1 -or $shape.data -ne 0 -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
+                throw "Custom role '$Name' exists with multiple permission blocks, data actions or assignable scopes outside its definition. Restore it before re-running."
             }
         }
         Write-Ok "Custom role exists: $Name"
@@ -2544,7 +2544,11 @@ function Update-CnaSupersededStateOperatorRole {
     if ($assignableScopes.Count -ne 1 -or $assignableScopes[0] -ine $SubscriptionScope) {
         throw "Custom role '$Name' has assignable scopes outside '$SubscriptionScope'; refusing to narrow a role that may affect other subscriptions."
     }
-    $permission = @($definition.permissions)[0]
+    $permissions = @($definition.permissions)
+    if ($permissions.Count -ne 1) {
+        return $false
+    }
+    $permission = $permissions[0]
     $sameSet = {
         param($left, $right)
         $l = @($left | Where-Object { $_ } | Sort-Object -Unique)

@@ -1495,6 +1495,8 @@ if ($candidates.Count -ne 2 -or $candidates[0] -cne $base -or $candidates[1] -cn
         ):
             with self.subTest(message=message):
                 self.assertRegex(self.text, r"\.Count -gt 0\) \{\s*throw \"[^\"]*%s" % re.escape(message))
+        self.assertIn("$permissions.Count -ne 1", self.text)
+        self.assertIn("$shape.permissions -ne 1", self.text)
         self.assertEqual(
             len(re.findall(r"Confirm-CnaCustomRole -Name \$(?:stateRoleName|dataRoleName)\b[^\n]*\n(?:[^\n]*`\n)*[^\n]*-Exact", self.text)),
             2,
@@ -1592,10 +1594,22 @@ function az {
             $name = Get-Flag $a '--name'
             if (-not $S.definitions.ContainsKey($name)) { return }
             $d = $S.definitions[$name]
+            $permissions = @(@{
+                actions = @($d.actions); notActions = @($d.notActions)
+                dataActions = @($d.dataActions); notDataActions = @($d.notDataActions)
+            })
+            if ($d.Keys -contains 'extraPermissions') {
+                foreach ($extra in @($d.extraPermissions)) {
+                    $permissions += ,@{
+                        actions = @($extra.actions); notActions = @($extra.notActions)
+                        dataActions = @($extra.dataActions); notDataActions = @($extra.notDataActions)
+                    }
+                }
+            }
             switch -Regex ($query) {
-                '^\[0\]$' { return (ConvertTo-Json -Depth 6 -Compress -InputObject @{ roleName = $name; permissions = @(@{ actions = @($d.actions); notActions = @($d.notActions); dataActions = @($d.dataActions); notDataActions = @($d.notDataActions) }); assignableScopes = @($d.scopes) }) }
+                '^\[0\]$' { return (ConvertTo-Json -Depth 6 -Compress -InputObject @{ roleName = $name; permissions = $permissions; assignableScopes = @($d.scopes) }) }
                 'roleName' { return $name }
-                '^\[0\]\.\{data:' { return (@{ data = @($d.dataActions).Count; notData = @($d.notDataActions).Count; scopes = (@($d.scopes) -join ',') } | ConvertTo-Json -Compress) }
+                '^\[0\]\.\{permissions:' { return (@{ permissions = $permissions.Count; data = @($d.dataActions).Count; notData = @($d.notDataActions).Count; scopes = (@($d.scopes) -join ',') } | ConvertTo-Json -Compress) }
                 '^\[0\]\.assignableScopes$' { return @($d.scopes) }
                 'notDataActions' { return (@{ notData = @($d.notDataActions).Count; scopes = (@($d.scopes) -join ',') } | ConvertTo-Json -Compress) }
                 'notActions' { return @($d.notActions) }
@@ -1814,6 +1828,40 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
         self.assertEqual(narrowed["notActions"], [])
         env_create = next(i for i, c in enumerate(calls) if "role assignment create" in c and "oid-env" in c)
         self.assertLess(self.index(calls, "role definition update"), env_create)
+
+    def test_a_qualified_superseded_role_with_cross_subscription_scope_is_never_updated(self):
+        broadened = dict(self.SUPERSEDED, scopes=["/subscriptions/sub", "/subscriptions/other"])
+        role_name = "CNA Terraform State Operator sub"
+        out, calls, state = self.run_installer(
+            allowSharedKey="false",
+            assignments=[{"id": "s1", "principal": "oid-env", "role": role_name, "scope": STORAGE_ID}],
+            definitions={role_name: broadened},
+        )
+        self.assertIn("assignable scopes outside", out)
+        self.assertIsNone(self.index(calls, "role definition update"))
+        self.assertFalse(any("role assignment create" in call and "oid-env" in call for call in calls))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertIn((role_name, STORAGE_ID), self.held(state))
+
+    def test_a_superseded_role_with_extra_permission_blocks_is_rejected_before_removal(self):
+        multi_block = dict(
+            self.SUPERSEDED,
+            actions=sorted(StateAccountRoleTests.SHARED_KEY_ACTIONS),
+            notActions=[],
+            extraPermissions=[{
+                "actions": ["Microsoft.Storage/storageAccounts/*"],
+                "notActions": [], "dataActions": [], "notDataActions": [],
+            }],
+        )
+        out, calls, state = self.run_installer(
+            assignments=[{"id": "s1", "principal": "oid-env", "role": "CNA Terraform State Operator", "scope": STORAGE_ID}],
+            definitions={"CNA Terraform State Operator": multi_block},
+        )
+        self.assertIn("multiple permission blocks", out)
+        self.assertIsNone(self.index(calls, "role definition update"))
+        self.assertFalse(any("role assignment create" in call and "oid-env" in call for call in calls))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertIn(("CNA Terraform State Operator", STORAGE_ID), self.held(state))
 
     def test_a_whatif_preview_of_the_pr_158_upgrade_changes_nothing_and_succeeds(self):
         # Re-review N1: the preview must not claim the narrowing happened, nor
