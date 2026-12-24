@@ -402,6 +402,7 @@ repository. Dispatch skips polling but still needs those repository variables.
 | Input | Client value / provisioning rule |
 |---|---|
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (Secrets) | Client-owned nonzero UUIDs, never the all-zero example |
+| `CNA_AZURE_SUBSCRIPTION_ID_DEV`, `CNA_AZURE_SUBSCRIPTION_ID_PROD` (repository Variables) | Required. The dev and prod `AZURE_SUBSCRIPTION_ID` values, registered at repository scope so every job can compare them. They must differ: `scripts/ci/assert_distinct_azure_subscriptions.sh` (called by `validate_client_config.sh` in `000`, `210`, `220`, `320`, `330`, `350`, `360`) refuses to run until both are set, distinct, and the job's own subscription is the one registered for its environment. `100` also checks that both registrations are nonzero, distinct UUIDs. `Initialize-CnaGitHubSecrets.ps1` registers the selected subscription and writes its secret to `dev`, or to `prod` and `hub` for prod; it asks for the other registration if missing. **A dev-only client must still register the distinct subscription it intends for prod** — nothing runs until both exist. Set them as **repository** variables only, never per environment: an environment variable of the same name silently shadows the registry inside that environment's jobs, and the workflow token cannot read environment variables to detect it, so only the installer refuses one. **Upgrading an existing client: set both before merging or pulling this change**, or every workflow above fails at client-config validation |
 | `AZURE_LOCATION`, `AZURE_REGION_SHORT` (Variables) | `<client-region>`, `<short-region-code>`; code is 2-8 lowercase letters/digits |
 | `TFSTATE_RESOURCE_GROUP` (Variable) | `rg-cna-<dev-or-prod>-<short-region-code>-tfstate`; roots currently require the `cna` naming convention |
 | `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` (Variables) | `<globally-unique-client-state-account>`, `<client-state-container>`; no shared example account |
@@ -513,7 +514,8 @@ HTTPS egress rules. No wildcard or arbitrary hostname is accepted. API keys are 
 the app's AI Engine page by an authorized admin, never in Terraform, workflow inputs, repo
 Variables, or this runbook. This selection configures Azure network rules only; it is not
 proof that Python traffic traverses those rules. In BYO mode, both workload roots also inject
-the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API,
+the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API, in the order it was
+configured (never sorted: the Core uses that order as its tie-break),
 requiring `CNA_AI_ENGINE_DEFAULT` to be in that list. SaaS omits this runtime variable.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
@@ -620,10 +622,11 @@ the environment deploy identity. Account-scope Storage Blob Data Contributor gra
 versions are **left in place**; removing them is a later operator step, once nothing depends on them.
 
 **State-account role (#41).** On the state account itself the deploy identity holds the custom
-role **CNA Terraform State Operator**: the built-in Storage Account Contributor (which includes
+role **CNA Terraform State Operator \<subscription-id\>** (or the existing unsuffixed role in a
+subscription where it was already installed): the built-in Storage Account Contributor (which includes
 `listKeys`, for Shared Key mode, and the blob-service settings `000` writes) **minus**
-`Microsoft.Storage/storageAccounts/delete` and `…/blobServices/containers/delete`. Dev and prod
-normally share this account, so the built-in role let either environment's identity delete the
+`Microsoft.Storage/storageAccounts/delete` and `…/blobServices/containers/delete`. On a legacy
+shared backend, the built-in role let either environment's identity delete the
 whole state account. Re-running the bootstrap creates the custom role, assigns it, removes the
 deploy identity's earlier Storage Account Contributor assignment on the account, and fails if it
 cannot confirm that removal. Consequently
@@ -643,9 +646,39 @@ cutover below; it is tracked in #157.
 at repository level; an environment value overrides the repository value for jobs that run under
 that environment.
 
-**Shared state account.** The `TFSTATE_*` variables are normally repository-level, so dev and prod
-keep their state (`dev.*` and `prod.*` keys) in the **same** storage account, and Shared Key is an
-**account-wide** setting: disabling it affects both. `000` therefore never disables it on the
+**Shared state account.** `Initialize-CnaGitHubSecrets.ps1` writes the `TFSTATE_*` variables to the
+environment it installs (`dev`, or `prod` and `hub`), and keeps any existing repository copy as the
+fallback for jobs without `environment:`. When that environment has no backend of its own and the
+repository copy is not its derived default, the installer refuses until you choose:
+`-ExistingTfstateBackend Adopt` keeps the existing backend (and the state already in it) — only
+when its account is in the subscription being installed and its resource group matches the
+`rg-cna-<environment>-<region>-tfstate` contract used by downstream workflows. The installer
+checks the account location (so not with `-SkipAzureSetup`) and rejects unsupported custom groups
+before provisioning; move the state to the derived group before the next `210` — while
+`Separate` creates this environment's own, empty backend — migrate the state into it
+(`terraform init -migrate-state`) after that run and before the next `210`, or that plan recreates
+everything. Both checks run
+before the installer creates the GitHub App or any Entra credential, so a refused run leaves
+nothing behind. A pre-#29 shared backend in the dev subscription cannot be adopted by prod, which
+now has its own subscription: use `Separate` and migrate.
+Existing environment and repository backends must each specify all three values; partial
+configurations are refused rather than filled from another scope or defaults. Production resolves
+the `prod` and `hub` copies together and refuses conflicting locations before writing either scope.
+Use the same `-BootstrapRegionShort` as the repository's `AZURE_REGION_SHORT`, if set. Jobs without
+an environment still use that repository variable; the installer refuses a different code or a
+conflicting override in the target environment before provisioning, even with `Separate`.
+Before reuse, the installer verifies a configured backend's storage account and container in the
+selected subscription and never suffixes an unverified account name. Unverifiable backend settings
+are refused: if the backend was never created or was torn down (`330` with
+`destroy_tfstate_backend`), dispatch `000` with those values or delete the `TFSTATE_*` variables
+and re-run. `Separate` never replaces a backend an environment already has; to move one, delete
+that environment's `TFSTATE_*` variables, re-run, and migrate the state before the next `210`. With `-SkipAzureSetup` nothing is checked in Azure: environment and repository
+backends are kept as configured (and `000` later signs in to the target subscription), while
+`Adopt` is refused. Install prod before
+a dev Shared Key cutover; until prod has its own backend the peer proof refuses. With dev and prod in their required separate
+subscriptions (#29) each normally has its own state account. An install made before that may still
+resolve one repository-level account for both, with state under `dev.*` and `prod.*` keys, and
+Shared Key is an **account-wide** setting: disabling it affects both. `000` therefore never disables it on the
 strength of one environment's proof. A cutover run proves Entra ID access for its own environment
 (job `bootstrap`), then runs job `prove_peer_environment` **under the other environment** (`hub`
 for a dev run, `dev` for a prod run), so that environment's own `TFSTATE_*` variables, its
@@ -653,7 +686,9 @@ for a dev run, `dev` for a prod run), so that environment's own `TFSTATE_*` vari
 them. If the peer environment keeps its state in a different account (or resolves none), it is
 cleared without an Azure call. If it shares the account, it must resolve `TFSTATE_USE_AZUREAD_AUTH`
 to `true` and its identity must pass the same Entra ID round trip on its container, or Shared Key
-is left enabled. Before step 4, set the variable to `true` at repository level (or in **every**
+is left enabled. Before each Azure login, the peer proof (when it shares the account) and cutover
+check their own environment's subscription secret against the distinct dev/prod subscription
+registry. Before step 4, set the variable to `true` at repository level (or in **every**
 environment that shares the account, `hub` included), and confirm every sharing environment's
 identity holds the grant — `Initialize-CnaGitHubSecrets.ps1` grants only the environment named by
 its `-Environment`, so step 0 is one run per environment. The grant check counts only direct (not
@@ -1065,7 +1100,8 @@ Configuration comes from three places, in this order of authority:
 
 | Kind | Name | Purpose |
 |---|---|---|
-| Secret | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC identity for every workflow |
+| Secret | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | OIDC identity for every workflow. `AZURE_SUBSCRIPTION_ID` is mandatory: every "Verify target subscription" step (`000`, `210`, `330`) refuses to continue when it is empty or `none`, or differs from the subscription the login reached |
+| Variable | `CNA_AZURE_SUBSCRIPTION_ID_DEV`, `CNA_AZURE_SUBSCRIPTION_ID_PROD` | Required, repository scope: the two environments' subscription IDs. Every mutating workflow refuses dev and prod sharing a subscription, or a job whose `AZURE_SUBSCRIPTION_ID` is not the one registered for its environment ([#29](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/29)) |
 | Secret | `FRONTDOOR_CERTIFICATE_PFX_PASSWORD` | Front Door certificate (`100` checks it, `210` verify uses it) |
 | Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230`) and to manage repository variables |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
@@ -1075,7 +1111,8 @@ Configuration comes from three places, in this order of authority:
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
-| Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT`, `AZURE_TARGET_SUBSCRIPTION_NAME` | Client state backend, region and optional subscription-name check |
+| Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT` | Client state backend and region |
+| Variable | `AZURE_TARGET_SUBSCRIPTION_NAME` | Optional name check, set by the installer per `dev` or `prod`/`hub`. The installer sets the repository fallback to `none`, disabling the name check in repository-only preflight and for environments without an override; subscription-ID checks still apply. |
 | Variable | `TFSTATE_USE_AZUREAD_AUTH` | Optional: `true` makes every state `terraform init` authenticate with Entra ID (`use_azuread_auth`); unset/`false` keeps Shared Key. See "Terraform state backend" |
 | Variable | `TFSTATE_SOFT_DELETE_RETENTION_DAYS` | Optional: blob and container soft-delete retention `000` sets on the state account, 1-365; unset means `30` |
 | Variable | `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL`, `KEY_VAULT_NAME`, `APPLICATION_INSIGHTS_NAME`, `FRONTDOOR_CERTIFICATE_NAME`, `AZURE_SHARED_PRINCIPAL_OBJECT_ID` | Environment wiring (several are written back by Terraform). `ALZ_DIAGNOSTICS_MANAGE` is **advisory only**: it changes what 210's ALZ detection step reports and nothing else — Terraform's diagnostics are governed by `manage_diagnostic_settings`, which defaults false and is only turned on by exporting `TF_VAR_manage_diagnostic_settings=true` on a root's plan and apply steps. |

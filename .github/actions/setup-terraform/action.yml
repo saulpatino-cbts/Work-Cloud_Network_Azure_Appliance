@@ -16,6 +16,9 @@ description: >-
   Bumping the version is a one-line change here. Keep it inside the
   `required_version` range every root declares (>= 1.9.0, < 2.0.0); the guard
   checks that too, and a bump should be mirrored into the sibling appliance.
+  scripts/ci/refuse_destructive_plan.py accepts exactly the plan JSON
+  `format_version` this CLI emits (PLAN_FORMAT_VERSION, "1.2" for 1.17.3);
+  if a bump changes it, every 210 apply refuses until that constant moves.
 
 runs:
   using: composite

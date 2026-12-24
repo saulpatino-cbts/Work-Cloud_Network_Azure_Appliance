@@ -88,6 +88,8 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+      CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
       # Bind dispatch inputs to env so no run: block interpolates ${{ inputs.* }}
       # into shell (DEVOPS-005); steps reference the shell variables below.
       ENVIRONMENT: ${{ inputs.environment }}
@@ -197,7 +199,11 @@ jobs:
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           EXPECTED_SUB_NAME="$VAR_TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -z "$EXPECTED_SUB_ID" || "$EXPECTED_SUB_ID" == "none" ]]; then
+            echo "::error::AZURE_SUBSCRIPTION_ID is not set in this GitHub environment; refusing to continue without verifying the target subscription."
+            exit 1
+          fi
+          if [[ "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
           fi
@@ -655,6 +661,19 @@ jobs:
           echo "The $PEER_ENVIRONMENT environment shares '$TARGET_STORAGE_ACCOUNT' and is configured for Entra ID; proving its identity next."
           echo "shares=true" >> "$GITHUB_OUTPUT"
 
+      - name: Verify dev/prod subscription isolation before Azure login
+        if: ${{ steps.share.outputs.shares == 'true' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment == 'prod' && 'dev' || 'prod' }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
       - name: Azure login with OIDC (peer environment identity)
         if: ${{ steps.share.outputs.shares == 'true' }}
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
@@ -708,6 +727,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify dev/prod subscription isolation before Azure login
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
+        run: |
+          source scripts/ci/assert_distinct_azure_subscriptions.sh
+          assert_distinct_azure_subscriptions \
+            "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \
+            "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
 
       - name: Refuse proofs from an earlier run attempt
         # "Re-run failed jobs" re-runs only this job and hands it the outputs

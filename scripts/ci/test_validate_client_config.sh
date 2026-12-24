@@ -6,6 +6,8 @@ export ENVIRONMENT=dev DEFAULT_BRANCH=trunk GITHUB_REF=refs/heads/trunk
 export ARM_CLIENT_ID=11111111-1111-4111-8111-111111111111
 export ARM_TENANT_ID=22222222-2222-4222-8222-222222222222
 export ARM_SUBSCRIPTION_ID=33333333-3333-4333-8333-333333333333
+export CNA_AZURE_SUBSCRIPTION_ID_DEV=33333333-3333-4333-8333-333333333333
+export CNA_AZURE_SUBSCRIPTION_ID_PROD=55555555-5555-4555-8555-555555555555
 export TFSTATE_RESOURCE_GROUP=rg-cna-dev-weu-tfstate TFSTATE_STORAGE_ACCOUNT=clientstate1234 TFSTATE_CONTAINER=tfstate
 export AZURE_REGION_SHORT=weu AZURE_LOCATION=westeurope
 export DOCKERHUB_NAMESPACE=upstream DOCKERHUB_TOKEN=synthetic-test-only
@@ -111,7 +113,10 @@ expect_failure "half-pinned model" env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandar
 expect_failure "invalid firewall tier" env AZURE_FIREWALL_SKU_TIER=Basic bash "$GUARD" deploy
 env FOUNDRY_LOCATION=swedencentral FOUNDRY_ALLOW_CROSS_REGION=true bash "$GUARD" deploy
 expect_failure "prod feature branch" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate GITHUB_REF=refs/heads/feature bash "$GUARD" refresh
-env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
+env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate ARM_SUBSCRIPTION_ID=55555555-5555-4555-8555-555555555555 bash "$GUARD" teardown
+expect_failure "prod run in the dev subscription" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
+expect_failure "dev and prod share a subscription" env CNA_AZURE_SUBSCRIPTION_ID_PROD=33333333-3333-4333-8333-333333333333 bash "$GUARD" deploy
+expect_failure "unregistered prod subscription" env -u CNA_AZURE_SUBSCRIPTION_ID_PROD bash "$GUARD" refresh
 expect_failure "empty BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='[]' bash "$GUARD" deploy
 expect_failure "missing BYO approval" env -u CNA_BYO_AI_PROVIDERS AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai bash "$GUARD" deploy
 expect_failure "placeholder BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='<CLIENT_APPROVED_PROVIDERS>' bash "$GUARD" deploy

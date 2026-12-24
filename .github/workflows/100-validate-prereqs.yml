@@ -82,6 +82,12 @@ jobs:
                 echo "| \`$name\` | $scope | ⚠️ Not set (optional) |" >> "$GITHUB_STEP_SUMMARY"
                 echo "::warning::Optional secret $name not set — needed for: $scope"
               fi
+            elif [[ "$name" == "AZURE_SUBSCRIPTION_ID" &&
+                    ( ! "$value" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ||
+                      "$value" == "00000000-0000-0000-0000-000000000000" ) ]]; then
+              echo "| \`$name\` | $scope | ❌ Invalid UUID |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Secret $name must be a nonzero Azure subscription UUID."
+              FAILED=1
             else
               case "$name" in
                 CNA_POSTGRES_ADMIN_PASSWORD|CNA_NEXTAUTH_SECRET|CNA_CREDENTIAL_ENCRYPTION_KEY)
@@ -132,6 +138,8 @@ jobs:
           CORE_REPO:                 ${{ vars.CORE_REPO }}
           CNA_ENTRA_CLIENT_ID:       ${{ vars.CNA_ENTRA_CLIENT_ID }}
           AZURE_SUBSCRIPTION_ID:         ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV:  ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
           APPLICATION_INSIGHTS_NAME: ${{ vars.APPLICATION_INSIGHTS_NAME }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -184,6 +192,18 @@ jobs:
             fi
           }
 
+          check_subscription_uuid() {
+            local name="$1"
+            local value="$2"
+            local uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+            local zero=00000000-0000-0000-0000-000000000000
+            if [[ -n "$value" && ( ! "$value" =~ $uuid || "$value" == "$zero" ) ]]; then
+              echo "| \`$name\` | \`$value\` | ❌ Invalid UUID |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Variable $name must be a nonzero Azure subscription UUID."
+              FAILED=1
+            fi
+          }
+
           # Core tfstate vars — must be set, must not be placeholders
           check_var "TFSTATE_RESOURCE_GROUP"  "$TFSTATE_RESOURCE_GROUP"
           check_var "TFSTATE_STORAGE_ACCOUNT" "$TFSTATE_STORAGE_ACCOUNT"
@@ -199,6 +219,18 @@ jobs:
           check_var "CORE_REPO"              "$CORE_REPO"
           check_var "CNA_ENTRA_CLIENT_ID"     "$CNA_ENTRA_CLIENT_ID"
           check_secret "AZURE_SUBSCRIPTION_ID" "$AZURE_SUBSCRIPTION_ID"
+          check_var "CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_DEV"
+          check_var "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+          check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_DEV"
+          check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+
+          if [[ "$CNA_AZURE_SUBSCRIPTION_ID_DEV" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
+                "$CNA_AZURE_SUBSCRIPTION_ID_PROD" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
+                "${CNA_AZURE_SUBSCRIPTION_ID_DEV,,}" == "${CNA_AZURE_SUBSCRIPTION_ID_PROD,,}" ]]; then
+            echo "| Subscription registry | dev/prod | ❌ Must be distinct |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::CNA_AZURE_SUBSCRIPTION_ID_DEV and CNA_AZURE_SUBSCRIPTION_ID_PROD must identify distinct Azure subscriptions."
+            FAILED=1
+          fi
 
           # T-117: enforce exactly what 230 · Image Update enforces, so a
           # configuration that passes this preflight cannot fail there. Both
@@ -315,9 +347,12 @@ jobs:
           # Passed through `env:` rather than interpolated into the script body, which is
           # this repository's pattern in 210-deploy for the same values.
           REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+          TARGET_SUBSCRIPTION_NAME: ${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}
           SHARED_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_SHARED_PRINCIPAL_OBJECT_ID }}
           DEV_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_DEV_PRINCIPAL_OBJECT_ID }}
           PROD_PRINCIPAL_OBJECT_ID: ${{ vars.AZURE_PROD_PRINCIPAL_OBJECT_ID }}
+          CNA_AZURE_SUBSCRIPTION_ID_DEV: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
+          CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Azure Access Check" >> "$GITHUB_STEP_SUMMARY"
@@ -336,9 +371,9 @@ jobs:
           echo "| Tenant ID | \`$TENANT_ID\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
 
           EXPECTED_SUB_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
-          EXPECTED_SUB_NAME="${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}"
+          EXPECTED_SUB_NAME="$TARGET_SUBSCRIPTION_NAME"
 
-          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "$EXPECTED_SUB_ID" != "$SUB_ID" ]]; then
+          if [[ -n "$EXPECTED_SUB_ID" && "$EXPECTED_SUB_ID" != "none" && "${EXPECTED_SUB_ID,,}" != "${SUB_ID,,}" ]]; then
             echo "| Expected subscription ID | \`$EXPECTED_SUB_ID\` | ❌ Mismatch |" >> "$GITHUB_STEP_SUMMARY"
             echo "::error::Authenticated to subscription $SUB_ID, but AZURE_SUBSCRIPTION_ID expects $EXPECTED_SUB_ID"
             exit 1
@@ -399,13 +434,20 @@ jobs:
               echo "::warning::$label was not checked: the bootstrap has not published this principal's object id yet. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 to publish it and enable this check. This is not a finding about the installation."
               return 0
             fi
-            local found
-            found=$(az role assignment list \
+            local found subscription_id="${scope#/subscriptions/}"
+            subscription_id="${subscription_id%%/*}"
+            if ! found=$(az role assignment list \
+              --subscription "$subscription_id" \
               --assignee-object-id "$object_id" \
               --role "$role" \
               --scope "$scope" \
               --fill-principal-name false \
-              --query "[0].roleDefinitionName" -o tsv 2>/dev/null || echo "")
+              --query "[0].roleDefinitionName" -o tsv); then
+              echo "| $label | ❌ Query failed | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$label: Azure role assignment lookup failed at $scope. See the Azure CLI error above; ensure the shared identity has Microsoft.Authorization/roleAssignments/read at this subscription."
+              ACCESS_FAILED=1
+              return 0
+            fi
             if [[ -n "$found" ]]; then
               echo "| $label | Assigned | ✅ |" >> "$GITHUB_STEP_SUMMARY"
               return 0
@@ -436,7 +478,10 @@ jobs:
           # Access Administrator: without it Terraform cannot create the role
           # assignments its managed identities need and 210 apply fails with
           # AuthorizationFailed. Fatal when the object id is published, because
-          # a published id means that environment was bootstrapped.
+          # a published id means that environment was bootstrapped. Dev and prod
+          # are separate subscriptions, so each lookup must use the repository's
+          # registered subscription for that environment, not the login's current
+          # subscription.
           if [[ -z "$REGION_SHORT" || "$REGION_SHORT" == "none" ]]; then
             echo "| Deploy identity · workload RG roles | ⚠️ AZURE_REGION_SHORT unset | |" >> "$GITHUB_STEP_SUMMARY"
             echo "::warning::AZURE_REGION_SHORT is not set, so the workload resource group names cannot be derived and the deploy identities' resource-group roles were not checked."
@@ -445,12 +490,14 @@ jobs:
               # rg-cna-<env>-<region short> is how 000, 210, 220, 330, 350, 360 and
               # the bootstrap all name it; scripts/ci/test_prereq_role_checks.py
               # asserts this prefix still matches the bootstrap's.
-              WORKLOAD_SCOPE="/subscriptions/$SUB_ID/resourceGroups/rg-cna-${ENV_NAME}-${REGION_SHORT}"
               if [[ "$ENV_NAME" == "prod" ]]; then
                 ENV_OBJECT_ID="$PROD_PRINCIPAL_OBJECT_ID"
+                ENV_SUBSCRIPTION_ID="$CNA_AZURE_SUBSCRIPTION_ID_PROD"
               else
                 ENV_OBJECT_ID="$DEV_PRINCIPAL_OBJECT_ID"
+                ENV_SUBSCRIPTION_ID="$CNA_AZURE_SUBSCRIPTION_ID_DEV"
               fi
+              WORKLOAD_SCOPE="/subscriptions/$ENV_SUBSCRIPTION_ID/resourceGroups/rg-cna-${ENV_NAME}-${REGION_SHORT}"
               check_role_assignment \
                 "Deploy identity ($ENV_NAME) · Role Based Access Control Administrator (workload RG)" \
                 "$ENV_OBJECT_ID" \

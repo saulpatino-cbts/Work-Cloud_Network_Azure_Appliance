@@ -12,6 +12,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Existing configured backends are validated before reuse.** The installer
+  now rejects incomplete repository or environment backend settings, confirms
+  the selected subscription contains the configured storage account and
+  container, and refuses to suffix or recreate an unverifiable backend (the
+  error names the remedy: dispatch `000` with those values when the backend was
+  never created or was torn down, or delete the variables and re-run).
+  `Separate` never replaces a backend an environment already has. With
+  `-SkipAzureSetup` nothing is checked in Azure and configured backends are
+  kept; `Adopt` is refused there.
+- **The destructive-plan guard validates Terraform plan shape and version.**
+  Only format `1.2` with a `planned_values.root_module` object is accepted;
+  unsupported or malformed documents fail closed.
+- **Subscription ID comparisons accept GUID letter-case differences** in the
+  target-subscription checks.
+- **Subscription-name checks follow environment credentials.** The installer
+  sets the selected environment's name and disables the ambiguous repository
+  fallback; repository-only preflight still checks the subscription ID.
+- **Installer custom roles are subscription-qualified.** New role definitions
+  have distinct names per subscription; existing role assignments are retained.
+- **`000` verifies subscription isolation in each cutover job.** The peer proof
+  and cutover now validate their own environment's subscription secret against
+  the distinct dev/prod registry before signing in; a non-sharing peer still
+  clears without a login or peer subscription secret.
+- **The approval-gate golden vectors are checked as a shared file
+  ([#132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132),
+  mirroring [AWS #203](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/203)).**
+  `scripts/ci/plan_fingerprint_vectors.json` is now the fourteenth entry in
+  `sibling_shared_files.py`. Both appliances retain the same first twenty
+  vectors and add cases that catch ignoring deposed-object ordering and
+  checking only the first folded name for a sentinel collision. The vector
+  tests compare digests without their presentation dashes. The fingerprint
+  algorithm and workflow steps are unchanged.
 - **The deploy identity can no longer delete the shared Terraform state
   account
   ([#41](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/41)).**
@@ -203,6 +235,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first. `CNA_NEXTAUTH_SECRET` may be rotated, but doing so signs every user
   out. `CNA_POSTGRES_ADMIN_PASSWORD` may be rotated, but the new password must
   also be applied to the flexible server itself.
+- **AWS parity audit, four fixes
+  ([#29](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/29),
+  from [AWS #52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)).**
+  (1) `CNA_BYO_AI_PROVIDERS` is passed in the configured order instead of
+  `sort()`ed: the core reads the order as the tie-break, and AWS preserves it;
+  `byo_ai_providers` is now a `list(string)` validated as distinct in both
+  workload roots. (2) New `scripts/ci/assert_distinct_azure_subscriptions.sh`,
+  called by `validate_client_config.sh`, refuses a run unless the new
+  repository variables `CNA_AZURE_SUBSCRIPTION_ID_DEV` and
+  `CNA_AZURE_SUBSCRIPTION_ID_PROD` are set, differ, and the target matches its
+  environment's entry (AWS R-016). `Initialize-CnaGitHubSecrets.ps1` now
+  writes the target environment's entry (default: the subscription it just
+  used), asks for the other when missing, and refuses an environment-scoped
+  copy of either. **Rollout: before merging or upgrading, set both repository
+  variables** (never per environment); every mutating and drift workflow fails
+  closed until then. A dev-only client must still register the distinct
+  subscription it intends for prod.
+  (3) Every "Verify target subscription" step (`000`, `210`, `330`) now fails
+  when `AZURE_SUBSCRIPTION_ID` is empty or `none` instead of skipping the check.
+  (4) `refuse_destructive_plan.py` refuses an input that is not a plan document
+  (`{}`, `[]`, `null`, or the state `terraform show -json` prints without the
+  plan file) instead of passing it unexamined; its docstring records why the
+  AWS teardown-path protection has no counterpart here.
+  (5) The installer writes `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`
+  and `TFSTATE_CONTAINER` to the environment it installs (`dev`, or `prod` and
+  `hub`); every job that reads them runs under one of those. An existing
+  repository copy is kept, never overwritten. It is adopted for an environment
+  without values of its own only when it names that environment's own derived
+  resource group. **Upgrade impact:** any other repository backend (the shared
+  account a pre-#29 dev-then-prod install used, with prod's state under
+  `prod.*` keys, or a custom resource group) makes the installer refuse until
+  the operator passes `-ExistingTfstateBackend Adopt` (keep using it; allowed
+  only when the account is in the subscription being installed, which is
+  checked, so prod in its own subscription cannot adopt a dev-subscription
+  backend) or `Separate` (create this environment's own
+  backend, which starts empty — migrate into it with
+  `terraform init -migrate-state` after that run, or the next `210` plan recreates the
+  estate). Silently falling back to the defaults would have done exactly that.
+  Both checks run before the GitHub App, Entra secret or any role assignment
+  is created, so a refused run leaves no orphaned credentials, and an adopted
+  account keeps its exact name rather than being renamed as "taken".
+  Install prod before running a dev Shared Key cutover: until prod has its own
+  backend, `hub` resolves dev's repository copy, the peer proof treats it as
+  sharing the account, and the guard refuses (fail closed, nothing changed).
+  The `GitHub environment listing` parser also re-wraps a single page, which
+  Windows PowerShell 5.1 unrolled and then failed on at startup.
 - **No public draw.io egress, kept that way
   ([#116](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/116),
   core #183 / core PR #252, mirror

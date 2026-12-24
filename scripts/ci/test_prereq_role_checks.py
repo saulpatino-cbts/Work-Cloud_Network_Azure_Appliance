@@ -48,6 +48,7 @@ Standard library only: CI runs this with a bare `python3`.
 """
 
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -256,6 +257,18 @@ def granted_roles(statements, display_name_fragment, scope_variable):
 
 
 class PrereqRoleCheckTests(unittest.TestCase):
+    def test_subscription_name_is_passed_as_data_not_shell_source(self):
+        text = PREREQS.read_text(encoding="utf-8")
+        self.assertIn(
+            "TARGET_SUBSCRIPTION_NAME: ${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}",
+            text,
+        )
+        self.assertIn('EXPECTED_SUB_NAME="$TARGET_SUBSCRIPTION_NAME"', text)
+        self.assertNotIn(
+            'EXPECTED_SUB_NAME="${{ vars.AZURE_TARGET_SUBSCRIPTION_NAME }}"',
+            text,
+        )
+
     @classmethod
     def setUpClass(cls):
         assert PREREQS.is_file(), PREREQS
@@ -328,6 +341,65 @@ class PrereqRoleCheckTests(unittest.TestCase):
                     "--fill-principal-name false: %s" % (PREREQS, line.strip()),
                 )
 
+    def test_role_lookup_pins_scope_subscription_and_surfaces_authorization_errors(self):
+        lookups = [
+            line for line in workflow_shell_lines(PREREQS) if _AZ_ROLE_LIST in line
+        ]
+        self.assertEqual(len(lookups), 1, "role checks must use the single audited lookup")
+        self.assertIn(
+            '--subscription "$subscription_id"',
+            lookups[0],
+            "A scope in the other subscription must also select that subscription in Azure CLI.",
+        )
+        self.assertNotIn(
+            "2>/dev/null",
+            lookups[0],
+            "Suppressing Azure CLI stderr hides authorization failures.",
+        )
+        self.assertNotIn(
+            "|| echo",
+            lookups[0],
+            "A failed Azure CLI request must not be converted into an empty assignment result.",
+        )
+        text = PREREQS.read_text(encoding="utf-8")
+        self.assertIn(
+            "if ! found=$(az role assignment list",
+            text,
+            "A non-zero Azure CLI result must enter an explicit failure branch.",
+        )
+        self.assertIn(
+            '::error::$label: Azure role assignment lookup failed',
+            text,
+            "A failed listing request must be reported as a query failure, not as a missing role.",
+        )
+        self.assertRegex(
+            text,
+            r"Azure role assignment lookup failed[^\n]*\n\s*ACCESS_FAILED=1",
+            "A failed role lookup must fail the preflight.",
+        )
+        start = text.index("          check_role_assignment() {")
+        end = text.index("\n          }", start) + len("\n          }")
+        function = "\n".join(line[10:] for line in text[start:end].splitlines())
+        script = """\
+az() {
+  printf 'AuthorizationFailed: %s\\n' "$*" >&2
+  return 13
+}
+GITHUB_STEP_SUMMARY=/dev/null
+ACCESS_FAILED=0
+__FUNCTION__
+check_role_assignment "fixture" "11111111-1111-4111-8111-111111111111" \\
+  "Contributor" "/subscriptions/22222222-2222-4222-8222-222222222222" \\
+  1 "fixture remediation"
+test "$ACCESS_FAILED" -eq 1
+""".replace("__FUNCTION__", function)
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("AuthorizationFailed", result.stderr)
+        self.assertIn("--subscription 22222222-2222-4222-8222-222222222222", result.stderr)
+        self.assertIn("Azure role assignment lookup failed", result.stdout)
+        self.assertNotIn("Not assigned", result.stdout)
+
     def test_an_unpublished_object_id_is_unverified_rather_than_a_failure(self):
         # The flip side of the assertion above. A client bootstrapped before the object ids
         # were published has nothing to check against, and that is a fact about the
@@ -389,6 +461,32 @@ class PrereqRoleCheckTests(unittest.TestCase):
             "must agree, or the preflight checks a resource group that does not exist and "
             "fails every correctly bootstrapped client."
             % (sorted(bootstrap_prefixes), PREREQS.name, sorted(workflow_prefixes)),
+        )
+
+    def test_workload_role_checks_use_each_environments_registered_subscription(self):
+        text = PREREQS.read_text(encoding="utf-8")
+        for name in ("DEV", "PROD"):
+            self.assertIn(
+                "CNA_AZURE_SUBSCRIPTION_ID_%s: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_%s }}"
+                % (name, name),
+                text,
+                "100 must read the repository-registered %s subscription to scope its "
+                "cross-subscription role check." % name.lower(),
+            )
+        self.assertRegex(
+            text,
+            r'if \[\[ "\$ENV_NAME" == "prod" \]\]; then\s+'
+            r'ENV_OBJECT_ID="\$PROD_PRINCIPAL_OBJECT_ID"\s+'
+            r'ENV_SUBSCRIPTION_ID="\$CNA_AZURE_SUBSCRIPTION_ID_PROD"\s+'
+            r'else\s+ENV_OBJECT_ID="\$DEV_PRINCIPAL_OBJECT_ID"\s+'
+            r'ENV_SUBSCRIPTION_ID="\$CNA_AZURE_SUBSCRIPTION_ID_DEV"\s+fi',
+            "Each deploy principal must be checked in its own registered subscription.",
+        )
+        self.assertIn(
+            'WORKLOAD_SCOPE="/subscriptions/$ENV_SUBSCRIPTION_ID/resourceGroups/'
+            'rg-cna-${ENV_NAME}-${REGION_SHORT}"',
+            text,
+            "Workload role checks must not inherit the login's current subscription.",
         )
 
     def test_role_names_are_spelled_as_azure_spells_them(self):

@@ -5890,6 +5890,95 @@ class PeerEnvironmentProofTests(unittest.TestCase):
         self.assertIn('TFSTATE_CONTAINER="$PEER_TFSTATE_CONTAINER"', steps[probe]["run"])
 
 
+class BootstrapCutoverSubscriptionIsolationTests(unittest.TestCase):
+    DEV = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    PROD = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    GUARD = "Verify dev/prod subscription isolation before Azure login"
+
+    def test_each_job_checks_its_own_environment_before_login(self):
+        jobs = _bootstrap_jobs()
+        for name, environment, next_step in (
+            ("prove_peer_environment", "${{ inputs.environment == 'prod' && 'dev' || 'prod' }}",
+             "Decide whether the peer environment shares the state account"),
+            ("cutover", "${{ inputs.environment }}", "Refuse proofs from an earlier run attempt"),
+        ):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                guards = [(i, s) for i, s in enumerate(steps) if s.get("name") == self.GUARD]
+                self.assertEqual(len(guards), 1)
+                index, guard = guards[0]
+                checkout = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@"), "checkout")
+                login = _step_index(steps, lambda s: str(s.get("uses", "")).startswith("azure/login@"), "login")
+                following = _step_index(steps, lambda s: s.get("name") == next_step, next_step)
+                self.assertNotIn("if", steps[checkout])
+                self.assertLess(checkout, index)
+                self.assertLess(index, login)
+                self.assertEqual(guard["env"], {
+                    "ENVIRONMENT": environment,
+                    "TARGET_SUBSCRIPTION_ID": "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+                    "CNA_AZURE_SUBSCRIPTION_ID_DEV": "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+                    "CNA_AZURE_SUBSCRIPTION_ID_PROD": "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+                })
+                self.assertEqual(steps[login]["with"]["subscription-id"], guard["env"]["TARGET_SUBSCRIPTION_ID"])
+                self.assertIn("source scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertIn(
+                    'assert_distinct_azure_subscriptions \\\n'
+                    '  "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \\\n'
+                    '  "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"',
+                    guard["run"],
+                )
+                if name == "prove_peer_environment":
+                    self.assertLess(following, index)
+                    self.assertEqual(_expr(guard["if"]), "${{steps.share.outputs.shares=='true'}}")
+                    self.assertEqual(_expr(guard["if"]), _expr(steps[login]["if"]))
+                    cleared = _step_index(steps, lambda s: s.get("id") == "cleared", "cleared")
+                    self.assertLess(index, cleared)
+                    self.assertNotIn("if", steps[cleared])
+                else:
+                    self.assertNotIn("if", guard)
+                    self.assertLess(index, following)
+
+    def test_peer_share_decision_selects_guard_and_login_only_for_sharing_peer(self):
+        require_bash(self)
+        steps = _bootstrap_jobs()["prove_peer_environment"]["steps"]
+        share = next(s for s in steps if s.get("id") == "share")
+        for account, expected in (("", "false"), ("otheraccount", "false"), ("targetaccount", "true")):
+            with self.subTest(account=account):
+                result = subprocess.run(
+                    [BASH, "-e", "-c", share["run"]],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "GITHUB_WORKSPACE": str(ROOT), "GITHUB_OUTPUT": "/dev/stdout",
+                         "PEER_ENVIRONMENT": "hub", "TARGET_STORAGE_ACCOUNT": "targetaccount",
+                         "PEER_TFSTATE_STORAGE_ACCOUNT": account, "PEER_TFSTATE_CONTAINER": "tfstate",
+                         "TFSTATE_USE_AZUREAD_AUTH": "true"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"shares={expected}", result.stdout)
+
+    def test_guards_fail_closed_for_invalid_registries_and_wrong_targets(self):
+        require_bash(self)
+        for name in ("prove_peer_environment", "cutover"):
+            guard = next(s for s in _bootstrap_jobs()[name]["steps"] if s.get("name") == self.GUARD)
+            for environment, target, dev, prod, success in (
+                ("dev", self.DEV, self.DEV, self.PROD, True),
+                ("prod", self.PROD.upper(), self.DEV, self.PROD, True),
+                ("dev", self.PROD, self.DEV, self.PROD, False),
+                ("prod", self.DEV, self.DEV, self.PROD, False),
+                ("prod", self.PROD, "", self.PROD, False),
+                ("dev", self.DEV, self.DEV, self.DEV, False),
+                ("dev", self.DEV, self.DEV, self.DEV.upper(), False),
+                ("dev", "00000000-0000-0000-0000-000000000000", self.DEV, self.PROD, False),
+            ):
+                with self.subTest(job=name, environment=environment, target=target, dev=dev, prod=prod):
+                    result = subprocess.run(
+                        [BASH, "-e", "-c", guard["run"]],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "ENVIRONMENT": environment, "TARGET_SUBSCRIPTION_ID": target,
+                             "CNA_AZURE_SUBSCRIPTION_ID_DEV": dev, "CNA_AZURE_SUBSCRIPTION_ID_PROD": prod},
+                    )
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+
 class StateConsumersQuietTests(unittest.TestCase):
     """The cutover refuses while another state-consuming run is active."""
 
@@ -6277,6 +6366,202 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
         check = self.assert_floor_checked(steps, first_update, None)
         for role in ("api", "web"):
             self.assertIn(f'ARGS+=("$INPUT_{role.upper()}_IMAGE")', check["run"])
+
+
+
+# ---------------------------------------------------------------------------
+# Target subscription is verified, never skipped (AZURE #29, AWS #52). Every
+# "Verify target subscription" step used to skip the ID comparison when
+# AZURE_SUBSCRIPTION_ID was empty or `none`, so a GitHub environment with the
+# secret missing ran against whatever subscription the login landed in. The
+# step now refuses that; the name check stays optional by design.
+# ---------------------------------------------------------------------------
+TARGET_SUBSCRIPTION_STEP = "Verify target subscription"
+TARGET_SUBSCRIPTION_ROUTES = {
+    "000-bootstrap-backend.yml": 1,
+    "210-deploy.yml": 2,
+    "330-teardown.yml": 2,
+}
+
+
+class TargetSubscriptionIsMandatoryTests(unittest.TestCase):
+    LOGGED_IN = "ABCDABCD-ABCD-4ABC-8ABC-ABCDEFABCDEF"
+
+    def steps(self):
+        found = []
+        for name in sorted(TARGET_SUBSCRIPTION_ROUTES):
+            workflow = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            for job_id, job in workflow["jobs"].items():
+                for step in job.get("steps", []):
+                    if step.get("name") == TARGET_SUBSCRIPTION_STEP:
+                        found.append((f"{name}:{job_id}", step))
+        return found
+
+    def test_every_route_still_verifies_the_subscription(self):
+        counts = {}
+        for label, step in self.steps():
+            counts[label.split(":")[0]] = counts.get(label.split(":")[0], 0) + 1
+            self.assertNotIn("continue-on-error", step, label)
+            self.assertNotIn("if", step, f"{label}: the check must not be conditional")
+        self.assertEqual(counts, TARGET_SUBSCRIPTION_ROUTES)
+
+    def run_step(self, step, expected):
+        body = step["run"].replace("${{ secrets.AZURE_SUBSCRIPTION_ID }}", expected)
+        self.assertNotIn("${{", body, "the step reads an expression this test does not model")
+        stub = (
+            'az() { case "$*" in *"--query id"*) echo "$STUB_SUB_ID" ;; '
+            '*"--query name"*) echo stub-subscription ;; *) return 2 ;; esac; }\n'
+        )
+        env = dict(os.environ, STUB_SUB_ID=self.LOGGED_IN.lower(), VAR_TARGET_SUBSCRIPTION_NAME="")
+        return subprocess.run(
+            [BASH, "-e", "-c", stub + body], capture_output=True, text=True, env=env, timeout=30
+        )
+
+    def test_a_missing_or_wrong_subscription_fails_closed(self):
+        require_bash(self)
+        cases = {
+            "": "is not set",
+            "none": "is not set",
+            "55555555-5555-4555-8555-555555555555": "expects",
+        }
+        for label, step in self.steps():
+            for expected, message in cases.items():
+                with self.subTest(route=label, expected=expected):
+                    result = self.run_step(step, expected)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(message, result.stdout + result.stderr)
+            with self.subTest(route=label, expected="match"):
+                result = self.run_step(step, self.LOGGED_IN.lower())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with self.subTest(route=label, expected="uppercase GUID"):
+                result = self.run_step(step, self.LOGGED_IN.upper())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class ValidatePrereqsSubscriptionRegistryTests(unittest.TestCase):
+    DEV = "11111111-1111-4111-8111-111111111111"
+    PROD = "22222222-2222-4222-8222-222222222222"
+
+    def test_variable_step_requires_and_validates_both_registry_ids(self):
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        workflow = yaml.safe_load(workflow_text)
+        variable_step = next(
+            step for step in workflow["jobs"]["validate"]["steps"]
+            if step.get("name") == "Check required GitHub Variables"
+        )
+        env = variable_step["env"]
+        self.assertEqual(
+            env["CNA_AZURE_SUBSCRIPTION_ID_DEV"],
+            "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+        )
+        self.assertEqual(
+            env["CNA_AZURE_SUBSCRIPTION_ID_PROD"],
+            "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+        )
+        self.assertIn('check_var "CNA_AZURE_SUBSCRIPTION_ID_DEV"', variable_step["run"])
+        self.assertIn('check_var "CNA_AZURE_SUBSCRIPTION_ID_PROD"', variable_step["run"])
+        self.assertIn("check_subscription_uuid", variable_step["run"])
+        self.assertIn("must be a nonzero Azure subscription UUID", variable_step["run"])
+        self.assertIn("${CNA_AZURE_SUBSCRIPTION_ID_DEV,,}", variable_step["run"])
+        self.assertIn("${CNA_AZURE_SUBSCRIPTION_ID_PROD,,}", variable_step["run"])
+
+    def test_registry_helper_accepts_valid_ids_and_rejects_invalid_ids(self):
+        require_bash(self)
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        run = workflow_text.split("          check_subscription_uuid() {", 1)[1].split("\n          }", 1)[0]
+        function = "check_subscription_uuid() {" + run + "\n}\n"
+        for value, expected in (
+            (self.DEV, 0),
+            (self.PROD, 0),
+            ("", 0),
+            ("none", 1),
+            ("not-a-subscription", 1),
+            ("00000000-0000-0000-0000-000000000000", 1),
+        ):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [BASH, "-e", "-c",
+                     function + 'FAILED=0; check_subscription_uuid fixture "$VALUE"; exit "$FAILED"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={**os.environ, "VALUE": value, "GITHUB_STEP_SUMMARY": "/dev/null"},
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_registry_and_target_uuid_checks_are_fail_closed(self):
+        workflow_text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        self.assertIn('"$name" == "AZURE_SUBSCRIPTION_ID"', workflow_text)
+        self.assertIn("must be a nonzero Azure subscription UUID.", workflow_text)
+        self.assertIn("CNA_AZURE_SUBSCRIPTION_ID_DEV and CNA_AZURE_SUBSCRIPTION_ID_PROD must identify distinct", workflow_text)
+
+
+class TeardownDestructiveJobSubscriptionIsolationTests(unittest.TestCase):
+    JOBS = (
+        "delete-resource-group",
+        "cleanup-drift",
+        "purge-soft-deleted",
+        "destroy-backend",
+    )
+    GUARD_NAME = "Verify dev/prod subscription isolation before Azure login"
+
+    def test_destructive_jobs_guard_their_secret_before_login(self):
+        workflow = parsed_workflow("330-teardown.yml")
+        for job_name in self.JOBS:
+            with self.subTest(job=job_name):
+                steps = workflow["jobs"][job_name]["steps"]
+                checkouts = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("uses", "").startswith("actions/checkout@")
+                ]
+                self.assertEqual(len(checkouts), 1, job_name)
+                checkout_index, checkout = checkouts[0]
+                self.assertNotIn("if", checkout, job_name)
+
+                guards = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("name") == self.GUARD_NAME
+                ]
+                self.assertEqual(len(guards), 1, job_name)
+                guard_index, guard = guards[0]
+                self.assertNotIn("if", guard, job_name)
+                self.assertLess(checkout_index, guard_index, job_name)
+
+                logins = [
+                    (index, step)
+                    for index, step in enumerate(steps)
+                    if step.get("uses", "").startswith("azure/login@")
+                ]
+                self.assertEqual(len(logins), 1, job_name)
+                login_index, login = logins[0]
+                self.assertLess(guard_index, login_index, job_name)
+                self.assertEqual(
+                    guard["env"]["TARGET_SUBSCRIPTION_ID"],
+                    "${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+                )
+                self.assertEqual(
+                    login["with"]["subscription-id"],
+                    guard["env"]["TARGET_SUBSCRIPTION_ID"],
+                )
+                self.assertEqual(
+                    guard["env"]["CNA_AZURE_SUBSCRIPTION_ID_DEV"],
+                    "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}",
+                )
+                self.assertEqual(
+                    guard["env"]["CNA_AZURE_SUBSCRIPTION_ID_PROD"],
+                    "${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}",
+                )
+                self.assertIn("source scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertIn(
+                    'assert_distinct_azure_subscriptions \\\n'
+                    '  "$ENVIRONMENT" "$TARGET_SUBSCRIPTION_ID" \\\n'
+                    '  "$CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"',
+                    guard["run"],
+                )
+                self.assertNotIn("bash scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
+                self.assertNotIn("${{ secrets.AZURE_SUBSCRIPTION_ID }}", guard["run"])
 
 
 if __name__ == "__main__":

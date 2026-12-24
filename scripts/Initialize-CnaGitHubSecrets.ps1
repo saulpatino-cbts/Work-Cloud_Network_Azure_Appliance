@@ -33,6 +33,16 @@ param(
     # Entra-only unless the client owner approves an emergency local login.
     [switch]$ProvisionBreakGlassAdmin,
 
+    # Only needed when this environment has no TFSTATE_* values of its own and
+    # the repository backend is not its derived default (ambiguous). "Adopt"
+    # keeps that repository backend if it is in the subscription being
+    # installed. "Separate" creates this environment's default backend, which
+    # starts EMPTY: migrate the state into it (terraform init -migrate-state)
+    # after this run and before the next 210. An environment's own backend is
+    # always verified and kept; Separate refuses to replace it.
+    [ValidateSet("Adopt", "Separate")]
+    [string]$ExistingTfstateBackend = "",
+
     [System.Security.SecureString]$DockerHubToken
 )
 
@@ -277,6 +287,90 @@ function Read-TextValue {
             return $value.Trim()
         }
         Write-Warn "$Name is required."
+    }
+}
+
+function Test-NonzeroUuid {
+    param([string]$Value)
+    return (
+        $Value -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -and
+        $Value -ine "00000000-0000-0000-0000-000000000000"
+    )
+}
+
+function Resolve-SubscriptionRegistry {
+    param(
+        [string]$EnvironmentName,
+        [string]$CurrentSubscriptionId,
+        [hashtable]$ExistingVariables
+    )
+
+    if (-not (Test-NonzeroUuid -Value $CurrentSubscriptionId)) {
+        throw "The selected Azure subscription ID must be a nonzero UUID."
+    }
+
+    $currentName = "CNA_AZURE_SUBSCRIPTION_ID_$($EnvironmentName.ToUpperInvariant())"
+    $otherEnvironment = if ($EnvironmentName -eq "prod") { "dev" } else { "prod" }
+    $otherName = "CNA_AZURE_SUBSCRIPTION_ID_$($otherEnvironment.ToUpperInvariant())"
+    $registry = [ordered]@{}
+
+    while ($true) {
+        $candidate = Read-TextValue -Name $currentName `
+            -Prompt "Azure subscription ID registered for $EnvironmentName (must match the selected Azure subscription)" `
+            -Default $CurrentSubscriptionId -Required
+        if (-not (Test-NonzeroUuid -Value $candidate)) {
+            Write-Warn "$currentName must be a nonzero subscription ID (UUID)."
+        } elseif ($candidate -ine $CurrentSubscriptionId) {
+            Write-Warn "$currentName must match the selected Azure subscription."
+        } else {
+            $registry[$currentName] = $CurrentSubscriptionId
+            break
+        }
+    }
+
+    $existingPeer = if ($ExistingVariables.ContainsKey($otherName)) {
+        [string]$ExistingVariables[$otherName]
+    } else {
+        ""
+    }
+    if (Test-NonzeroUuid -Value $existingPeer) {
+        if ($existingPeer -ieq $CurrentSubscriptionId) {
+            throw "$otherName is already registered to the selected $EnvironmentName subscription; refusing to provision or change the peer registration."
+        }
+        Write-Info "Keeping existing $otherName = $existingPeer"
+        $registry[$otherName] = $existingPeer
+        return $registry
+    }
+
+    $peerPrompt = "Azure subscription ID you will use for $otherEnvironment (must be a different subscription from $EnvironmentName)"
+    while ($true) {
+        $candidate = Read-TextValue -Name $otherName -Prompt $peerPrompt -Required
+        if (-not (Test-NonzeroUuid -Value $candidate)) {
+            Write-Warn "$otherName must be a nonzero subscription ID (UUID)."
+        } elseif ($candidate -ieq $CurrentSubscriptionId) {
+            Write-Warn "dev and prod must use different Azure subscriptions."
+        } else {
+            $registry[$otherName] = $candidate
+            break
+        }
+    }
+
+    return $registry
+}
+
+function Get-SubscriptionSecretEnvironments {
+    param(
+        [ValidateSet("dev", "prod")]
+        [string]$EnvironmentName,
+        [string]$SubscriptionId
+    )
+
+    $environmentNames = if ($EnvironmentName -eq "prod") { @("prod", "hub") } else { @("dev") }
+    foreach ($name in $environmentNames) {
+        [pscustomobject]@{
+            EnvironmentName = $name
+            SubscriptionId  = $SubscriptionId
+        }
     }
 }
 
@@ -593,13 +687,103 @@ function Set-GitHubVariable {
     param(
         [string]$Name,
         [string]$Value,
-        [string]$RepoName
+        [string]$RepoName,
+        [string]$EnvironmentName = ""
     )
     if ($null -eq $Value) { return $false }
-    if ($PSCmdlet.ShouldProcess($RepoName, "set GitHub variable $Name")) {
-        Invoke-Gh -Arguments @("variable", "set", $Name, "--repo", $RepoName, "--body", $Value)
+    $target = if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { $RepoName } else { "$RepoName environment $EnvironmentName" }
+    if ($PSCmdlet.ShouldProcess($target, "set GitHub variable $Name")) {
+        $arguments = @("variable", "set", $Name, "--repo", $RepoName, "--body", $Value)
+        if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            $arguments += @("--env", $EnvironmentName)
+        }
+        Invoke-Gh -Arguments $arguments
     }
     return $true
+}
+
+function Remove-GitHubVariable {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$Name,
+        [string]$RepoName,
+        [string]$EnvironmentName = ""
+    )
+
+    $target = if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { $RepoName } else { "$RepoName environment $EnvironmentName" }
+    if ($PSCmdlet.ShouldProcess($target, "delete GitHub variable $Name")) {
+        $arguments = @("variable", "delete", $Name, "--repo", $RepoName)
+        if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            $arguments += @("--env", $EnvironmentName)
+        }
+        Invoke-Gh -Arguments $arguments
+    }
+    return $true
+}
+
+function Set-SynchronizedTfstateEnvironmentVariables {
+    param(
+        [string[]]$EnvironmentNames,
+        [System.Collections.IDictionary]$Values,
+        [System.Collections.IDictionary]$ExistingVariableSets,
+        [System.Collections.IDictionary]$ExistingRepositoryValues = @{},
+        [string]$RepoName
+    )
+
+    $applied = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($environmentName in $EnvironmentNames) {
+            foreach ($name in (Get-TfstateVariableNames)) {
+                Set-GitHubVariable `
+                    -Name $name `
+                    -Value ([string]$Values[$name]) `
+                    -RepoName $RepoName `
+                    -EnvironmentName $environmentName | Out-Null
+                $applied.Add([pscustomobject]@{ EnvironmentName = $environmentName; Name = $name })
+            }
+        }
+        foreach ($name in (Get-TfstateVariableNames)) {
+            if ($ExistingRepositoryValues.ContainsKey($name)) { continue }
+            Set-GitHubVariable `
+                -Name $name `
+                -Value ([string]$Values[$name]) `
+                -RepoName $RepoName | Out-Null
+            $applied.Add([pscustomobject]@{ EnvironmentName = ""; Name = $name })
+        }
+    } catch {
+        $failure = $_
+        $rollbackErrors = [System.Collections.Generic.List[string]]::new()
+        for ($index = $applied.Count - 1; $index -ge 0; $index--) {
+            $change = $applied[$index]
+            try {
+                $previousValues = if ([string]::IsNullOrWhiteSpace($change.EnvironmentName)) {
+                    $ExistingRepositoryValues
+                } else {
+                    $ExistingVariableSets[$change.EnvironmentName]
+                }
+                if ($null -ne $previousValues -and $previousValues.ContainsKey($change.Name)) {
+                    Set-GitHubVariable `
+                        -Name $change.Name `
+                        -Value ([string]$previousValues[$change.Name]) `
+                        -RepoName $RepoName `
+                        -EnvironmentName $change.EnvironmentName | Out-Null
+                } else {
+                    Remove-GitHubVariable `
+                        -Name $change.Name `
+                        -RepoName $RepoName `
+                        -EnvironmentName $change.EnvironmentName | Out-Null
+                }
+            } catch {
+                $rollbackErrors.Add("$($change.EnvironmentName)/$($change.Name): $($_.Exception.Message)")
+            }
+        }
+        $message = "Failed to synchronize Terraform backend variables across environments: $($failure.Exception.Message)"
+        if ($rollbackErrors.Count -gt 0) {
+            $message += " Rollback also failed for: $($rollbackErrors -join '; ')."
+        }
+        throw $message
+    }
+    return $applied.Count
 }
 
 function New-GitHubAppViaManifest {
@@ -987,8 +1171,28 @@ function Get-ExistingGitHubVariableValues {
     param([string]$RepoName)
     $values = @{}
     $json = & gh variable list --repo $RepoName --json name,value 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { return $values }
-    foreach ($item in ($json | ConvertFrom-Json)) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list repository variables for '$RepoName'; refusing to continue with an incomplete subscription registry."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "Repository variable listing for '$RepoName' returned an empty response."
+    }
+    try {
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Repository variable listing for '$RepoName' returned malformed JSON."
+    }
+    if (-not $text.TrimStart().StartsWith("[")) {
+        throw "Repository variable listing for '$RepoName' did not return a JSON array."
+    }
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "Repository variable listing for '$RepoName' contained a malformed entry."
+    } else { @($parsed) }
+    foreach ($item in $items) {
+        if ([string]::IsNullOrWhiteSpace([string]$item.name) -or $null -eq $item.value) {
+            throw "Repository variable listing for '$RepoName' contained a malformed entry."
+        }
         $values[$item.name] = [string]$item.value
     }
     return $values
@@ -1006,12 +1210,346 @@ function Get-SafeFederatedCredentialName {
 function Get-GitHubEnvironments {
     param([string]$RepoName)
 
-    $json = & gh api "repos/$RepoName/environments" --jq '.environments[].name' 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
-        return @()
+    $json = & gh api --paginate --slurp "repos/$RepoName/environments" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list GitHub environments for '$RepoName'; refusing to assume they do not exist."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "GitHub environment listing for '$RepoName' returned an empty response."
+    }
+    try {
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "GitHub environment listing for '$RepoName' returned malformed JSON."
+    }
+    if (-not $text.TrimStart().StartsWith("[")) {
+        throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
+    }
+    $pages = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "GitHub environment listing for '$RepoName' contained a malformed page."
+    } else { @($parsed) }
+    # Windows PowerShell 5.1 unrolls a one-element array returned from an if
+    # expression into a bare object; re-wrap before reading .Count.
+    $pages = @($pages)
+    if ($pages.Count -eq 0) {
+        throw "GitHub environment listing for '$RepoName' did not return a non-empty array of pages."
     }
 
-    return @($json -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    $names = @()
+    foreach ($page in $pages) {
+        if ($null -eq $page -or $null -eq $page.environments -or $page.environments -isnot [array]) {
+            throw "GitHub environment listing for '$RepoName' contained a page without an environments array."
+        }
+        foreach ($environment in $page.environments) {
+            if ([string]::IsNullOrWhiteSpace([string]$environment.name)) {
+                throw "GitHub environment listing for '$RepoName' contained an entry without a name."
+            }
+            $names += [string]$environment.name
+        }
+    }
+    return @($names | Sort-Object -Unique)
+}
+
+function Get-GitHubEnvironmentVariableValues {
+    param([string]$RepoName, [string]$EnvironmentName)
+
+    $json = & gh variable list --repo $RepoName --env $EnvironmentName --json name,value 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list variables for GitHub environment '$EnvironmentName'; refusing to continue."
+    }
+    $text = $json -join "`n"
+    if ([string]::IsNullOrWhiteSpace($text) -or -not $text.TrimStart().StartsWith("[")) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' did not return a JSON array."
+    }
+    try {
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned malformed JSON."
+    }
+    $values = @{}
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } else { @($parsed) }
+    foreach ($item in $items) {
+        if ($null -eq $item -or [string]::IsNullOrWhiteSpace([string]$item.name) -or $null -eq $item.value) {
+            throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+        }
+        $values[[string]$item.name] = [string]$item.value
+    }
+    return $values
+}
+
+# The Terraform state backend belongs to one environment, and dev and prod live
+# in different subscriptions (#29), so its location is resolved and written per
+# environment. A job with `environment:` reads the environment-scoped variable in
+# preference to the repository one, and every job that reads TFSTATE_* declares
+# one (dev, or hub for prod). Order of preference: the environment's own values;
+# then a repository value that is this environment's derived resource group (a
+# single-environment install written before #29); then, with no repository
+# value at all, this environment's defaults. Any OTHER repository value is
+# ambiguous: before #29 a dev-then-prod install kept prod's state (prod.* keys)
+# in dev's account, and a custom resource group is a deliberate choice. Silently
+# switching either to the defaults would point the environment at an empty
+# backend and make the next 210 plan recreate the estate, so the operator must
+# choose -ExistingTfstateBackend Adopt (keep it) or Separate (new, empty).
+function Get-TfstateVariableNames { @("TFSTATE_RESOURCE_GROUP", "TFSTATE_STORAGE_ACCOUNT", "TFSTATE_CONTAINER") }
+
+function Get-TfstateEnvironmentNames {
+    param(
+        [ValidateSet("dev", "prod")]
+        [string]$EnvironmentName
+    )
+
+    if ($EnvironmentName -eq "prod") { return @("prod", "hub") }
+    return @($EnvironmentName)
+}
+
+function Confirm-BootstrapRegionShort {
+    param(
+        [string]$RegionShort,
+        [System.Collections.IDictionary]$RepositoryValues,
+        [System.Collections.IDictionary]$EnvironmentVariableSets
+    )
+
+    # Environment-free jobs still use the repository region code. Do not
+    # change it or provision a backend that those jobs would refuse.
+    $repositoryRegionShort = ([string]$RepositoryValues["AZURE_REGION_SHORT"]).Trim()
+    if ($repositoryRegionShort -and $repositoryRegionShort -cne $RegionShort) {
+        throw "The selected -BootstrapRegionShort does not match the repository's AZURE_REGION_SHORT. Re-run with the configured code; changing it for an existing installation requires a separate migration."
+    }
+    foreach ($entry in $EnvironmentVariableSets.GetEnumerator()) {
+        if ($entry.Value.Contains("AZURE_REGION_SHORT") -and [string]$entry.Value["AZURE_REGION_SHORT"] -cne $RegionShort) {
+            throw "The selected -BootstrapRegionShort does not match AZURE_REGION_SHORT in GitHub environment '$($entry.Key)'. Reconcile the environment's region and backend before re-running."
+        }
+    }
+}
+
+function Confirm-TfstateResourceGroupContract {
+    param(
+        [string]$EnvironmentName,
+        [string]$RegionShort,
+        [string]$ResourceGroupName
+    )
+
+    $expectedResourceGroup = "rg-cna-$EnvironmentName-$RegionShort-tfstate"
+    if ($ResourceGroupName -cne $expectedResourceGroup) {
+        throw ("The configured Terraform backend resource group '$ResourceGroupName' is unsupported; deployment, " +
+            "drift and teardown require '$expectedResourceGroup'. For a repository-level backend, rerun with " +
+            "-ExistingTfstateBackend Separate. For an environment-scoped backend, remove that environment's " +
+            "TFSTATE_* variables and rerun. Migrate any existing state into '$expectedResourceGroup' with " +
+            "terraform init -migrate-state before the next 210.")
+    }
+}
+
+function Resolve-TfstateEnvironmentValues {
+    param(
+        [string]$EnvironmentName,
+        [System.Collections.IDictionary]$VariableSets
+    )
+
+    $backendVariableNames = @(Get-TfstateVariableNames)
+    $resolved = @{}
+    $resolvedScope = ""
+    foreach ($scope in $VariableSets.Keys) {
+        $scopeValues = $VariableSets[$scope]
+        $configuredNames = @(
+            $backendVariableNames | Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$scopeValues[$_])
+            }
+        )
+        if ($configuredNames.Count -eq 0) { continue }
+        if ($configuredNames.Count -ne $backendVariableNames.Count) {
+            throw ("GitHub environment '$scope' has only some TFSTATE_* values. " +
+                "Set all three backend values in '$scope', or delete the partial values before bootstrapping " +
+                "$EnvironmentName.")
+        }
+        foreach ($name in $backendVariableNames) {
+            $scopeValue = ([string]$scopeValues[$name]).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($resolvedScope) -and
+                $scopeValue -cne ([string]$resolved[$name]).Trim()) {
+                throw ("GitHub environments '$resolvedScope' and '$scope' have conflicting TFSTATE_* values for " +
+                    "'$name' ('$($resolved[$name])' != '$scopeValue'). Synchronize the prod and hub backend before " +
+                    "bootstrapping $EnvironmentName; production deployment must not switch state locations.")
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedScope)) {
+                $resolved[$name] = $scopeValue
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedScope)) { $resolvedScope = [string]$scope }
+    }
+    return $resolved
+}
+
+function Get-TfstateBackendSource {
+    param(
+        [hashtable]$EnvironmentValues,
+        [hashtable]$RepositoryValues,
+        [string]$DefaultResourceGroup,
+        [string]$EnvironmentName,
+        [string]$ExistingBackendChoice = ""
+    )
+
+    $backendVariableNames = @(Get-TfstateVariableNames)
+    $repositoryBackendValues = @(
+        $backendVariableNames | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$RepositoryValues[$_])
+        }
+    )
+    if ($repositoryBackendValues.Count -gt 0 -and $repositoryBackendValues.Count -ne $backendVariableNames.Count) {
+        throw ("The repository has only some TFSTATE_* values. Set all three repository fallback values, or remove " +
+            "the incomplete repository values before bootstrapping an environment.")
+    }
+
+    $environmentBackendValues = @(
+        $backendVariableNames | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$EnvironmentValues[$_])
+        }
+    )
+    if ($environmentBackendValues.Count -gt 0) {
+        if ($ExistingBackendChoice -eq "Separate") {
+            # Separate only decides an AMBIGUOUS repository backend. Applied to an
+            # environment's own backend it would silently drop a location that may
+            # hold that environment's state (even a default-looking one can carry
+            # a custom account or container), so name it and stop.
+            throw ("-ExistingTfstateBackend Separate would replace GitHub environment '$EnvironmentName' backend " +
+                "'$([string]$EnvironmentValues["TFSTATE_RESOURCE_GROUP"])/$([string]$EnvironmentValues["TFSTATE_STORAGE_ACCOUNT"])/$([string]$EnvironmentValues["TFSTATE_CONTAINER"])' " +
+                "and leave any state in it behind. To keep it, re-run without -ExistingTfstateBackend (it is verified " +
+                "and reused). To replace it, delete that environment's TFSTATE_* variables " +
+                "(gh variable delete <name> --env $EnvironmentName) and re-run, then migrate its state into the new " +
+                "backend (terraform init -migrate-state) after this run and before the next 210.")
+        }
+        if ($environmentBackendValues.Count -ne $backendVariableNames.Count) {
+            throw ("GitHub environment '$EnvironmentName' has only some TFSTATE_* values. " +
+                "Set all three backend values to keep the existing location, or delete them " +
+                "(gh variable delete <name> --env $EnvironmentName) to let the installer choose one.")
+        }
+        return "environment"
+    }
+
+    $repositoryGroup = [string]$RepositoryValues["TFSTATE_RESOURCE_GROUP"]
+    if ([string]::IsNullOrWhiteSpace($repositoryGroup)) { return "defaults" }
+    if ($repositoryGroup -ieq $DefaultResourceGroup) {
+        if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+        return "repository"
+    }
+    if ($ExistingBackendChoice -eq "Adopt") { return "adopted" }
+    if ($ExistingBackendChoice -eq "Separate") { return "defaults" }
+    throw ("GitHub environment '$EnvironmentName' has no TFSTATE_* variables of its own, and the repository-level " +
+        "backend '$repositoryGroup' is not this environment's default '$DefaultResourceGroup'. " +
+        "It may hold this environment's existing Terraform state (an install from before the backend was per " +
+        "environment) or be a custom choice. Re-run with -ExistingTfstateBackend Adopt to keep using it, or " +
+        "-ExistingTfstateBackend Separate to create this environment's own backend; Separate starts from EMPTY " +
+        "state, so migrate the state into it (terraform init -migrate-state) after this run and before the next 210, " +
+        "or that plan recreates everything.")
+}
+
+function Resolve-TfstateBackendValues {
+    param(
+        [hashtable]$EnvironmentValues,
+        [hashtable]$RepositoryValues,
+        [System.Collections.IDictionary]$Defaults,
+        [string]$EnvironmentName,
+        [string]$ExistingBackendChoice = ""
+    )
+
+    $kind = Get-TfstateBackendSource `
+        -EnvironmentValues $EnvironmentValues `
+        -RepositoryValues $RepositoryValues `
+        -DefaultResourceGroup ([string]$Defaults["TFSTATE_RESOURCE_GROUP"]) `
+        -EnvironmentName $EnvironmentName `
+        -ExistingBackendChoice $ExistingBackendChoice
+    $source = switch ($kind) {
+        "environment" { $EnvironmentValues }
+        "repository" { $RepositoryValues }
+        "adopted" { $RepositoryValues }
+        default { $null }
+    }
+    $resolved = [ordered]@{}
+    foreach ($name in (Get-TfstateVariableNames)) {
+        $value = if ($null -ne $source) { [string]$source[$name] } else { "" }
+        $resolved[$name] = if ([string]::IsNullOrWhiteSpace($value)) { ([string]$Defaults[$name]).Trim() } else { $value.Trim() }
+    }
+    return $resolved
+}
+
+function Confirm-ExistingConfiguredTfstateBackend {
+    param(
+        [string]$ConfigurationScope,
+        [string]$SubscriptionId,
+        [string]$ResourceGroupName,
+        [string]$StorageAccountName,
+        [string]$ContainerName
+    )
+
+    # Repository TFSTATE_* values are also the fallback for jobs without
+    # `environment:` (100) and possibly for the peer environment.
+    $repositoryNote = if ($ConfigurationScope -eq "repository scope") {
+        " (they are the repository fallback: check the peer environment does not rely on them first)"
+    } else { "" }
+    $storageId = & az storage account show `
+        --name $StorageAccountName `
+        --resource-group $ResourceGroupName `
+        --subscription $SubscriptionId `
+        --query id -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storageId)) {
+        throw ("The existing Terraform backend configured at $ConfigurationScope " +
+            "($ResourceGroupName/$StorageAccountName) could not be found in subscription $SubscriptionId; refusing to " +
+            "rename or recreate it. " +
+            "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
+            "values to create it, or delete these TFSTATE_* variables and re-run$repositoryNote. If it holds state in another " +
+            "subscription, delete these variables, re-run, and migrate that state into the new backend " +
+            "(terraform init -migrate-state) before the next 210.")
+    }
+
+    $containerExists = & az storage container-rm exists `
+        --name $ContainerName `
+        --storage-account $StorageAccountName `
+        --resource-group $ResourceGroupName `
+        --subscription $SubscriptionId `
+        --query exists --output tsv
+    if ($LASTEXITCODE -ne 0 -or $containerExists -ne "true") {
+        throw ("The existing Terraform backend container configured at $ConfigurationScope " +
+            "($ResourceGroupName/$StorageAccountName/$ContainerName) could not be found; refusing to select a " +
+            "different location. " +
+            "If it was never created or was torn down (330 with destroy_tfstate_backend), dispatch 000 with these " +
+            "values to create it, or delete these TFSTATE_* variables and re-run$repositoryNote. If it holds state in another " +
+            "subscription, delete these variables, re-run, and migrate that state into the new backend " +
+            "(terraform init -migrate-state) before the next 210.")
+    }
+
+    Write-Ok "Verified the existing Terraform backend at ${ConfigurationScope}: $ResourceGroupName/$StorageAccountName/$ContainerName"
+}
+
+function Get-GitHubEnvironmentVariableNames {
+    param([string]$RepoName, [string]$EnvironmentName)
+
+    $json = & gh variable list --repo $RepoName --env $EnvironmentName --json name 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to list variables for GitHub environment '$EnvironmentName'; refusing to continue."
+    }
+    if ([string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned an empty response."
+    }
+    try {
+        $text = $json -join "`n"
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Variable listing for GitHub environment '$EnvironmentName' returned malformed JSON."
+    }
+    if (-not $text.TrimStart().StartsWith("[")) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' did not return a JSON array."
+    }
+    $items = if (($text -replace '\s', '') -eq '[]') { @() } elseif ($null -eq $parsed) {
+        throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+    } else { @($parsed) }
+
+    $names = @()
+    foreach ($item in $items) {
+        if ([string]::IsNullOrWhiteSpace([string]$item.name)) {
+            throw "Variable listing for GitHub environment '$EnvironmentName' contained a malformed entry."
+        }
+        $names += [string]$item.name
+    }
+    return $names
 }
 
 function Confirm-GitHubEnvironment {
@@ -1508,7 +2046,6 @@ function Confirm-ResourceGroup {
 # (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage#storage-account-contributor,
 # checked 2026-12-21); NotActions remove deleting the account and its blob
 # containers. scripts/ci/test_least_privilege_rbac.py pins both lists.
-$script:CnaStateOperatorRoleName = "CNA Terraform State Operator"
 $script:CnaStateOperatorActions = @(
     "Microsoft.Authorization/*/read",
     "Microsoft.Insights/alertRules/*",
@@ -1524,6 +2061,19 @@ $script:CnaStateOperatorNotActions = @(
     "Microsoft.Storage/storageAccounts/delete",
     "Microsoft.Storage/storageAccounts/blobServices/containers/delete"
 )
+
+function Get-CnaStateOperatorRoleName {
+    param([string]$SubscriptionId)
+
+    $legacyRoleName = "CNA Terraform State Operator"
+    $scope = "/subscriptions/$SubscriptionId"
+    # Reuse the original definition only in its own subscription. The caller
+    # still checks its permissions and scopes before assigning it.
+    $legacyScopes = & az role definition list --name $legacyRoleName --scope $scope --subscription $SubscriptionId --query "[0].assignableScopes" -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "Failed to look up the existing Terraform state operator role in the target subscription." }
+    if (@($legacyScopes) -contains $scope) { return $legacyRoleName }
+    return "$legacyRoleName $($SubscriptionId.ToLowerInvariant())"
+}
 
 function Confirm-CnaCustomRole {
     # Idempotently creates a custom RBAC role definition for permissions that
@@ -1817,9 +2367,9 @@ function Confirm-TfstateBackendResources {
     # "CNA Terraform State Operator": the built-in Storage Account Contributor
     # (Microsoft.Storage/storageAccounts/*, which includes listKeys for Shared
     # Key mode and the blob-service writes workflow 000 makes) MINUS account
-    # delete and container delete. Dev and prod normally share this account, so
-    # with the built-in role either environment's identity could delete the
-    # other's state account (#41). The container-delete exclusion takes full
+    # delete and container delete. On a legacy shared backend, the built-in
+    # role could let either identity delete both environments' state (#41).
+    # The container-delete exclusion takes full
     # effect only once the Storage Blob Data Contributor below is narrowed too:
     # that built-in role also carries blobServices/containers/delete (tracked
     # in #157). Deleting the backend (330 destroy_tfstate_backend) is
@@ -1832,7 +2382,7 @@ function Confirm-TfstateBackendResources {
     if (-not [string]::IsNullOrWhiteSpace($EnvClientId)) {
         $envObjectId = & az ad sp show --id $EnvClientId --query id --output tsv 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($envObjectId)) {
-            $stateRoleName = $script:CnaStateOperatorRoleName
+            $stateRoleName = Get-CnaStateOperatorRoleName -SubscriptionId $SubscriptionId
             Confirm-CnaCustomRole -Name $stateRoleName `
                 -Description "CNA environment deploy identity on the Terraform state storage account: Storage Account Contributor without storageAccounts/delete or blobServices/containers/delete." `
                 -Actions $script:CnaStateOperatorActions `
@@ -1959,65 +2509,20 @@ if (-not $AppDisplayName) {
 Invoke-Gh -Arguments @("auth", "status")
 $existingSecrets = Get-ExistingGitHubSecretNames -RepoName $Repo
 $existingVariables = Get-ExistingGitHubVariableValues -RepoName $Repo
-$legacyDockerHubSecretName = "DOCKERHUB" + "_USERNAME"
-$hadLegacyDockerHubSecret = $existingSecrets.ContainsKey($legacyDockerHubSecretName)
-Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
-$existingSecrets.Remove($legacyDockerHubSecretName)
-$createdGitHubEnvironments = [System.Collections.Generic.List[string]]::new()
-foreach ($environmentName in @("dev", "prod")) {
-    if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName $environmentName) {
-        $createdGitHubEnvironments.Add($environmentName) | Out-Null
+$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
+$subscriptionRegistryVariableNames = @(
+    "CNA_AZURE_SUBSCRIPTION_ID_DEV",
+    "CNA_AZURE_SUBSCRIPTION_ID_PROD"
+)
+foreach ($githubEnvironment in @("dev", "prod", "hub")) {
+    if ($githubEnvironments -notcontains $githubEnvironment) { continue }
+    $environmentVariableNames = Get-GitHubEnvironmentVariableNames -RepoName $Repo -EnvironmentName $githubEnvironment
+    foreach ($variableName in $environmentVariableNames) {
+        if ($subscriptionRegistryVariableNames -contains $variableName) {
+            throw "$variableName is set on the '$githubEnvironment' environment. It must be a repository variable only; delete the environment-scoped one (gh variable delete $variableName --repo $Repo --env $githubEnvironment) and re-run."
+        }
     }
 }
-
-# 'hub' is the approval gate for the prod apply job in workflow 210. It must
-# require a manual reviewer so prod never deploys unattended. Default the reviewer
-# to the repository owner; override by setting CNA_HUB_REVIEWERS (comma-separated
-# GitHub logins) in the environment before running this script.
-$hubReviewers = if (-not [string]::IsNullOrWhiteSpace($env:CNA_HUB_REVIEWERS)) {
-    @($env:CNA_HUB_REVIEWERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-} else {
-    @(($Repo -split '/')[0])
-}
-if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName "hub" -RequiredReviewers $hubReviewers) {
-    $createdGitHubEnvironments.Add("hub") | Out-Null
-}
-$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
-
-$githubAppName = "CNA Assessment Tool"
-Write-Info "Using GitHub App name: $githubAppName"
-$githubAppId = ""
-$githubAppSlug = ""
-$githubAppInstallationId = ""
-$githubAppStatus = "not-configured"
-$githubAppPrivateKey = $null
-$hasGitHubAppId = $existingSecrets.ContainsKey("GH_APP_ID")
-$hasGitHubAppPrivateKey = $existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY")
-Write-Step "Creating GitHub App"
-if ($hasGitHubAppId -or $hasGitHubAppPrivateKey) {
-    Write-Warn "Existing GitHub App secrets were found. They will be replaced with credentials from a newly created app."
-}
-Write-Info "The script will create a new GitHub App named '$githubAppName'."
-Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
-$repoUrl = "https://github.com/$Repo"
-$githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
-$githubAppId = $githubApp.AppId
-$githubAppSlug = $githubApp.Slug
-$githubAppPrivateKey = $githubApp.PrivateKey
-$githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
-$githubAppStatus = "created"
-
-$tenantId = ""
-$resolvedSubscriptionId = ""
-$resolvedSubscriptionName = ""
-$appId = ""
-$entraClientSecret = $null
-$entraAppCreated = $false
-$federatedCredentialSubjects = [System.Collections.Generic.List[string]]::new()
-$bootstrapWorkloadResourceGroup = ""
-$workloadResourceGroupScope = ""
-$bootstrapWorkloadResourceGroupStatus = "not-run"
-
 # Region is never assumed for you. If you did not pass -BootstrapLocation /
 # -BootstrapRegionShort, ask now, before any value is used. These feed your
 # resource-group names, the tfstate backend and the GitHub variables below.
@@ -2046,16 +2551,96 @@ while ($BootstrapRegionShort -notmatch '^[a-z0-9]{2,8}$') {
 }
 Write-Ok "Region: $BootstrapLocation (short code: $BootstrapRegionShort)"
 
+# Decide where this environment's Terraform state lives BEFORE anything that
+# cannot be undone (the GitHub App, Entra secrets, role assignments): an
+# ambiguous repository backend must stop the run while stopping is free (#29).
+$selectedEnvironmentVariableSets = [ordered]@{}
+foreach ($tfstateEnvironmentName in (Get-TfstateEnvironmentNames -EnvironmentName $Environment)) {
+    $selectedEnvironmentVariableSets[$tfstateEnvironmentName] = if ($githubEnvironments -contains $tfstateEnvironmentName) {
+        Get-GitHubEnvironmentVariableValues -RepoName $Repo -EnvironmentName $tfstateEnvironmentName
+    } else {
+        @{}
+    }
+}
+Confirm-BootstrapRegionShort `
+    -RegionShort $BootstrapRegionShort `
+    -RepositoryValues $existingVariables `
+    -EnvironmentVariableSets $selectedEnvironmentVariableSets
+$selectedEnvironmentVariables = Resolve-TfstateEnvironmentValues `
+    -EnvironmentName $Environment `
+    -VariableSets $selectedEnvironmentVariableSets
+$tfstateBackendSource = Get-TfstateBackendSource `
+    -EnvironmentValues $selectedEnvironmentVariables `
+    -RepositoryValues $existingVariables `
+    -DefaultResourceGroup "rg-cna-$Environment-$BootstrapRegionShort-tfstate" `
+    -EnvironmentName $Environment `
+    -ExistingBackendChoice $ExistingTfstateBackend
+if ($tfstateBackendSource -eq "environment") {
+    $effectiveTfstateResourceGroup = [string]$selectedEnvironmentVariables["TFSTATE_RESOURCE_GROUP"]
+} elseif ($tfstateBackendSource -in @("repository", "adopted")) {
+    $effectiveTfstateResourceGroup = [string]$existingVariables["TFSTATE_RESOURCE_GROUP"]
+} else {
+    $effectiveTfstateResourceGroup = "rg-cna-$Environment-$BootstrapRegionShort-tfstate"
+}
+Confirm-TfstateResourceGroupContract `
+    -EnvironmentName $Environment `
+    -RegionShort $BootstrapRegionShort `
+    -ResourceGroupName $effectiveTfstateResourceGroup
+Write-Info "Terraform state backend for ${Environment}: $tfstateBackendSource"
+
+$legacyDockerHubSecretName = "DOCKERHUB" + "_USERNAME"
+$hadLegacyDockerHubSecret = $existingSecrets.ContainsKey($legacyDockerHubSecretName)
+Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
+$existingSecrets.Remove($legacyDockerHubSecretName)
+$createdGitHubEnvironments = [System.Collections.Generic.List[string]]::new()
+foreach ($environmentName in @("dev", "prod")) {
+    if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName $environmentName) {
+        $createdGitHubEnvironments.Add($environmentName) | Out-Null
+    }
+}
+
+# 'hub' is the approval gate for the prod apply job in workflow 210. It must
+# require a manual reviewer so prod never deploys unattended. Default the reviewer
+# to the repository owner; override by setting CNA_HUB_REVIEWERS (comma-separated
+# GitHub logins) in the environment before running this script.
+$hubReviewers = if (-not [string]::IsNullOrWhiteSpace($env:CNA_HUB_REVIEWERS)) {
+    @($env:CNA_HUB_REVIEWERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+} else {
+    @(($Repo -split '/')[0])
+}
+if (Confirm-GitHubEnvironment -RepoName $Repo -EnvironmentName "hub" -RequiredReviewers $hubReviewers) {
+    $createdGitHubEnvironments.Add("hub") | Out-Null
+}
+$githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
+
+$tenantId = ""
+$resolvedSubscriptionId = ""
+$resolvedSubscriptionName = ""
+$appId = ""
+$entraClientSecret = $null
+$entraAppCreated = $false
+$federatedCredentialSubjects = [System.Collections.Generic.List[string]]::new()
+$bootstrapWorkloadResourceGroup = ""
+$workloadResourceGroupScope = ""
+$bootstrapWorkloadResourceGroupStatus = "not-run"
+
 if (-not $SkipAzureSetup) {
     Write-Step "Preparing Azure OIDC app registration"
     $account = Initialize-AzLogin
 
     $account = Select-AzSubscription -CurrentAccount $account
+    $selectedSubscriptionId = [string]$account.id
+    if (-not (Test-NonzeroUuid -Value $selectedSubscriptionId)) {
+        throw "The selected Azure account did not contain a valid nonzero subscription UUID."
+    }
     & az account set --subscription $account.id | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to switch to subscription $($account.id)."
     }
     $account = Invoke-AzJson -Arguments @("account", "show")
+    if (-not $account -or [string]$account.id -ine $selectedSubscriptionId) {
+        throw "The active Azure subscription does not match the selected subscription '$selectedSubscriptionId'; refusing to create resources."
+    }
 
     $tenantId = [string]$account.tenantId
     $resolvedSubscriptionId = [string]$account.id
@@ -2063,6 +2648,71 @@ if (-not $SkipAzureSetup) {
     Write-Ok "Azure subscription: $($account.name) ($resolvedSubscriptionId)"
     Write-Ok "Azure tenant: $tenantId"
 
+    $subscriptionRegistryValues = Resolve-SubscriptionRegistry `
+        -EnvironmentName $Environment `
+        -CurrentSubscriptionId $resolvedSubscriptionId `
+        -ExistingVariables $existingVariables
+
+    # Existing configured backends are authoritative only when the complete
+    # location is present and the account/container are visible in the selected
+    # subscription. Otherwise fail before creating identities or resources; do
+    # not silently select a new account for existing state.
+    if ($tfstateBackendSource -in @("environment", "repository", "adopted")) {
+        $existingBackendValues = if ($tfstateBackendSource -eq "environment") {
+            $selectedEnvironmentVariables
+        } else {
+            $existingVariables
+        }
+        $backendConfigurationScope = if ($tfstateBackendSource -eq "environment") {
+            if ($Environment -eq "prod") {
+                "production environments 'prod' and 'hub'"
+            } else {
+                "environment '$Environment'"
+            }
+        } else {
+            "repository scope"
+        }
+        Confirm-ExistingConfiguredTfstateBackend `
+            -ConfigurationScope $backendConfigurationScope `
+            -SubscriptionId $resolvedSubscriptionId `
+            -ResourceGroupName ([string]$existingBackendValues["TFSTATE_RESOURCE_GROUP"]) `
+            -StorageAccountName ([string]$existingBackendValues["TFSTATE_STORAGE_ACCOUNT"]) `
+            -ContainerName ([string]$existingBackendValues["TFSTATE_CONTAINER"])
+    }
+
+    if ($tfstateBackendSource -eq "adopted") {
+        $adoptedTfstateGroup = [string]$existingVariables["TFSTATE_RESOURCE_GROUP"]
+        $adoptedTfstateAccount = [string]$existingVariables["TFSTATE_STORAGE_ACCOUNT"]
+        Write-Ok "Adopting the existing Terraform state backend $adoptedTfstateGroup/$adoptedTfstateAccount"
+    }
+} elseif ($tfstateBackendSource -eq "adopted") {
+    throw "-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup (the account must be in the subscription being installed); run without -SkipAzureSetup, or use -ExistingTfstateBackend Separate."
+}
+
+$githubAppName = "CNA Assessment Tool"
+Write-Info "Using GitHub App name: $githubAppName"
+$githubAppId = ""
+$githubAppSlug = ""
+$githubAppInstallationId = ""
+$githubAppStatus = "not-configured"
+$githubAppPrivateKey = $null
+$hasGitHubAppId = $existingSecrets.ContainsKey("GH_APP_ID")
+$hasGitHubAppPrivateKey = $existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY")
+Write-Step "Creating GitHub App"
+if ($hasGitHubAppId -or $hasGitHubAppPrivateKey) {
+    Write-Warn "Existing GitHub App secrets were found. They will be replaced with credentials from a newly created app."
+}
+Write-Info "The script will create a new GitHub App named '$githubAppName'."
+Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
+$repoUrl = "https://github.com/$Repo"
+$githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
+$githubAppId = $githubApp.AppId
+$githubAppSlug = $githubApp.Slug
+$githubAppPrivateKey = $githubApp.PrivateKey
+$githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
+$githubAppStatus = "created"
+
+if (-not $SkipAzureSetup) {
     # Created here (before the deploy SPs below) rather than at its old spot
     # further down, so the Dev/Prod SP for the environment THIS run targets
     # can be scoped to this RG instead of the whole subscription. See the
@@ -2145,7 +2795,7 @@ if (-not $SkipAzureSetup) {
     # appliance RG. The condition narrows it to the four roles Terraform
     # actually assigns ($script:CnaTerraformAssignableRoles) for both the create
     # and the delete action.
-    $cnaCustomRoleName = "CNA Terraform Workload Extras"
+    $cnaCustomRoleName = "CNA Terraform Workload Extras $($resolvedSubscriptionId.ToLowerInvariant())"
     Confirm-CnaCustomRole -Name $cnaCustomRoleName `
         -Description "PostgreSQL Flexible Server control plane + workload RG tag updates for CNA Terraform deploy identities. Azure has no built-in role granular to PostgreSQL Flexible Server management." `
         -Actions @(
@@ -2204,7 +2854,7 @@ if (-not $SkipAzureSetup) {
     New-DeployServicePrincipal -DisplayName "CNA Assessment Tool - $envDisplayName" `
         -Roles @("Reader") -Scope $subscriptionScope | Out-Null
 
-    $cnaTaRoleName = "CNA Traffic Analytics Enabler"
+    $cnaTaRoleName = "CNA Traffic Analytics Enabler $($resolvedSubscriptionId.ToLowerInvariant())"
     Confirm-CnaCustomRole -Name $cnaTaRoleName `
         -Description "Non-read actions Traffic Analytics enablement requires at subscription scope; Reader supplies the reads. See learn.microsoft.com/azure/network-watcher/rbac-permissions#traffic-analytics." `
         -Actions @(
@@ -2280,6 +2930,10 @@ if (-not $SkipAzureSetup) {
     $appId = Read-TextValue -Name "AZURE_CLIENT_ID" -Prompt "Azure OIDC app registration client ID" -Required
     $tenantId = Read-TextValue -Name "AZURE_TENANT_ID" -Prompt "Azure tenant ID" -Required
     $resolvedSubscriptionId = Read-TextValue -Name "AZURE_SUBSCRIPTION_ID" -Prompt "Azure subscription ID" -Required
+    $subscriptionRegistryValues = Resolve-SubscriptionRegistry `
+        -EnvironmentName $Environment `
+        -CurrentSubscriptionId $resolvedSubscriptionId `
+        -ExistingVariables $existingVariables
     $resolvedSubscriptionName = Read-TextValue -Name "AZURE_TARGET_SUBSCRIPTION_NAME" -Prompt "Azure subscription name (optional, for human-readable validation)" -Default "none"
     $nextAuthUrlForRedirect = if ($existingVariables.ContainsKey("CNA_NEXTAUTH_URL")) { [string]$existingVariables["CNA_NEXTAUTH_URL"] } else { "none" }
     # Without Azure setup we cannot create the three deploy SPs; fall back to the
@@ -2370,7 +3024,7 @@ $variableDefaults = [ordered]@{
     TFSTATE_RESOURCE_GROUP         = "rg-cna-$Environment-$BootstrapRegionShort-tfstate"
     TFSTATE_STORAGE_ACCOUNT        = $defaultTfstateStorage
     TFSTATE_CONTAINER              = "tfstate"
-    AZURE_TARGET_SUBSCRIPTION_NAME = $(if ([string]::IsNullOrWhiteSpace($resolvedSubscriptionName)) { "none" } else { $resolvedSubscriptionName })
+    AZURE_TARGET_SUBSCRIPTION_NAME = "none"
     CNA_ENTRA_CLIENT_ID            = $appId
     CNA_NEXTAUTH_URL               = $nextAuthUrlForRedirect
     CNA_AI_ENGINE_DEFAULT          = "azure-openai"
@@ -2401,6 +3055,21 @@ foreach ($entry in $variableDefaults.GetEnumerator()) {
     $existingValue = if ($exists) { [string]$existingVariables[$entry.Key] } else { "" }
     $variableValues[$entry.Key] = Get-DesiredTextValue -Name $entry.Key -ExistingValue $existingValue -DefaultValue ([string]$entry.Value)
 }
+$tfstateValues = Resolve-TfstateBackendValues `
+    -EnvironmentValues $selectedEnvironmentVariables `
+    -RepositoryValues $existingVariables `
+    -Defaults $variableDefaults `
+    -EnvironmentName $Environment `
+    -ExistingBackendChoice $ExistingTfstateBackend
+foreach ($entry in $tfstateValues.GetEnumerator()) {
+    Write-Info "Resolved $($entry.Key) for $Environment = $($entry.Value)"
+    $variableValues[$entry.Key] = $entry.Value
+}
+
+# A repository-level name cannot identify which environment it was set for.
+# Disable that optional check there; each selected environment gets its own
+# resolved name below, while the repository-level subscription ID remains checked.
+$variableValues["AZURE_TARGET_SUBSCRIPTION_NAME"] = "none"
 
 # CNA_ENTRA_CLIENT_ID is exempt from the keep-existing convention above: this
 # script just resolved (or created) the NextAuth app registration by display
@@ -2440,6 +3109,10 @@ if (-not $SkipAzureSetup) {
     }
 }
 
+foreach ($registryEntry in $subscriptionRegistryValues.GetEnumerator()) {
+    $variableValues[$registryEntry.Key] = [string]$registryEntry.Value
+}
+
 $dockerHubSecretValues = Read-DockerHubSecretValues `
     -Namespace ([string]$variableValues["DOCKERHUB_NAMESPACE"]) `
     -TokenExists ($existingSecrets.ContainsKey("DOCKERHUB_TOKEN") -and -not $hadLegacyDockerHubSecret)
@@ -2452,7 +3125,12 @@ if ([string]::IsNullOrWhiteSpace($bootstrapWorkloadResourceGroup)) {
 }
 $bootstrapTfstateResourceGroup = [string]$variableValues["TFSTATE_RESOURCE_GROUP"]
 $bootstrapTfstateContainer = [string]$variableValues["TFSTATE_CONTAINER"]
-$bootstrapTfstateStorageAccount = Get-AvailableStorageAccountName -BaseName ([string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]) -ResourceGroupName $bootstrapTfstateResourceGroup
+$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -in @("adopted", "environment", "repository")) {
+    # Never rename an adopted account: a "taken" name is the account itself.
+    [string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]
+} else {
+    Get-AvailableStorageAccountName -BaseName ([string]$variableValues["TFSTATE_STORAGE_ACCOUNT"]) -ResourceGroupName $bootstrapTfstateResourceGroup
+}
 $variableValues["TFSTATE_STORAGE_ACCOUNT"] = $bootstrapTfstateStorageAccount
 Write-Info "Resolved TFSTATE_STORAGE_ACCOUNT = $bootstrapTfstateStorageAccount"
 $bootstrapTfstateResourceStatus = [pscustomobject]@{
@@ -2495,12 +3173,63 @@ foreach ($envEntry in $envClientIds.GetEnumerator()) {
     }
 }
 
+# Environment jobs resolve this secret in preference to the repository-scoped
+# value. Prod's approval-gated apply runs in `hub`, so it must use the same
+# subscription as the prod environment. Leave the other target environment's
+# secret untouched so a one-environment bootstrap cannot rewrite its identity.
+foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
+    -EnvironmentName $Environment `
+    -SubscriptionId $resolvedSubscriptionId)) {
+    if (Set-GitHubSecret -Name "AZURE_SUBSCRIPTION_ID" `
+        -Value $subscriptionSecret.SubscriptionId `
+        -RepoName $Repo `
+        -EnvironmentName $subscriptionSecret.EnvironmentName) {
+        $setSecretCount++
+        Write-Ok "Set env secret: AZURE_SUBSCRIPTION_ID (env:$($subscriptionSecret.EnvironmentName))"
+    }
+}
+
 Write-Step "Writing GitHub Variables"
 $setVariableCount = 0
 foreach ($entry in $variableValues.GetEnumerator()) {
+    # The repository copy of the backend location is only a fallback for jobs
+    # without `environment:` (workflow 100). Never overwrite one that exists:
+    # it may name the peer environment's backend.
+    if ((Get-TfstateVariableNames) -contains $entry.Key) {
+        if ($existingVariables.ContainsKey($entry.Key)) {
+            Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"
+        }
+        continue
+    }
     if (Set-GitHubVariable -Name $entry.Key -Value $entry.Value -RepoName $Repo) {
         $setVariableCount++
         Write-Ok "Set variable: $($entry.Key) = $($entry.Value)"
+    }
+}
+
+$environmentSubscriptionName = if ([string]::IsNullOrWhiteSpace($resolvedSubscriptionName)) { "none" } else { $resolvedSubscriptionName.Trim() }
+$environmentSubscriptionTargets = @(Get-SubscriptionSecretEnvironments `
+    -EnvironmentName $Environment `
+    -SubscriptionId $resolvedSubscriptionId)
+foreach ($subscriptionSecret in $environmentSubscriptionTargets) {
+    if (Set-GitHubVariable -Name "AZURE_TARGET_SUBSCRIPTION_NAME" `
+        -Value $environmentSubscriptionName `
+        -RepoName $Repo `
+        -EnvironmentName $subscriptionSecret.EnvironmentName) {
+        $setVariableCount++
+        Write-Ok "Set env variable: AZURE_TARGET_SUBSCRIPTION_NAME (env:$($subscriptionSecret.EnvironmentName))"
+    }
+}
+$synchronizedTfstateVariableCount = Set-SynchronizedTfstateEnvironmentVariables `
+    -EnvironmentNames @($environmentSubscriptionTargets.EnvironmentName) `
+    -Values $variableValues `
+    -ExistingVariableSets $selectedEnvironmentVariableSets `
+    -ExistingRepositoryValues $existingVariables `
+    -RepoName $Repo
+$setVariableCount += $synchronizedTfstateVariableCount
+foreach ($environmentName in @($environmentSubscriptionTargets.EnvironmentName)) {
+    foreach ($tfstateName in (Get-TfstateVariableNames)) {
+        Write-Ok "Synchronized env variable: $tfstateName (env:$environmentName)"
     }
 }
 

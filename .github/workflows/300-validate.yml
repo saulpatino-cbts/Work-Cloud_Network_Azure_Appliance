@@ -84,6 +84,8 @@ jobs:
         run: bash scripts/ci/test_verify_image_signature.sh
       - name: Test client configuration validation
         run: bash scripts/ci/test_validate_client_config.sh
+      - name: Test distinct dev/prod subscription guard
+        run: bash scripts/ci/test_assert_distinct_azure_subscriptions.sh
       - name: Runner firewall lease regression tests
         run: bash scripts/ci/test_runner_firewall_window.sh
       - name: Bootstrap preflight regression tests

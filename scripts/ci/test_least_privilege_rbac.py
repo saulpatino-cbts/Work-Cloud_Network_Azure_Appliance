@@ -78,10 +78,13 @@ comment-based help at the top of each script — which still has to *describe* t
 option — is never mistaken for code. A `#` inside a line is left alone: it is far more often
 inside a string than starting a trailing comment in these two files.
 
-Standard library only: CI runs this with a bare `python3`.
+Python dependencies are standard-library only. The bootstrap behavior probes
+also require PowerShell Core (`pwsh`), available on the `ubuntu-latest` runner.
 """
 
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -647,6 +650,728 @@ class GatewayBgpDepthOptInTests(unittest.TestCase):
                 )
 
 
+def run_bootstrap_powershell_functions(function_names, assertions):
+    powershell = shutil.which("pwsh")
+    if powershell is None:
+        raise AssertionError("pwsh is required to exercise bootstrap PowerShell contracts")
+    quoted_path = str(BOOTSTRAP).replace("'", "''")
+    names = ", ".join("'%s'" % name for name in function_names)
+    command = r"""
+$ErrorActionPreference = 'Stop'
+$source = Get-Content -LiteralPath '%s' -Raw
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
+$requestedNames = @(%s)
+$functionNodes = $ast.FindAll({ param($candidate) $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+foreach ($node in $functionNodes) {
+    if ($requestedNames -contains $node.Name) { Invoke-Expression $node.Extent.Text }
+}
+%s
+exit 0
+""" % (quoted_path, names, assertions)
+    return subprocess.run(
+        [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+class BootstrapSubscriptionRegistryTests(unittest.TestCase):
+    def assert_powershell_passes(self, function_names, assertions):
+        result = run_bootstrap_powershell_functions(function_names, assertions)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_scoped_subscription_secret_write_uses_the_environment_mapping(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        for required in (
+            "foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments",
+            'Set-GitHubSecret -Name "AZURE_SUBSCRIPTION_ID"',
+            "-Value $subscriptionSecret.SubscriptionId",
+            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, source)
+
+    def test_subscription_name_is_scoped_and_repository_fallback_disabled(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertIn('$variableValues["AZURE_TARGET_SUBSCRIPTION_NAME"] = "none"', source)
+        name_write = source.index('Set-GitHubVariable -Name "AZURE_TARGET_SUBSCRIPTION_NAME"')
+        self.assertIn(
+            "Get-SubscriptionSecretEnvironments",
+            source[name_write - 200:name_write],
+        )
+        self.assertIn(
+            "-EnvironmentName $subscriptionSecret.EnvironmentName",
+            source[name_write:name_write + 300],
+        )
+        self.assert_powershell_passes(
+            ["Set-GitHubVariable", "Get-SubscriptionSecretEnvironments"],
+            r"""
+$global:Calls = @()
+function Invoke-Gh { param([string[]]$Arguments) $global:Calls += ,$Arguments }
+foreach ($envName in @('dev', 'prod')) {
+    foreach ($target in (Get-SubscriptionSecretEnvironments -EnvironmentName $envName -SubscriptionId '33333333-3333-4333-8333-333333333333')) {
+        Set-GitHubVariable -Name 'AZURE_TARGET_SUBSCRIPTION_NAME' -Value $envName -RepoName 'owner/repo' -EnvironmentName $target.EnvironmentName | Out-Null
+    }
+}
+if ($global:Calls.Count -ne 3) { throw 'Unexpected environment variable writes.' }
+if (($global:Calls | ForEach-Object { $_[-1] }) -join ',' -ne 'dev,prod,hub') {
+    throw 'Environment variable writes did not follow subscription secret scopes.'
+}
+if (@($global:Calls | Where-Object { $_ -notcontains '--env' }).Count -ne 0) {
+    throw 'Environment name was written at repository scope.'
+}
+Set-GitHubVariable -Name 'EXAMPLE' -Value 'value' -RepoName 'owner/repo' | Out-Null
+if ($global:Calls[-1] -contains '--env') { throw 'Repository variable changed scope.' }
+""",
+        )
+
+    def test_tfstate_backend_is_resolved_per_environment_and_never_adopts_the_peer(self):
+        # With dev and prod in separate subscriptions (#29), a repository-wide
+        # backend location can serve only one of them: a dev-then-prod install
+        # pointed prod at dev's state resource group. Resolve per environment.
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Get-TfstateBackendSource", "Resolve-TfstateBackendValues"],
+            r"""
+$defaults = [ordered]@{
+    TFSTATE_RESOURCE_GROUP  = 'rg-cna-prod-eus2-tfstate'
+    TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstate'
+    TFSTATE_CONTAINER       = 'tfstate'
+}
+$peerRepo = @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-dev-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnadevtfstate'; TFSTATE_CONTAINER = 'tfstate' }
+$partialRepoRefused = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+} catch { $partialRepoRefused = $_.Exception.Message -match 'repository has only some TFSTATE_' }
+if (-not $partialRepoRefused) { throw 'a partial repository backend was accepted' }
+# A pre-#29 dev-then-prod install keeps prod's state in that shared backend:
+# neither adopting it nor silently replacing it with an empty one is safe.
+$refused = $false
+try { Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' | Out-Null } catch { $refused = $_.Exception.Message -match '-ExistingTfstateBackend Adopt' }
+if (-not $refused) { throw 'an ambiguous repository backend was resolved without an explicit choice' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-prod-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate') { throw "Separate did not use this environment's defaults: $($r | Out-String)" }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $peerRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Adopt'
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-cna-dev-eus2-tfstate' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnadevtfstate') { throw "Adopt did not keep the existing backend: $($r | Out-String)" }
+
+$ownRepo = @{ TFSTATE_RESOURCE_GROUP = 'RG-CNA-PROD-EUS2-TFSTATE'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults
+if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstatex1' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "legacy same-environment backend was not kept: $($r | Out-String)" }
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues $ownRepo -Defaults $defaults -ExistingBackendChoice 'Separate'
+if ($r.TFSTATE_STORAGE_ACCOUNT -ne 'stcnaprodtfstate' -or $r.TFSTATE_CONTAINER -ne 'tfstate') { throw "Separate did not select a new backend for a legacy repository-scoped location: $($r | Out-String)" }
+
+$envValues = @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom'; TFSTATE_CONTAINER = 'state' }
+$r = Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults
+if ($r.TFSTATE_RESOURCE_GROUP -ne 'rg-custom' -or $r.TFSTATE_STORAGE_ACCOUNT -ne 'stcustom' -or $r.TFSTATE_CONTAINER -ne 'state') { throw "environment values did not win: $($r | Out-String)" }
+# Separate must not silently drop an environment's own custom backend: it may
+# hold that environment's state (#153 review F1). Name it and stop.
+$replaceRefused = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues $envValues -RepositoryValues $ownRepo -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+} catch { $replaceRefused = $_.Exception.Message -match 'would replace GitHub environment' -and $_.Exception.Message -match 'rg-custom/stcustom/state' }
+if (-not $replaceRefused) { throw 'Separate replaced a custom environment backend without naming it' }
+# Even inside the default resource group the account or container may be custom.
+foreach ($existingEnv in @(
+    @{ TFSTATE_RESOURCE_GROUP = 'rg-cna-prod-eus2-tfstate'; TFSTATE_STORAGE_ACCOUNT = 'stcnaprodtfstatex1'; TFSTATE_CONTAINER = 'state' },
+    @{ TFSTATE_STORAGE_ACCOUNT = 'stcustom' }
+)) {
+    $replaceRefused = $false
+    try {
+        Resolve-TfstateBackendValues -EnvironmentValues $existingEnv -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' -ExistingBackendChoice 'Separate' | Out-Null
+    } catch { $replaceRefused = $_.Exception.Message -match 'would replace GitHub environment' }
+    if (-not $replaceRefused) { throw "Separate replaced an existing environment backend: $($existingEnv | Out-String)" }
+}
+$partialEnvironment = $false
+try {
+    Resolve-TfstateBackendValues -EnvironmentValues @{ TFSTATE_RESOURCE_GROUP = 'rg-custom'; TFSTATE_STORAGE_ACCOUNT = 'stcustom' } -RepositoryValues @{} -Defaults $defaults -EnvironmentName 'prod' | Out-Null
+} catch { $partialEnvironment = $_.Exception.Message -match 'only some TFSTATE_' }
+if (-not $partialEnvironment) { throw 'a partial environment backend was accepted without a migration choice' }
+
+$r = Resolve-TfstateBackendValues -EnvironmentValues @{} -RepositoryValues @{} -Defaults $defaults
+if (($r.Keys -join ',') -ne 'TFSTATE_RESOURCE_GROUP,TFSTATE_STORAGE_ACCOUNT,TFSTATE_CONTAINER') { throw 'unexpected keys' }
+""",
+        )
+
+    def test_production_backend_resolves_prod_and_hub_together(self):
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Get-TfstateEnvironmentNames", "Resolve-TfstateEnvironmentValues"],
+            r"""
+$complete = @{
+    TFSTATE_RESOURCE_GROUP = 'rg-production'
+    TFSTATE_STORAGE_ACCOUNT = 'stproduction'
+    TFSTATE_CONTAINER = 'state'
+}
+$scopes = [ordered]@{ prod = @{}; hub = $complete }
+$resolved = Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $scopes
+if ($resolved.TFSTATE_STORAGE_ACCOUNT -ne 'stproduction') {
+    throw 'A backend configured only in hub was not resolved for production.'
+}
+$scopes.prod = $complete
+$resolved = Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $scopes
+if ($resolved.TFSTATE_RESOURCE_GROUP -ne 'rg-production') {
+    throw 'Matching prod/hub backend values were not accepted.'
+}
+$conflict = [ordered]@{
+    prod = $complete
+    hub = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-other'
+        TFSTATE_STORAGE_ACCOUNT = 'stproduction'
+        TFSTATE_CONTAINER = 'state'
+    }
+}
+$refused = $false
+try { Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $conflict | Out-Null }
+catch { $refused = $_.Exception.Message -match 'conflicting TFSTATE_' -and $_.Exception.Message -match 'prod.*hub' }
+if (-not $refused) { throw 'Conflicting prod/hub backend values were accepted.' }
+$partial = [ordered]@{
+    prod = @{ TFSTATE_STORAGE_ACCOUNT = 'stproduction' }
+    hub = @{}
+}
+$refused = $false
+try { Resolve-TfstateEnvironmentValues -EnvironmentName prod -VariableSets $partial | Out-Null }
+catch { $refused = $_.Exception.Message -match "environment 'prod' has only some TFSTATE_" }
+if (-not $refused) { throw 'Partial production backend settings were accepted.' }
+$names = @(Get-TfstateEnvironmentNames -EnvironmentName prod)
+if (($names -join ',') -ne 'prod,hub') { throw 'Prod does not resolve both production scopes.' }
+$devNames = @(Get-TfstateEnvironmentNames -EnvironmentName dev)
+if (($devNames -join ',') -ne 'dev') { throw 'Dev unexpectedly resolved production scopes.' }
+""",
+        )
+
+    def test_backend_resource_group_must_match_downstream_workflow_contract(self):
+        self.assert_powershell_passes(
+            ["Confirm-TfstateResourceGroupContract"],
+            r"""
+Confirm-TfstateResourceGroupContract -EnvironmentName prod -RegionShort eus -ResourceGroupName rg-cna-prod-eus-tfstate
+$refused = $false
+try {
+    Confirm-TfstateResourceGroupContract -EnvironmentName prod -RegionShort eus -ResourceGroupName rg-custom
+} catch {
+    $refused = $_.Exception.Message -match "require 'rg-cna-prod-eus-tfstate'" -and
+        $_.Exception.Message -match '-ExistingTfstateBackend Separate' -and
+        $_.Exception.Message -match 'terraform init -migrate-state'
+}
+if (-not $refused) { throw 'A custom backend resource group was accepted without a migration remedy.' }
+""",
+        )
+
+    def test_bootstrap_region_matches_repository_and_both_production_scopes(self):
+        self.assert_powershell_passes(
+            ["Confirm-BootstrapRegionShort"],
+            r"""
+$repository = @{ AZURE_REGION_SHORT = 'eus' }
+$environments = [ordered]@{ prod = @{}; hub = @{ AZURE_REGION_SHORT = 'eus' } }
+Confirm-BootstrapRegionShort -RegionShort eus -RepositoryValues $repository -EnvironmentVariableSets $environments
+Confirm-BootstrapRegionShort -RegionShort weu -RepositoryValues @{} -EnvironmentVariableSets @{}
+
+$refused = $false
+try {
+    Confirm-BootstrapRegionShort -RegionShort weu -RepositoryValues $repository -EnvironmentVariableSets @{}
+} catch {
+    $refused = $_.Exception.Message -match "repository's AZURE_REGION_SHORT"
+}
+if (-not $refused) { throw 'A new backend could conflict with the retained repository region.' }
+
+foreach ($scope in 'prod', 'hub') {
+    $mismatch = @{ prod = @{}; hub = @{} }
+    $mismatch[$scope]['AZURE_REGION_SHORT'] = 'weu'
+    $refused = $false
+    try {
+        Confirm-BootstrapRegionShort -RegionShort eus -RepositoryValues $repository -EnvironmentVariableSets $mismatch
+    } catch {
+        $refused = $_.Exception.Message -match "GitHub environment '$scope'"
+    }
+    if (-not $refused) { throw "A conflicting region override in $scope was accepted." }
+}
+""",
+        )
+
+    def test_production_backend_writes_roll_back_a_partial_sync(self):
+        self.assert_powershell_passes(
+            ["Get-TfstateVariableNames", "Set-SynchronizedTfstateEnvironmentVariables"],
+            r"""
+$values = @{
+    TFSTATE_RESOURCE_GROUP = 'rg-new'
+    TFSTATE_STORAGE_ACCOUNT = 'stnew'
+    TFSTATE_CONTAINER = 'state-new'
+}
+$existing = [ordered]@{
+    prod = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-old'
+        TFSTATE_STORAGE_ACCOUNT = 'stold'
+        TFSTATE_CONTAINER = 'state-old'
+    }
+    hub = @{
+        TFSTATE_RESOURCE_GROUP = 'rg-old'
+        TFSTATE_STORAGE_ACCOUNT = 'stold'
+        TFSTATE_CONTAINER = 'state-old'
+    }
+}
+$global:Writes = @()
+$global:FailOnce = $true
+$global:FailAtRepository = $false
+function Set-GitHubVariable {
+    param([string]$Name, [string]$Value, [string]$RepoName, [string]$EnvironmentName)
+    if ($global:FailAtRepository -and [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+        $global:FailAtRepository = $false
+        throw 'simulated repository write failure'
+    }
+    if ($global:FailOnce -and $EnvironmentName -eq 'hub' -and $Name -eq 'TFSTATE_RESOURCE_GROUP') {
+        $global:FailOnce = $false
+        throw 'simulated write failure'
+    }
+    $global:Writes += "$EnvironmentName/$Name=$Value"
+    return $true
+}
+function Remove-GitHubVariable {
+    param([string]$Name, [string]$RepoName, [string]$EnvironmentName)
+    $global:Writes += "delete:$EnvironmentName/$Name"
+    return $true
+}
+$refused = $false
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existing `
+        -RepoName owner/repo | Out-Null
+} catch { $refused = $_.Exception.Message -match 'synchronize Terraform backend variables' }
+if (-not $refused) { throw 'A failed synchronized write did not stop setup.' }
+$rollbacks = @($global:Writes | Select-Object -Skip 3)
+if ($rollbacks.Count -ne 3 -or ($rollbacks -join ',') -notmatch 'prod/TFSTATE_CONTAINER=state-old') {
+    throw "Completed production writes were not rolled back: $($global:Writes -join ',')"
+}
+$existingWithoutPrevious = [ordered]@{ prod = @{}; hub = @{} }
+$global:Writes = @()
+$global:FailOnce = $true
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existingWithoutPrevious `
+        -RepoName owner/repo | Out-Null
+} catch {}
+if (@($global:Writes | Where-Object { $_ -like 'delete:prod/*' }).Count -ne 3) {
+    throw "Newly created production variables were not removed during rollback: $($global:Writes -join ',')"
+}
+$global:Writes = @()
+$global:FailOnce = $false
+$global:FailAtRepository = $true
+try {
+    Set-SynchronizedTfstateEnvironmentVariables `
+        -EnvironmentNames @('prod', 'hub') `
+        -Values $values `
+        -ExistingVariableSets $existingWithoutPrevious `
+        -ExistingRepositoryValues @{} `
+        -RepoName owner/repo | Out-Null
+} catch {}
+if (@($global:Writes | Where-Object { $_ -like 'delete:prod/*' -or $_ -like 'delete:hub/*' }).Count -ne 6) {
+    throw "Environment writes were not rolled back after a repository write failed: $($global:Writes -join ',')"
+}
+""",
+        )
+
+    def test_existing_environment_backend_is_verified_before_it_can_be_reused(self):
+        self.assert_powershell_passes(
+            ["Confirm-ExistingConfiguredTfstateBackend"],
+            r"""
+function Write-Ok { param([string]$Message) }
+$global:StorageRc = 0
+$global:ContainerRc = 0
+$global:ContainerResult = 'true'
+$global:Calls = @()
+function az {
+    $global:Calls += ,($args -join ' ')
+    if ($args -contains 'show') {
+        $global:LASTEXITCODE = $global:StorageRc
+        if ($global:StorageRc -eq 0) { return '/subscriptions/sub-id/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/account' }
+        return ''
+    }
+    if ($args -contains 'exists') {
+        $global:LASTEXITCODE = $global:ContainerRc
+        return $global:ContainerResult
+    }
+    throw "Unexpected Azure command: $args"
+}
+Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId 'sub-id' `
+    -ResourceGroupName rg -StorageAccountName account -ContainerName state
+if ($global:Calls.Count -ne 2) { throw 'Both existing backend resources must be verified.' }
+if (@($global:Calls | Where-Object { $_ -notmatch '--subscription sub-id' }).Count -ne 0) {
+    throw 'Backend verification did not pin the selected subscription.'
+}
+$global:StorageRc = 1
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope 'repository scope' -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'could not be found in subscription sub-id' -and $_.Exception.Message -match 'dispatch 000' }
+if (-not $refused) { throw 'An unverified storage account was accepted.' }
+$global:StorageRc = 0
+$global:ContainerResult = 'false'
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'container configured at environment' }
+if (-not $refused) { throw 'An unverified state container was accepted.' }
+$global:ContainerResult = 'true'
+$global:ContainerRc = 1
+$refused = $false
+try {
+    Confirm-ExistingConfiguredTfstateBackend -ConfigurationScope "environment 'prod'" -SubscriptionId sub-id `
+        -ResourceGroupName rg -StorageAccountName account -ContainerName state
+} catch { $refused = $_.Exception.Message -match 'container configured at environment' }
+if (-not $refused) { throw 'A failed container lookup was accepted.' }
+""",
+        )
+
+    def test_tfstate_backend_choice_is_settled_before_anything_irreversible(self):
+        # The refusal and the Adopt check must fire before the GitHub App, the
+        # Entra secret and the role assignments exist, or a refused run leaves
+        # orphaned credentials behind (#153 review N1/N2).
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        early = source.index("$tfstateBackendSource = Get-TfstateBackendSource `")
+        region_contract = source.index("Confirm-BootstrapRegionShort `")
+        contract = source.index("Confirm-TfstateResourceGroupContract `", early)
+        verify_backend = source.index('if ($tfstateBackendSource -in @("environment", "repository", "adopted"))')
+        adopt = source.index("if ($tfstateBackendSource -eq \"adopted\") {")
+        app = source.index("$githubApp = New-GitHubAppViaManifest")
+        workload_group = source.index('Write-Step "Ensuring workload resource group"')
+        region = source.index('Write-Step "Choosing your Azure region"')
+        self.assertLess(region, early, "the default backend name needs the region short code")
+        self.assertLess(region, region_contract)
+        self.assertLess(region_contract, early, "both Adopt and Separate require a compatible region")
+        self.assertLess(contract, source.index("Remove-GitHubSecretIfExists -Name $legacyDockerHubSecretName"))
+        self.assertLess(early, app)
+        self.assertLess(contract, app, "unsupported resource groups must stop before any provisioned resources")
+        self.assertLess(verify_backend, app)
+        self.assertLess(adopt, app)
+        self.assertLess(adopt, workload_group)
+        self.assertIn(
+            "Confirm-ExistingConfiguredTfstateBackend",
+            source[verify_backend:adopt],
+            "every existing backend must verify its account and container in the selected subscription",
+        )
+        self.assertIn("-ExistingTfstateBackend Adopt cannot be verified with -SkipAzureSetup", source)
+        verify = source.index("    if ($tfstateBackendSource -in @(\"environment\", \"repository\", \"adopted\")) {")
+        self.assertLess(verify, app)
+        self.assertIn(
+            'if ($tfstateBackendSource -eq "environment") {\n            $selectedEnvironmentVariables\n        } else {\n            $existingVariables\n        }',
+            source[verify:verify + 600],
+            "an environment backend must be verified from the synchronized environment values",
+        )
+        self.assertIn(
+            "foreach ($tfstateEnvironmentName in (Get-TfstateEnvironmentNames -EnvironmentName $Environment))",
+            source,
+            "prod must read both prod and hub before resolving or writing either scope",
+        )
+        self.assertIn(
+            "Resolve-TfstateEnvironmentValues `",
+            source,
+            "environment-scoped backend copies must be reconciled before use",
+        )
+
+    def test_tfstate_backend_is_written_to_the_environment_and_repository_copy_kept(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertIn("Resolve-TfstateBackendValues `", source)
+        self.assertIn(
+            "if ((Get-TfstateVariableNames) -contains $entry.Key)",
+            source,
+            "repository TFSTATE_* values must be synchronized through the rollback transaction",
+        )
+        self.assertIn(
+            'Write-Host "    [KEEP] $($entry.Key) (repository fallback; the environment copy is written below)"',
+            source,
+            "an existing repository TFSTATE_* value may name the peer's backend and must not be overwritten",
+        )
+        self.assertIn(
+            "-ExistingBackendChoice $ExistingTfstateBackend",
+            source,
+            "the operator's Adopt/Separate choice must reach the resolver",
+        )
+        self.assertIn(
+            "    $pages = @($pages)\n    if ($pages.Count -eq 0) {",
+            source,
+            "Windows PowerShell 5.1 unrolls a one-page listing; .Count needs the re-wrap",
+        )
+        env_write = source.index("Set-SynchronizedTfstateEnvironmentVariables `")
+        self.assertIn(
+            "$bootstrapTfstateStorageAccount = if ($tfstateBackendSource -in @(\"adopted\", \"environment\", \"repository\")) {",
+            source,
+            "an adopted or verified configured account must keep its name; Get-AvailableStorageAccountName would rename it",
+        )
+        self.assertIn("$environmentSubscriptionTargets = @(Get-SubscriptionSecretEnvironments", source[env_write - 1800:env_write])
+        self.assertIn(
+            "-EnvironmentNames @($environmentSubscriptionTargets.EnvironmentName)",
+            source[env_write:env_write + 400],
+        )
+        self.assertIn(
+            "-ExistingRepositoryValues $existingVariables",
+            source[env_write:env_write + 600],
+            "repository fallback writes must participate in the synchronization rollback",
+        )
+
+    def test_environment_variable_listing_fails_on_command_error(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 1 }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected the failed variable listing to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'Failed to list variables') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_fails_on_empty_response(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0 }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected the empty variable listing to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'returned an empty response') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_accepts_a_valid_empty_array(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0; return '[]' }
+$names = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($names.Count -ne 0) { throw 'A valid empty variable array should produce no names.' }
+""",
+        )
+
+    def test_environment_variable_listing_rejects_malformed_json(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 0; return 'not-json' }
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Expected malformed variable JSON to be rejected.'
+} catch {
+    if ($_.Exception.Message -notmatch 'returned malformed JSON') { throw }
+}
+""",
+        )
+
+    def test_current_registration_must_match_selected_subscription(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+$global:PromptIndex = 0
+$global:Warnings = [System.Collections.Generic.List[string]]::new()
+$current = '33333333-3333-4333-8333-333333333333'
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    if ($Name -eq 'CNA_AZURE_SUBSCRIPTION_ID_DEV') {
+        $global:PromptIndex++
+        if ($global:PromptIndex -eq 1) { return '55555555-5555-4555-8555-555555555555' }
+        return $Default
+    }
+    return $Default
+}
+function Write-Warn { param([string]$Message) $global:Warnings.Add($Message) }
+function Write-Info { param([string]$Message) }
+$registry = Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+    -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = '77777777-7777-4777-8777-777777777777' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_DEV'] -ne $current) { throw 'The target registry did not match the selected subscription.' }
+if ($global:Warnings.Count -ne 1 -or $global:PromptIndex -ne 2) { throw 'The mismatched target was not rejected before accepting the selected ID.' }
+""",
+        )
+
+    def test_valid_existing_peer_collision_is_not_prompted_away(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+$global:PromptNames = [System.Collections.Generic.List[string]]::new()
+$current = '33333333-3333-4333-8333-333333333333'
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    $global:PromptNames.Add($Name)
+    return $Default
+}
+function Write-Warn { param([string]$Message) }
+function Write-Info { param([string]$Message) }
+try {
+    Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+        -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = $current } | Out-Null
+    throw 'Expected a valid peer collision to fail.'
+} catch {
+    if ($_.Exception.Message -notmatch 'already registered to the selected dev subscription') { throw }
+}
+if ($global:PromptNames.Count -ne 1 -or $global:PromptNames[0] -ne 'CNA_AZURE_SUBSCRIPTION_ID_DEV') {
+    throw 'The colliding peer registration was offered for replacement.'
+}
+""",
+        )
+
+    def test_invalid_peer_registration_can_be_replaced(self):
+        self.assert_powershell_passes(
+            ["Test-NonzeroUuid", "Resolve-SubscriptionRegistry"],
+            r"""
+function Read-TextValue {
+    param([string]$Name, [string]$Prompt, [string]$Default = '', [switch]$Required)
+    if ($Name -eq 'CNA_AZURE_SUBSCRIPTION_ID_PROD') { return '55555555-5555-4555-8555-555555555555' }
+    return $Default
+}
+function Write-Warn { param([string]$Message) }
+function Write-Info { param([string]$Message) }
+$current = '33333333-3333-4333-8333-333333333333'
+$registry = Resolve-SubscriptionRegistry -EnvironmentName dev -CurrentSubscriptionId $current `
+    -ExistingVariables @{ CNA_AZURE_SUBSCRIPTION_ID_PROD = '00000000-0000-0000-0000-000000000000' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_DEV'] -ne $current) { throw 'The target registration changed.' }
+if ($registry['CNA_AZURE_SUBSCRIPTION_ID_PROD'] -ne '55555555-5555-4555-8555-555555555555') {
+    throw 'The invalid peer registration was not replaced.'
+}
+""",
+        )
+
+    def test_environment_listing_collects_later_pages(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironments"],
+            r"""
+$global:LASTEXITCODE = 0
+$global:GHArgs = @()
+function gh {
+    $global:GHArgs = $args
+    $global:LASTEXITCODE = 0
+    return '[{"environments":[{"name":"dev"}]},{"environments":[{"name":"prod"},{"name":"hub"}]}]'
+}
+$names = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if (($names -join ',') -ne 'dev,hub,prod') { throw 'An environment from a later page was omitted.' }
+if ($global:GHArgs -notcontains '--paginate' -or $global:GHArgs -notcontains '--slurp') {
+    throw 'Environment discovery did not request every page.'
+}
+""",
+        )
+
+    def test_subscription_secret_mapping_is_dev_vs_prod_and_hub(self):
+        self.assert_powershell_passes(
+            ["Get-SubscriptionSecretEnvironments"],
+            r"""
+$dev = @(Get-SubscriptionSecretEnvironments -EnvironmentName dev -SubscriptionId '33333333-3333-4333-8333-333333333333')
+$prod = @(Get-SubscriptionSecretEnvironments -EnvironmentName prod -SubscriptionId '55555555-5555-4555-8555-555555555555')
+if ($dev.Count -ne 1 -or $dev[0].EnvironmentName -ne 'dev' -or
+    $dev[0].SubscriptionId -ne '33333333-3333-4333-8333-333333333333') { throw 'Dev secret scope is incorrect.' }
+if ($prod.Count -ne 2 -or ($prod.EnvironmentName -join ',') -ne 'prod,hub' -or
+    @($prod | Where-Object { $_.SubscriptionId -ne '55555555-5555-4555-8555-555555555555' }).Count -ne 0) {
+    throw 'Prod/hub secret scope is incorrect.'
+}
+""",
+        )
+
+
+class BootstrapCustomRoleSubscriptionTests(unittest.TestCase):
+    def test_role_names_include_normalized_subscription_and_are_reused_for_assignment(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        for variable, prefix in (
+            ("cnaCustomRoleName", "CNA Terraform Workload Extras"),
+            ("cnaTaRoleName", "CNA Traffic Analytics Enabler"),
+        ):
+            self.assertIn(
+                f'${variable} = "{prefix} $($resolvedSubscriptionId.ToLowerInvariant())"',
+                source,
+            )
+            self.assertIn(f"Confirm-CnaCustomRole -Name ${variable}", source)
+        self.assertIn("        $cnaCustomRoleName,", source)
+        self.assertIn("-Roles @($cnaTaRoleName) -Scope $subscriptionScope", source)
+
+
+class BootstrapJsonArrayCompatibilityTests(unittest.TestCase):
+    def assert_powershell_passes(self, function_names, assertions):
+        result = run_bootstrap_powershell_functions(function_names, assertions)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_strict_array_functions_do_not_use_ps51_incompatible_noenumerate(self):
+        source = BOOTSTRAP.read_text(encoding="utf-8")
+        self.assertNotIn("ConvertFrom-Json -NoEnumerate", source)
+
+    def test_repository_variable_listing_handles_empty_singleton_and_multiple_arrays(self):
+        self.assert_powershell_passes(
+            ["Get-ExistingGitHubVariableValues"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[]'
+$empty = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($empty.Count -ne 0) { throw 'Empty repository variable array was not handled.' }
+$global:Json = '[{"name":"ONE","value":"single"}]'
+$single = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($single.Count -ne 1 -or $single['ONE'] -ne 'single') { throw 'Singleton repository variable array was not handled.' }
+$global:Json = '[{"name":"ONE","value":"one"},{"name":"TWO","value":"two"}]'
+$multiple = Get-ExistingGitHubVariableValues -RepoName 'owner/repo'
+if ($multiple.Count -ne 2 -or $multiple['ONE'] -ne 'one' -or $multiple['TWO'] -ne 'two') {
+    throw 'Multiple repository variable array was not handled.'
+}
+$global:Json = '[null]'
+try {
+    Get-ExistingGitHubVariableValues -RepoName 'owner/repo' | Out-Null
+    throw 'Null repository variable entry was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed entry') { throw }
+}
+""",
+        )
+
+    def test_environment_variable_listing_handles_empty_singleton_and_multiple_arrays(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironmentVariableNames"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[]'
+$empty = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($empty.Count -ne 0) { throw 'Empty environment variable array was not handled.' }
+$global:Json = '[{"name":"ONE"}]'
+$single = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($single.Count -ne 1 -or $single[0] -ne 'ONE') { throw 'Singleton environment variable array was not handled.' }
+$global:Json = '[{"name":"ONE"},{"name":"TWO"}]'
+$multiple = @(Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev)
+if ($multiple.Count -ne 2 -or ($multiple -join ',') -ne 'ONE,TWO') { throw 'Multiple environment variable array was not handled.' }
+$global:Json = '[null]'
+try {
+    Get-GitHubEnvironmentVariableNames -RepoName 'owner/repo' -EnvironmentName dev | Out-Null
+    throw 'Null environment variable entry was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed entry') { throw }
+}
+""",
+        )
+
+    def test_environment_listing_handles_singleton_and_multiple_pages_and_rejects_null(self):
+        self.assert_powershell_passes(
+            ["Get-GitHubEnvironments"],
+            r"""
+$global:LASTEXITCODE = 0
+function gh { $global:LASTEXITCODE = 0; return $global:Json }
+$global:Json = '[{"environments":[{"name":"dev"}]}]'
+$single = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if ($single.Count -ne 1 -or $single[0] -ne 'dev') { throw 'Singleton environment page was not handled.' }
+$global:Json = '[{"environments":[{"name":"dev"}]},{"environments":[{"name":"prod"},{"name":"hub"}]}]'
+$multiple = @(Get-GitHubEnvironments -RepoName 'owner/repo')
+if ($multiple.Count -ne 3 -or ($multiple -join ',') -ne 'dev,hub,prod') { throw 'Multiple environment pages were not handled.' }
+$global:Json = '[null]'
+try {
+    Get-GitHubEnvironments -RepoName 'owner/repo' | Out-Null
+    throw 'Null environment page was accepted.'
+} catch {
+    if ($_.Exception.Message -notmatch 'malformed page') { throw }
+}
+""",
+        )
 class StateAccountRoleTests(unittest.TestCase):
     """Azure #41: the deploy identity's state-account role cannot delete the shared state."""
 
@@ -688,9 +1413,47 @@ class StateAccountRoleTests(unittest.TestCase):
         self.assertEqual(
             self.table("CnaStateOperatorNotActions"),
             self.REQUIRED_NOT_ACTIONS,
-            "Dev and prod share the state account; the steady-state identity must not be able "
+            "On a legacy shared backend, the steady-state identity must not be able "
             "to delete it or its containers (Azure #41).",
         )
+
+    def test_state_role_reuses_legacy_only_in_its_own_subscription(self):
+        result = run_bootstrap_powershell_functions(
+            ["Get-CnaStateOperatorRoleName"],
+            r"""
+$dev = '11111111-1111-4111-8111-111111111111'
+$prod = '2AAAAAAA-2222-4222-8222-222222222222'
+$legacyName = 'CNA Terraform State Operator'
+$script:LookupFails = $false
+function az {
+    $subscription = $args[8]
+    $expected = @('role', 'definition', 'list', '--name', $legacyName, '--scope', "/subscriptions/$subscription",
+                  '--subscription', $subscription, '--query', '[0].assignableScopes', '-o', 'tsv')
+    if (($args -join '|') -cne ($expected -join '|')) {
+        throw 'Expected a scope-bound lookup of the legacy role.'
+    }
+    $global:LASTEXITCODE = if ($script:LookupFails) { 1 } else { 0 }
+    # A visible role can still be unassignable in the selected subscription.
+    if (-not $script:LookupFails) { "/subscriptions/$dev" }
+}
+if ((Get-CnaStateOperatorRoleName -SubscriptionId $dev) -ne $legacyName) {
+    throw 'An installed legacy definition was not reused.'
+}
+$newName = "$legacyName $($prod.ToLowerInvariant())"
+if ((Get-CnaStateOperatorRoleName -SubscriptionId $prod) -cne $newName) {
+    throw 'Another subscription needs its own normalized role name.'
+}
+$script:LookupFails = $true
+$refused = $false
+try { Get-CnaStateOperatorRoleName -SubscriptionId $prod } catch {
+    $refused = $_.Exception.Message -match "Failed to look up"
+}
+if (-not $refused) { throw 'Failed role lookup was treated as absence.' }
+""",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("$stateRoleName = Get-CnaStateOperatorRoleName -SubscriptionId $SubscriptionId", self.text)
+        self.assertIn("[?roleDefinitionName=='$stateRoleName'] | length(@)", self.text)
 
     def test_the_helper_writes_and_enforces_not_actions(self):
         self.assertRegex(self.text, r"NotActions\s*=\s*@\(\$NotActions\)")
@@ -735,7 +1498,7 @@ class StateAccountRoleTests(unittest.TestCase):
             assigned,
             [],
             "Storage Account Contributor carries storageAccounts/delete; assign "
-            "$script:CnaStateOperatorRoleName instead (Azure #41).",
+            "the subscription's state-operator role instead (Azure #41).",
         )
         create = self.text.find("--role $stateRoleName")
         remove = self.text.find(

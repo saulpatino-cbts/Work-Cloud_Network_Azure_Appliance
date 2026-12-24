@@ -164,6 +164,12 @@ class PreflightAgreement(unittest.TestCase):
         # Every other variable this step reads is given a benign configured
         # value, so only the three under test decide the outcome.
         env = {name: "configured" for name in PREFLIGHT["env"]}
+        # The dev/prod subscription registry (#29) must be two distinct nonzero
+        # UUIDs; "configured" is not a benign value for it.
+        env.update(
+            CNA_AZURE_SUBSCRIPTION_ID_DEV="33333333-3333-4333-8333-333333333333",
+            CNA_AZURE_SUBSCRIPTION_ID_PROD="55555555-5555-4555-8555-555555555555",
+        )
         env.update(CORE_OWNER=owner, CORE_REPO=repo, IMAGE_SIGNING_IDENTITY=ident)
         with tempfile.TemporaryDirectory() as directory:
             env["GITHUB_STEP_SUMMARY"] = str(Path(directory) / "summary.md")
@@ -212,6 +218,8 @@ class ClientConfigGuard(unittest.TestCase):
         "ARM_CLIENT_ID": "11111111-1111-4111-8111-111111111111",
         "ARM_TENANT_ID": "22222222-2222-4222-8222-222222222222",
         "ARM_SUBSCRIPTION_ID": "33333333-3333-4333-8333-333333333333",
+        "CNA_AZURE_SUBSCRIPTION_ID_DEV": "33333333-3333-4333-8333-333333333333",
+        "CNA_AZURE_SUBSCRIPTION_ID_PROD": "55555555-5555-4555-8555-555555555555",
         "TFSTATE_RESOURCE_GROUP": "rg-cna-dev-weu-tfstate",
         "TFSTATE_STORAGE_ACCOUNT": "clientstate1234",
         "TFSTATE_CONTAINER": "tfstate",

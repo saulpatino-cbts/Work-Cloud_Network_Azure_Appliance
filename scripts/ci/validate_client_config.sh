@@ -46,6 +46,10 @@ if [[ "$ENVIRONMENT" == prod ]]; then
   [[ "${GITHUB_REF:-}" == "refs/heads/${DEFAULT_BRANCH}" ]] || fail "Production operations require the repository default branch."
 fi
 for name in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID; do uuid "$name"; done
+# Dev and prod must never share a subscription (AZURE #29, AWS R-016).
+source "$(dirname "${BASH_SOURCE[0]}")/assert_distinct_azure_subscriptions.sh"
+assert_distinct_azure_subscriptions "$ENVIRONMENT" "$ARM_SUBSCRIPTION_ID" \
+  "${CNA_AZURE_SUBSCRIPTION_ID_DEV:-}" "${CNA_AZURE_SUBSCRIPTION_ID_PROD:-}" || exit 1
 
 for name in TFSTATE_RESOURCE_GROUP TFSTATE_STORAGE_ACCOUNT TFSTATE_CONTAINER AZURE_REGION_SHORT; do required "$name"; done
 [[ "$AZURE_REGION_SHORT" =~ ^[a-z0-9]{2,8}$ ]] || fail "AZURE_REGION_SHORT must contain 2-8 lowercase letters/digits."
