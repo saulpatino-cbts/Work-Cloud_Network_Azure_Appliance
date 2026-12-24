@@ -486,17 +486,59 @@ jobs:
           # The installer supports a legacy name and a subscription-qualified
           # name. Resolve both GUIDs so either existing assignment is recognised.
           DATA_ROLE_IDS=()
+          INVALID_DATA_ROLE_NAMES=()
           for role_name in "$STATE_DATA_ROLE_NAME" "$STATE_DATA_ROLE_NAME ${SUBSCRIPTION_ID,,}"; do
-            role_id=$(az role definition list \
+            role_definitions=$(az role definition list \
               --name "$role_name" \
               --custom-role-only true \
               --scope "/subscriptions/$SUBSCRIPTION_ID" \
-              --query "[0].name" \
-              --output tsv)
-            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
-              DATA_ROLE_IDS+=("$role_id")
+              --query "[].{id:name, roleName:roleName, assignableScopes:assignableScopes, permissions:permissions}" \
+              --output json)
+            if [[ "$role_definitions" == "[]" ]]; then
+              continue
             fi
+            # A matching name is not proof of the custom role's definition:
+            # the installer rejects drift, and bootstrap must do the same
+            # before assigning a role ID. Require the exact narrow data-role
+            # permissions and subscription scope for either supported name.
+            if ! jq -e \
+              --arg role_name "$role_name" \
+              --arg subscription_scope "/subscriptions/$SUBSCRIPTION_ID" '
+                def exact_array($actual; $expected):
+                  if ($actual | type) != "array" then false
+                  else ($actual | sort) == ($expected | sort)
+                  end;
+                def exact_array_ci($actual; $expected):
+                  if ($actual | type) != "array" then false
+                  else ($actual | map(ascii_downcase) | sort) == ($expected | map(ascii_downcase) | sort)
+                  end;
+                type == "array" and length > 0 and
+                all(.[];
+                  .roleName == $role_name and
+                  (.id | type == "string" and test("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")) and
+                  exact_array_ci(.assignableScopes; [$subscription_scope]) and
+                  (.permissions | type == "array" and length == 1) and
+                  exact_array(.permissions[0].actions; ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]) and
+                  exact_array(.permissions[0].notActions // []; []) and
+                  exact_array(.permissions[0].dataActions; [
+                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"
+                  ]) and
+                  exact_array(.permissions[0].notDataActions // []; [])
+                )
+              ' <<< "$role_definitions" >/dev/null 2>&1; then
+              INVALID_DATA_ROLE_NAMES+=("$role_name")
+              continue
+            fi
+            mapfile -t candidate_role_ids < <(jq -r '.[].id' <<< "$role_definitions")
+            DATA_ROLE_IDS+=("${candidate_role_ids[@]}")
           done
+          if (( ${#INVALID_DATA_ROLE_NAMES[@]} > 0 )); then
+            printf '  %s\n' "${INVALID_DATA_ROLE_NAMES[@]}"
+            echo "::error::A state data role definition has an unexpected ID, scope, or permission set. The installer refuses to overwrite drifted definitions. Have a state-backend operator restore the exact definition or safely resolve the stale candidate, then rerun scripts/Initialize-CnaGitHubSecrets.ps1 and workflow 000."
+            exit 1
+          fi
           # --include-inherited: assignments at the container AND every parent
           # scope (account, RG, subscription) — the grants that are actually
           # effective on the container. A listing failure stops the step

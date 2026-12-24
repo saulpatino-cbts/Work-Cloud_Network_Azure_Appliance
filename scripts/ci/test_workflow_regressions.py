@@ -891,8 +891,13 @@ class WorkflowRegressionTests(unittest.TestCase):
     DATA_ROLE_GUID = "0f0e0d0c-1111-4222-8333-944455556666"
     BLOB_DATA_CONTRIBUTOR_GUID = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
 
-    def run_state_data_role_check(self, *, covering="", data_role_id=None, qualified_role_id="", create_rc="0"):
+    def run_state_data_role_check(
+        self, *, covering="", data_role_id=None, qualified_role_id="", create_rc="0",
+        invalid_data_role=False, invalid_qualified_role=False, mixed_case_scope=False,
+        definition_mutation=None
+    ):
         require_bash(self)
+        require_jq(self)
         workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
         step = next(
             s for s in workflow["jobs"]["bootstrap"]["steps"]
@@ -906,6 +911,37 @@ class WorkflowRegressionTests(unittest.TestCase):
             .replace("${{ secrets.AZURE_CLIENT_ID }}", "client-synthetic")
         )
         self.assertNotIn("${{", script)
+
+        def role_definition(role_id, role_name, invalid):
+            if not role_id:
+                return "[]"
+            actions = ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]
+            if invalid:
+                actions.append("Microsoft.Storage/storageAccounts/*")
+            assignable_scope = "/subscriptions/sub-synthetic"
+            if mixed_case_scope:
+                assignable_scope = "/SUBSCRIPTIONS/SUB-SYNTHETIC"
+            definition = {
+                "id": role_id,
+                "roleName": role_name,
+                "assignableScopes": [assignable_scope],
+                "permissions": [{
+                    "actions": actions,
+                    "notActions": [],
+                    "dataActions": [
+                        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+                        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+                        "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete",
+                    ],
+                    "notDataActions": [],
+                }],
+            }
+            if definition_mutation is not None:
+                definition_mutation(definition)
+            return json.dumps([definition])
+
+        data_role_name = step["env"]["STATE_DATA_ROLE_NAME"]
+        qualified_role_name = f"{data_role_name} sub-synthetic"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             az = path / "az"
@@ -914,7 +950,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                 'case "$*" in\n'
                 '  "storage account show"*) echo "/subscriptions/sub-synthetic/rg/st" ;;\n'
                 '  "ad sp show"*) echo "oid-synthetic" ;;\n'
-                '  "role definition list"*) if [[ "$*" == *"--name CNA Terraform State Data Operator sub-synthetic"* ]]; then printf "%s" "$MOCK_QUALIFIED_ROLE_ID"; else printf "%s" "$MOCK_DATA_ROLE_ID"; fi ;;\n'
+                '  "role definition list"*) if [[ "$*" == *"--name CNA Terraform State Data Operator sub-synthetic"* ]]; then printf "%s" "$MOCK_QUALIFIED_ROLE_JSON"; else printf "%s" "$MOCK_DATA_ROLE_JSON"; fi ;;\n'
                 '  "role assignment list"*) printf "%b" "$MOCK_COVERING" ;;\n'
                 '  "role assignment create"*) printf "%s\\n" "$*" >> "$MOCK_CALLS"; exit "$MOCK_CREATE_RC" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
@@ -935,8 +971,14 @@ class WorkflowRegressionTests(unittest.TestCase):
                     "TFSTATE_STORAGE_ACCOUNT": "stsynthetic",
                     "TFSTATE_CONTAINER": "tfstate",
                     "TFSTATE_RG": "rg-synthetic",
-                    "MOCK_DATA_ROLE_ID": self.DATA_ROLE_GUID if data_role_id is None else data_role_id,
-                    "MOCK_QUALIFIED_ROLE_ID": qualified_role_id,
+                    "MOCK_DATA_ROLE_JSON": role_definition(
+                        self.DATA_ROLE_GUID if data_role_id is None else data_role_id,
+                        data_role_name,
+                        invalid_data_role,
+                    ),
+                    "MOCK_QUALIFIED_ROLE_JSON": role_definition(
+                        qualified_role_id, qualified_role_name, invalid_qualified_role
+                    ),
                     "MOCK_COVERING": covering,
                     "MOCK_CREATE_RC": create_rc,
                     "MOCK_CALLS": str(calls),
@@ -984,6 +1026,83 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(calls, "")
         self.assertIn("::warning::Storage Blob Data Contributor still covers the state container", result.stdout)
+
+    def test_invalid_candidate_role_definitions_are_never_assigned(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        for kwargs in (
+            {"invalid_data_role": True},
+            {"data_role_id": "", "qualified_role_id": qualified_id, "invalid_qualified_role": True},
+        ):
+            with self.subTest(kwargs=kwargs):
+                result, calls = self.run_state_data_role_check(**kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unexpected ID, scope, or permission set", result.stdout)
+                self.assertEqual(calls, "")
+
+    def test_drift_fails_closed_even_when_a_valid_custom_role_covers(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % qualified_id
+        result, calls = self.run_state_data_role_check(
+            covering=covering, qualified_role_id=qualified_id, invalid_data_role=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installer refuses to overwrite drifted definitions", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_mutated_data_role_definitions_reject_held_grants_and_new_assignments(self):
+        blob_action_prefix = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/"
+        mutations = (
+            ("version-delete", ("permissions", 0, "dataActions"), "append",
+             blob_action_prefix + "deleteBlobVersion/action"),
+            ("not-data-actions", ("permissions", 0, "notDataActions"), "append",
+             blob_action_prefix + "delete"),
+            ("multiple-permission-blocks", ("permissions",), "append",
+             {"actions": [], "notActions": [], "dataActions": [], "notDataActions": []}),
+            ("wrong-assignable-scope", ("assignableScopes",), "replace",
+             ["/subscriptions/other-subscription"]),
+            ("multiple-assignable-scopes", ("assignableScopes",), "append",
+             "/subscriptions/other-subscription"),
+        )
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        for name, field_path, operation, value in mutations:
+            def mutate(definition):
+                target = definition
+                for field in field_path[:-1]:
+                    target = target[field]
+                if operation == "append":
+                    target[field_path[-1]].append(value)
+                else:
+                    target[field_path[-1]] = value
+
+            for role_id, kwargs in (
+                (self.DATA_ROLE_GUID, {}),
+                (qualified_id, {"data_role_id": "", "qualified_role_id": qualified_id}),
+            ):
+                for held in (False, True):
+                    with self.subTest(mutation=name, role_id=role_id, held=held):
+                        covering = (
+                            "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % role_id
+                            if held else ""
+                        )
+                        result, calls = self.run_state_data_role_check(
+                            covering=covering, definition_mutation=mutate, **kwargs
+                        )
+                        self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+                        self.assertIn("unexpected ID, scope, or permission set", result.stdout)
+                        self.assertNotIn("covers the state container through:", result.stdout)
+                        self.assertEqual(calls, "")
+
+    def test_drift_fails_closed_even_with_builtin_compatibility_grant(self):
+        covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % self.BLOB_DATA_CONTRIBUTOR_GUID
+        result, calls = self.run_state_data_role_check(covering=covering, invalid_data_role=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installer refuses to overwrite drifted definitions", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_assignable_scope_comparison_is_case_insensitive(self):
+        result, calls = self.run_state_data_role_check(mixed_case_scope=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--role %s" % self.DATA_ROLE_GUID, calls)
 
     def test_only_the_narrow_data_role_is_ever_assigned(self):
         # Another role (even one named like ours) does not count, and the fix

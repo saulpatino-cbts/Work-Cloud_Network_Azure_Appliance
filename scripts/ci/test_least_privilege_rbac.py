@@ -2012,6 +2012,29 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
             self.assertIsNone(self.index(calls, verb), verb)
         self.assertEqual(len(state["assignments"]), len(self.LEGACY))
 
+    def test_declined_protection_update_stops_before_state_role_changes(self):
+        blob = {"versioning": False, "blobEnabled": False, "blobDays": None,
+                "containerEnabled": False, "containerDays": None}
+        out, calls, state = self.run_installer(blob=blob, confirm=True, assignments=list(self.LEGACY))
+        self.assertIn("was declined; environment state roles were not changed", out)
+        self.assertNotIn("[OK] Enabled versioning", out)
+        for verb in ("blob-service-properties update", "role definition create",
+                     "role assignment create", "role assignment delete"):
+            self.assertIsNone(self.index(calls, verb), verb)
+        self.assertEqual(state["blob"], blob)
+        self.assertTrue({(a["role"], a["scope"]) for a in self.LEGACY} <= self.held(state))
+
+    def test_what_if_previews_missing_protection_without_claiming_success(self):
+        blob = {"versioning": False, "blobEnabled": False, "blobDays": None,
+                "containerEnabled": False, "containerDays": None}
+        out, calls, state = self.run_installer(blob=blob, whatIf=True, assignments=list(self.LEGACY))
+        self.assertIn("RESULT=ok", out)
+        self.assertIn("Would enable versioning", out)
+        self.assertNotIn("[OK] Enabled versioning", out)
+        self.assertIsNone(self.index(calls, "blob-service-properties update"))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertEqual(state["blob"], blob)
+
     def test_blob_protection_is_set_by_the_operator_and_never_shortened(self):
         for blob, retention, expected in (
             ({"versioning": True, "blobEnabled": True, "blobDays": 90,

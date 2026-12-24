@@ -2505,24 +2505,29 @@ function Confirm-TfstateBlobProtection {
     }
     $targetBlobDays = [Math]::Max($RetentionDays, $blobDays)
     $targetContainerDays = [Math]::Max($RetentionDays, $containerDays)
-    if ($PSCmdlet.ShouldProcess($StorageAccountName, "enable versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete")) {
-        & az storage account blob-service-properties update `
-            --account-name $StorageAccountName `
-            --resource-group $ResourceGroupName `
-            --subscription $SubscriptionId `
-            --enable-versioning true `
-            --enable-delete-retention true `
-            --delete-retention-days $targetBlobDays `
-            --enable-container-delete-retention true `
-            --container-delete-retention-days $targetContainerDays `
-            --output none
-        if ($LASTEXITCODE -ne 0) { throw "Failed to enable versioning and soft-delete on '$StorageAccountName'." }
-        $raw = & az storage account blob-service-properties show --account-name $StorageAccountName --resource-group $ResourceGroupName --subscription $SubscriptionId --query $query --output json
-        if ($LASTEXITCODE -ne 0) { throw "Failed to re-read blob-service properties of '$StorageAccountName'." }
-        $after = ($raw -join "`n") | ConvertFrom-Json
-        if ($after.versioning -ne $true -or $after.blobEnabled -ne $true -or $after.containerEnabled -ne $true -or [int]$after.blobDays -lt $targetBlobDays -or [int]$after.containerDays -lt $targetContainerDays) {
-            throw "Versioning and soft-delete on '$StorageAccountName' did not read back as enabled with at least $targetBlobDays/$targetContainerDays day(s)."
+    if (-not $PSCmdlet.ShouldProcess($StorageAccountName, "enable versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete")) {
+        if ($WhatIfPreference) {
+            Write-Host "  Would enable versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete on '$StorageAccountName'"
+            return
         }
+        throw "Enabling versioning and soft-delete on '$StorageAccountName' was declined; environment state roles were not changed."
+    }
+    & az storage account blob-service-properties update `
+        --account-name $StorageAccountName `
+        --resource-group $ResourceGroupName `
+        --subscription $SubscriptionId `
+        --enable-versioning true `
+        --enable-delete-retention true `
+        --delete-retention-days $targetBlobDays `
+        --enable-container-delete-retention true `
+        --container-delete-retention-days $targetContainerDays `
+        --output none
+    if ($LASTEXITCODE -ne 0) { throw "Failed to enable versioning and soft-delete on '$StorageAccountName'." }
+    $raw = & az storage account blob-service-properties show --account-name $StorageAccountName --resource-group $ResourceGroupName --subscription $SubscriptionId --query $query --output json
+    if ($LASTEXITCODE -ne 0) { throw "Failed to re-read blob-service properties of '$StorageAccountName'." }
+    $after = ($raw -join "`n") | ConvertFrom-Json
+    if ($after.versioning -ne $true -or $after.blobEnabled -ne $true -or $after.containerEnabled -ne $true -or [int]$after.blobDays -lt $targetBlobDays -or [int]$after.containerDays -lt $targetContainerDays) {
+        throw "Versioning and soft-delete on '$StorageAccountName' did not read back as enabled with at least $targetBlobDays/$targetContainerDays day(s)."
     }
     Write-Ok "Enabled versioning and $targetBlobDays/$targetContainerDays-day blob/container soft-delete on '$StorageAccountName'"
 }
@@ -2661,6 +2666,14 @@ function Confirm-TfstateBackendResources {
         Write-Ok "Tfstate blob container exists: $ContainerName"
     }
 
+    # The installer runs as an operator who can write blob-service settings;
+    # the steady-state identities below cannot (#157), so versioning and
+    # soft-delete are established here and workflow 000 only verifies them.
+    Confirm-TfstateBlobProtection -SubscriptionId $SubscriptionId `
+        -ResourceGroupName $ResourceGroupName `
+        -StorageAccountName $StorageAccountName `
+        -RetentionDays $SoftDeleteRetentionDays
+
     # Storage Blob Data Contributor is granted on the state CONTAINER, not the
     # account: an identity that runs `terraform init` needs data access to its
     # state and nothing else in the account, and it is what Entra ID
@@ -2707,14 +2720,6 @@ function Confirm-TfstateBackendResources {
     } else {
         Write-Warn "Could not resolve service principal object ID for $ClientId. Workflow 000 may need to assign storage RBAC itself."
     }
-
-    # The installer runs as an operator who can write blob-service settings;
-    # the steady-state identities below cannot (#157), so versioning and
-    # soft-delete are established here and workflow 000 only verifies them.
-    Confirm-TfstateBlobProtection -SubscriptionId $SubscriptionId `
-        -ResourceGroupName $ResourceGroupName `
-        -StorageAccountName $StorageAccountName `
-        -RetentionDays $SoftDeleteRetentionDays
 
     # The ENVIRONMENT deploy SP also needs the tfstate storage account: 210's
     # plan/apply jobs (and the drift workflows) run under environment:<env> and
