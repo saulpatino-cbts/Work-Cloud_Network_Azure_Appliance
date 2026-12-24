@@ -622,7 +622,9 @@ that the identity it runs as already holds an **effective** state data role cove
 accepts with a warning so an existing environment keeps working. If one covers it, nothing changes;
 only when none does is **CNA Terraform State Data Operator** (never the built-in role) assigned
 **on the container** (`…/storageAccounts/<account>/blobServices/default/containers/<container>`),
-and the run fails if that is not permitted. `000` runs under `environment:` (dev, or `hub` for
+and the run fails if that is not permitted. If both supported definitions exist and neither
+covers the container, `000` asks the operator to rerun the installer instead of choosing one.
+`000` runs under `environment:` (dev, or `hub` for
 prod), so it signs in as that environment's `AZURE_CLIENT_ID`, which usually cannot assign roles.
 `scripts/Initialize-CnaGitHubSecrets.ps1` grants the container-scoped data role to the environment
 deploy identity (the repository-level CI identity keeps Storage Blob Data Contributor on the

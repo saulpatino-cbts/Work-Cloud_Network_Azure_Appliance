@@ -1497,6 +1497,8 @@ if ($candidates.Count -ne 2 -or $candidates[0] -cne $base -or $candidates[1] -cn
                 self.assertRegex(self.text, r"\.Count -gt 0\) \{\s*throw \"[^\"]*%s" % re.escape(message))
         self.assertIn("$permissions.Count -ne 1", self.text)
         self.assertIn("$shape.permissions -ne 1", self.text)
+        self.assertIn("$shape.data -ne @($DataActions).Count", self.text)
+        self.assertNotIn("$shape.data -ne 0", self.text)
         self.assertEqual(
             len(re.findall(r"Confirm-CnaCustomRole -Name \$(?:stateRoleName|dataRoleName)\b[^\n]*\n(?:[^\n]*`\n)*[^\n]*-Exact", self.text)),
             2,
@@ -1558,7 +1560,7 @@ function Get-Flag($list, $flag) { $i = [array]::IndexOf($list, $flag); if ($i -g
 function az {
     $a = @($args | ForEach-Object { "$_" })
     $line = $a -join ' '
-    Add-Content -Path $CallsPath -Value $line -WhatIf:$false
+    Add-Content -Path $CallsPath -Value $line -WhatIf:$false -Confirm:$false
     $global:LASTEXITCODE = 0
     $query = Get-Flag $a '--query'
     switch -Regex ($line) {
@@ -1661,12 +1663,13 @@ function az {
 try {
     $null = Confirm-TfstateBackendResources -SubscriptionId 'sub' -Location 'eastus' `
         -ResourceGroupName 'rg-tfstate' -StorageAccountName 'sttfstate' -ContainerName 'tfstate' `
-        -ClientId 'ci' -EnvClientId 'env' -SoftDeleteRetentionDays $S.retention -WhatIf:([bool]$S['whatIf'])
+        -ClientId 'ci' -EnvClientId 'env' -SoftDeleteRetentionDays $S.retention `
+        -WhatIf:([bool]$S['whatIf']) -Confirm:([bool]$S['confirm'])
     Write-Output 'RESULT=ok'
 } catch {
     Write-Output "RESULT=error: $($_.Exception.Message)"
 }
-$S | ConvertTo-Json -Depth 6 | Set-Content -WhatIf:$false -Path $StatePath
+$S | ConvertTo-Json -Depth 6 | Set-Content -WhatIf:$false -Confirm:$false -Path $StatePath
 """
 
 STORAGE_ID = "/subscriptions/sub/resourceGroups/rg-tfstate/providers/Microsoft.Storage/storageAccounts/sttfstate"
@@ -1680,7 +1683,7 @@ CONTAINER_ID = STORAGE_ID + "/blobServices/default/containers/tfstate"
 class StateAccountGrantBehaviourTests(unittest.TestCase):
     """Azure #157: the installer's grant order, removals and fail-closed paths, run offline."""
 
-    def run_installer(self, **scenario):
+    def run_installer(self, *, confirmation_input="n\n", **scenario):
         base = {
             "storageId": STORAGE_ID,
             "allowSharedKey": "",
@@ -1692,15 +1695,19 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
             "createFails": [],
         }
         base.update(scenario)
+        confirmation = bool(base.get("confirm"))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / "harness.ps1").write_text(_HARNESS, encoding="utf-8")
             (path / "scenario.json").write_text(json.dumps(base), encoding="utf-8")
             result = subprocess.run(
-                [shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-File",
+                [shutil.which("pwsh") or "pwsh", "-NoProfile"]
+                + ([] if confirmation else ["-NonInteractive"])
+                + ["-File",
                  str(path / "harness.ps1"), "-Bootstrap", str(BOOTSTRAP),
                  "-ScenarioPath", str(path / "scenario.json"),
                  "-CallsPath", str(path / "calls"), "-StatePath", str(path / "state.json")],
+                input=(confirmation_input + "y\n" * 32) if confirmation else None,
                 capture_output=True, text=True, timeout=120,
             )
             calls = (path / "calls").read_text(encoding="utf-8").splitlines() if (path / "calls").exists() else []
@@ -1794,6 +1801,31 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
              ("CNA Terraform State Data Operator sub", CONTAINER_ID)},
         )
 
+    def test_existing_exact_data_role_is_accepted_on_entra_id_rerun(self):
+        entra_name = "CNA Terraform State Operator (Entra ID) sub"
+        data_name = "CNA Terraform State Data Operator sub"
+        out, calls, state = self.run_installer(
+            allowSharedKey="false",
+            assignments=[
+                {"id": "entra", "principal": "oid-env", "role": entra_name, "scope": STORAGE_ID},
+            ],
+            definitions={
+                entra_name: {
+                    "actions": sorted(StateAccountRoleTests.ENTRA_ACTIONS),
+                    "notActions": [], "dataActions": [], "notDataActions": [],
+                    "scopes": ["/subscriptions/sub"]},
+                data_name: {
+                    "actions": ["Microsoft.Storage/storageAccounts/blobServices/containers/read"],
+                    "notActions": [], "dataActions": sorted(StateAccountRoleTests.DATA_DATA_ACTIONS),
+                    "notDataActions": [], "scopes": ["/subscriptions/sub"]},
+            },
+        )
+        self.assertIn("RESULT=ok", out)
+        self.assertNotIn("data actions or assignable scopes", out)
+        self.assertIn((data_name, CONTAINER_ID), self.held(state))
+        self.assertIn((entra_name, STORAGE_ID), self.held(state))
+        self.assertIsNotNone(self.index(calls, "role assignment create"))
+
     SUPERSEDED = {
         "actions": [
             "Microsoft.Authorization/*/read",
@@ -1878,6 +1910,54 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
         self.assertIsNone(self.index(calls, "role assignment create"))
         self.assertIsNone(self.index(calls, "role assignment delete"))
         self.assertEqual(state["definitions"]["CNA Terraform State Operator"]["actions"], self.SUPERSEDED["actions"])
+
+    def test_declined_migration_stops_before_assignments_and_cleanup(self):
+        ci = {"id": "ci", "principal": "oid-ci", "role": "Storage Blob Data Contributor", "scope": CONTAINER_ID}
+        old_role = "CNA Terraform State Operator"
+        out, calls, state = self.run_installer(
+            confirm=True,
+            # The migration writes its definition file before its own ShouldProcess.
+            confirmation_input="y\ny\nn\n",
+            assignments=[ci, *self.LEGACY],
+            definitions={old_role: dict(self.SUPERSEDED)},
+        )
+        self.assertIn("RESULT=error: Narrowing custom role", out)
+        self.assertIn("was declined", out)
+        self.assertIsNone(self.index(calls, "role definition update"))
+        self.assertIsNone(self.index(calls, "role assignment create"))
+        self.assertIsNone(self.index(calls, "role assignment delete"))
+        self.assertEqual(state["definitions"][old_role]["actions"], self.SUPERSEDED["actions"])
+        self.assertTrue({(a["role"], a["scope"]) for a in self.LEGACY} <= self.held(state))
+
+    def test_declined_required_grants_stop_before_legacy_cleanup(self):
+        account_role = "CNA Terraform State Operator"
+        data_role = "CNA Terraform State Data Operator"
+        definitions = {
+            account_role: {
+                "actions": sorted(StateAccountRoleTests.SHARED_KEY_ACTIONS),
+                "notActions": [], "dataActions": [], "notDataActions": [],
+                "scopes": ["/subscriptions/sub"],
+            },
+            data_role: {
+                "actions": sorted(StateAccountRoleTests.DATA_ACTIONS),
+                "notActions": [], "dataActions": sorted(StateAccountRoleTests.DATA_DATA_ACTIONS),
+                "notDataActions": [], "scopes": ["/subscriptions/sub"],
+            },
+        }
+        ci = {"id": "ci", "principal": "oid-ci", "role": "Storage Blob Data Contributor", "scope": CONTAINER_ID}
+        for role, existing in (
+            (account_role, []),
+            (data_role, [{"id": "account", "principal": "oid-env", "role": account_role, "scope": STORAGE_ID}]),
+        ):
+            with self.subTest(role=role):
+                out, calls, state = self.run_installer(
+                    confirm=True, definitions=definitions, assignments=[ci, *self.LEGACY, *existing],
+                )
+                self.assertIn(f"RESULT=error: Assignment of {role}", out)
+                self.assertIn("was declined; no older grant was removed", out)
+                self.assertIsNone(self.index(calls, "role assignment create"))
+                self.assertIsNone(self.index(calls, "role assignment delete"))
+                self.assertTrue({(a["role"], a["scope"]) for a in self.LEGACY} <= self.held(state))
 
     def test_any_other_drift_in_the_state_role_is_still_refused(self):
         drifted = dict(self.SUPERSEDED, actions=self.SUPERSEDED["actions"] + ["Microsoft.Storage/*/write"])

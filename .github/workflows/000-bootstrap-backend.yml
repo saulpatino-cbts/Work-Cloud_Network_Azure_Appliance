@@ -483,15 +483,20 @@ jobs:
             echo "::error::Could not resolve the service principal object id of the identity this job runs as."
             exit 1
           fi
-          # The custom role's GUID differs per tenant: resolve it by name at
-          # the subscription, then match assignments by that GUID. Empty when
-          # the operator script has not defined it yet.
-          DATA_ROLE_ID=$(az role definition list \
-            --name "$STATE_DATA_ROLE_NAME" \
-            --custom-role-only true \
-            --scope "/subscriptions/$SUBSCRIPTION_ID" \
-            --query "[0].name" \
-            --output tsv)
+          # The installer supports a legacy name and a subscription-qualified
+          # name. Resolve both GUIDs so either existing assignment is recognised.
+          DATA_ROLE_IDS=()
+          for role_name in "$STATE_DATA_ROLE_NAME" "$STATE_DATA_ROLE_NAME ${SUBSCRIPTION_ID,,}"; do
+            role_id=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[0].name" \
+              --output tsv)
+            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
+              DATA_ROLE_IDS+=("$role_id")
+            fi
+          done
           # --include-inherited: assignments at the container AND every parent
           # scope (account, RG, subscription) — the grants that are actually
           # effective on the container. A listing failure stops the step
@@ -508,9 +513,13 @@ jobs:
           while IFS=$'\t' read -r role_definition_id scope; do
             [[ -z "$role_definition_id" ]] && continue
             guid="${role_definition_id##*/}"
-            if [[ -n "$DATA_ROLE_ID" && "${guid,,}" == "${DATA_ROLE_ID,,}" ]]; then
-              DATA_ROLE_SCOPES+="  $scope"$'\n'
-            elif [[ "${guid,,}" == "$BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID" ]]; then
+            for role_id in "${DATA_ROLE_IDS[@]}"; do
+              if [[ "${guid,,}" == "${role_id,,}" ]]; then
+                DATA_ROLE_SCOPES+="  $scope"$'\n'
+                break
+              fi
+            done
+            if [[ "${guid,,}" == "$BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID" ]]; then
               BUILT_IN_SCOPES+="  $scope"$'\n'
             fi
           done <<< "$COVERING"
@@ -527,10 +536,15 @@ jobs:
             echo "Proceeding on the existing Storage Blob Data Contributor grant; nothing was created."
             exit 0
           fi
-          if [[ -z "$DATA_ROLE_ID" ]]; then
+          if (( ${#DATA_ROLE_IDS[@]} == 0 )); then
             echo "::error::No state data role covers '${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}' for this identity, and the custom role '$STATE_DATA_ROLE_NAME' is not defined in this subscription. Run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment (it defines the role and assigns it on the container), then re-run 000."
             exit 1
           fi
+          if (( ${#DATA_ROLE_IDS[@]} > 1 )); then
+            echo "::error::Multiple state data role definitions exist and none covers the container. Run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to select and assign the correct role, then re-run 000."
+            exit 1
+          fi
+          DATA_ROLE_ID="${DATA_ROLE_IDS[0]}"
           echo "No state data role covers the state container; assigning '$STATE_DATA_ROLE_NAME' at container scope."
           if ! az role assignment create \
             --role "$DATA_ROLE_ID" \
@@ -701,7 +715,7 @@ jobs:
             echo "::warning::Shared Key is disabled on '${TFSTATE_STORAGE_ACCOUNT}', but this identity still holds: ${LEFT[*]}. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment (README, Terraform state backend, step 5) to replace it with the read-only Entra ID state role."
             echo "Post-cutover step 5 pending: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No write-capable state role remains on '${TFSTATE_STORAGE_ACCOUNT}' for this identity."
+            echo "No checked Shared Key state role or Storage Account Contributor assignment remains on '${TFSTATE_STORAGE_ACCOUNT}' for this identity; other write-capable roles were not checked."
           fi
 
       - name: Summary
@@ -1056,5 +1070,5 @@ jobs:
             echo "::warning::Shared Key is disabled, but this identity still holds: ${LEFT[*]}. Ask a state-backend owner to rerun scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to replace the Shared Key role with the read-only Entra ID role."
             echo "Post-cutover cleanup required: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No write-capable state role remains on '$TFSTATE_STORAGE_ACCOUNT' for this identity."
+            echo "No checked Shared Key state role or Storage Account Contributor assignment remains on '$TFSTATE_STORAGE_ACCOUNT' for this identity; other write-capable roles were not checked."
           fi

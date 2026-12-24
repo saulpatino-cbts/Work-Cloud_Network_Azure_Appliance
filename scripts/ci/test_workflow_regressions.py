@@ -891,7 +891,7 @@ class WorkflowRegressionTests(unittest.TestCase):
     DATA_ROLE_GUID = "0f0e0d0c-1111-4222-8333-944455556666"
     BLOB_DATA_CONTRIBUTOR_GUID = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
 
-    def run_state_data_role_check(self, *, covering="", data_role_id=None, create_rc="0"):
+    def run_state_data_role_check(self, *, covering="", data_role_id=None, qualified_role_id="", create_rc="0"):
         require_bash(self)
         workflow = yaml.safe_load((WORKFLOWS / "000-bootstrap-backend.yml").read_text(encoding="utf-8"))
         step = next(
@@ -914,7 +914,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                 'case "$*" in\n'
                 '  "storage account show"*) echo "/subscriptions/sub-synthetic/rg/st" ;;\n'
                 '  "ad sp show"*) echo "oid-synthetic" ;;\n'
-                '  "role definition list"*) printf "%s" "$MOCK_DATA_ROLE_ID" ;;\n'
+                '  "role definition list"*) if [[ "$*" == *"--name CNA Terraform State Data Operator sub-synthetic"* ]]; then printf "%s" "$MOCK_QUALIFIED_ROLE_ID"; else printf "%s" "$MOCK_DATA_ROLE_ID"; fi ;;\n'
                 '  "role assignment list"*) printf "%b" "$MOCK_COVERING" ;;\n'
                 '  "role assignment create"*) printf "%s\\n" "$*" >> "$MOCK_CALLS"; exit "$MOCK_CREATE_RC" ;;\n'
                 '  *) exit 99 ;;\nesac\n',
@@ -936,6 +936,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                     "TFSTATE_CONTAINER": "tfstate",
                     "TFSTATE_RG": "rg-synthetic",
                     "MOCK_DATA_ROLE_ID": self.DATA_ROLE_GUID if data_role_id is None else data_role_id,
+                    "MOCK_QUALIFIED_ROLE_ID": qualified_role_id,
                     "MOCK_COVERING": covering,
                     "MOCK_CREATE_RC": create_rc,
                     "MOCK_CALLS": str(calls),
@@ -951,6 +952,31 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(calls, "")
         self.assertNotIn("::warning::", result.stdout)
+
+    def test_subscription_qualified_data_role_is_recognised_and_assigned(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % qualified_id.upper()
+        result, calls = self.run_state_data_role_check(
+            covering=covering, data_role_id="", qualified_role_id=qualified_id
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(calls, "")
+        result, calls = self.run_state_data_role_check(data_role_id="", qualified_role_id=qualified_id)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("--role %s" % qualified_id, calls)
+
+    def test_either_data_role_assignment_is_recognised_when_both_definitions_exist(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        for role_id in (self.DATA_ROLE_GUID, qualified_id):
+            with self.subTest(role_id=role_id):
+                covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % role_id
+                result, calls = self.run_state_data_role_check(covering=covering, qualified_role_id=qualified_id)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(calls, "")
+        result, calls = self.run_state_data_role_check(qualified_role_id=qualified_id)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Multiple state data role definitions", result.stdout)
+        self.assertEqual(calls, "")
 
     def test_a_built_in_blob_data_contributor_works_but_is_flagged(self):
         covering = "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % self.BLOB_DATA_CONTRIBUTOR_GUID
@@ -1082,9 +1108,12 @@ class WorkflowRegressionTests(unittest.TestCase):
 
     def test_the_post_cutover_check_is_quiet_when_step_five_was_done(self):
         held = "/providers/Microsoft.Authorization/roleDefinitions/0f0e0d0c-1111-4222-8333-944455556666\\n"
-        result, _ = self.run_post_cutover_role_check(held=held)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertNotIn("::warning::", result.stdout)
+        for step in (None, "Warn if a write-capable state role remains after Shared Key cutover"):
+            with self.subTest(step=step):
+                result, _ = self.run_post_cutover_role_check(held=held, step_name=step)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertNotIn("::warning::", result.stdout)
+                self.assertIn("other write-capable roles were not checked", result.stdout)
 
     def test_the_post_cutover_check_only_reads_and_skips_before_the_cutover(self):
         result, calls = self.run_post_cutover_role_check(shared_key="true")

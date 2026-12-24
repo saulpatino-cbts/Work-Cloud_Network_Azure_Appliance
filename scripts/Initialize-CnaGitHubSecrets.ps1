@@ -2212,7 +2212,7 @@ function Confirm-CnaCustomRole {
             $existingShape = & az role definition list --name $Name --scope $SubscriptionScope --query "[0].{permissions: length(permissions), data: length(permissions[0].dataActions), notData: length(permissions[0].notDataActions), scopes: join(',', assignableScopes)}" -o json 2>$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to read the permission blocks, data actions and scopes of custom role '$Name'." }
             $shape = ($existingShape -join "`n") | ConvertFrom-Json
-            if ($shape.permissions -ne 1 -or $shape.data -ne 0 -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
+            if ($shape.permissions -ne 1 -or $shape.data -ne @($DataActions).Count -or $shape.notData -ne 0 -or $shape.scopes -ne $SubscriptionScope) {
                 throw "Custom role '$Name' exists with multiple permission blocks, data actions or assignable scopes outside its definition. Restore it before re-running."
             }
         }
@@ -2385,8 +2385,11 @@ function Grant-CnaRoleAssignment {
         return
     }
     if (-not $PSCmdlet.ShouldProcess($Scope, "assign unconditional $RoleName to $ObjectId")) {
-        Write-Host "  Would assign unconditional $RoleName at $Scope"
-        return
+        if ($WhatIfPreference) {
+            Write-Host "  Would assign unconditional $RoleName at $Scope"
+            return
+        }
+        throw "Assignment of $RoleName at '$Scope' to $ObjectId was declined; no older grant was removed."
     }
     # A custom role created moments ago can take a while to resolve by name.
     # A final failure stops the run before any older grant is removed.
@@ -2570,8 +2573,11 @@ function Update-CnaSupersededStateOperatorRole {
             Write-Ok "Narrowed custom role '$name' from its #158 definition to the #157 allow-list"
             return $false
         }
-        Write-Host "  Would narrow custom role '$name' from its #158 definition to the #157 allow-list"
-        return $true
+        if ($WhatIfPreference) {
+            Write-Host "  Would narrow custom role '$name' from its #158 definition to the #157 allow-list"
+            return $true
+        }
+        throw "Narrowing custom role '$name' from its #158 definition was declined; refusing to proceed without the exact allow-list."
     }
     finally {
         Remove-Item -Path $definitionFile -Force -ErrorAction SilentlyContinue -WhatIf:$false
