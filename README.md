@@ -397,7 +397,13 @@ The `230` updater's `detect` job also has no environment. Set `CORE_OWNER`, `COR
 `IMAGE_SIGNING_IDENTITY` and `DOCKERHUB_NAMESPACE` as repository variables, separately from
 the target environment's deployment configuration. Scheduled/manual manifest polling needs
 `GH_APP_ID` and `GH_APP_PRIVATE_KEY` at repository scope with read access to that upstream
-repository. Dispatch skips polling but still needs those repository variables.
+repository. Dispatch skips polling but still needs those repository variables. On installer
+reruns, a complete existing `GH_APP_ID` / `GH_APP_PRIVATE_KEY` pair is preserved unchanged so
+the app's existing core-repository installation is not replaced; the installer does not read
+secret values and cannot verify that installation or its permissions. If only one secret exists,
+the installer stops before making changes; restore the matching credential before rerunning.
+For a new installation, install the app on both the appliance and configured core repository
+with only the permissions each needs.
 
 | Input | Client value / provisioning rule |
 |---|---|

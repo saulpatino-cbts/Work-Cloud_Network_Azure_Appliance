@@ -1167,11 +1167,27 @@ function Get-ExistingGitHubSecretNames {
     param([string]$RepoName)
     $names = @{}
     $json = & gh secret list --repo $RepoName --json name 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { return $names }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not list GitHub secrets for '$RepoName'; refusing to assume GitHub App credentials are absent."
+    }
+    if ([string]::IsNullOrWhiteSpace($json)) { return $names }
     foreach ($item in ($json | ConvertFrom-Json)) {
         $names[$item.name] = $true
     }
     return $names
+}
+
+function Get-GitHubAppSetupAction {
+    param(
+        [bool]$HasAppId,
+        [bool]$HasPrivateKey
+    )
+
+    if ($HasAppId -and $HasPrivateKey) { return "preserve" }
+    if ($HasAppId -or $HasPrivateKey) {
+        throw "Only one GitHub App credential exists. Restore the matching GH_APP_ID or GH_APP_PRIVATE_KEY before rerunning; existing credentials were not replaced."
+    }
+    return "create"
 }
 
 function Get-ExistingGitHubVariableValues {
@@ -2859,6 +2875,9 @@ if (-not $AppDisplayName) {
 
 Invoke-Gh -Arguments @("auth", "status")
 $existingSecrets = Get-ExistingGitHubSecretNames -RepoName $Repo
+$githubAppSetupAction = Get-GitHubAppSetupAction `
+    -HasAppId ($existingSecrets.ContainsKey("GH_APP_ID")) `
+    -HasPrivateKey ($existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY"))
 $existingVariables = Get-ExistingGitHubVariableValues -RepoName $Repo
 $githubEnvironments = Get-GitHubEnvironments -RepoName $Repo
 $subscriptionRegistryVariableNames = @(
@@ -3047,21 +3066,22 @@ $githubAppSlug = ""
 $githubAppInstallationId = ""
 $githubAppStatus = "not-configured"
 $githubAppPrivateKey = $null
-$hasGitHubAppId = $existingSecrets.ContainsKey("GH_APP_ID")
-$hasGitHubAppPrivateKey = $existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY")
-Write-Step "Creating GitHub App"
-if ($hasGitHubAppId -or $hasGitHubAppPrivateKey) {
-    Write-Warn "Existing GitHub App secrets were found. They will be replaced with credentials from a newly created app."
+if ($githubAppSetupAction -eq "preserve") {
+    $githubAppStatus = "preserved-existing"
+    Write-Step "Preserving GitHub App"
+    Write-Info "Both existing GitHub App secrets are kept unchanged. Their installation and upstream access are not verified by this run."
+} else {
+    Write-Step "Creating GitHub App"
+    Write-Info "The script will create a new GitHub App named '$githubAppName'."
+    Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
+    $repoUrl = "https://github.com/$Repo"
+    $githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
+    $githubAppId = $githubApp.AppId
+    $githubAppSlug = $githubApp.Slug
+    $githubAppPrivateKey = $githubApp.PrivateKey
+    $githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
+    $githubAppStatus = "created"
 }
-Write-Info "The script will create a new GitHub App named '$githubAppName'."
-Write-Info "If GitHub reports that the app name is taken, delete the existing app in GitHub Developer Settings and rerun this script."
-$repoUrl = "https://github.com/$Repo"
-$githubApp = New-GitHubAppViaManifest -AppName $githubAppName -RepoName $Repo -HomepageUrl $repoUrl
-$githubAppId = $githubApp.AppId
-$githubAppSlug = $githubApp.Slug
-$githubAppPrivateKey = $githubApp.PrivateKey
-$githubAppInstallationId = Wait-GitHubAppInstallation -AppId $githubAppId -AppSlug $githubAppSlug -RepoName $Repo -PemText $githubAppPrivateKey
-$githubAppStatus = "created"
 
 if (-not $SkipAzureSetup) {
     # Created here (before the deploy SPs below) rather than at its old spot

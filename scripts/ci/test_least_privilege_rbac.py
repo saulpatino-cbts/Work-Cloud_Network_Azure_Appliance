@@ -1531,6 +1531,55 @@ if ($candidates.Count -ne 2 -or $candidates[0] -cne $base -or $candidates[1] -cn
                 self.assertIn(phrase, readme)
         self.assertNotIn("What #41 does not yet remove", readme)
 
+    def test_existing_github_app_credentials_are_preserved_on_rerun(self):
+        self.assertIn("Get-GitHubAppSetupAction", self.text)
+        self.assertIn('$githubAppSetupAction -eq "preserve"', self.text)
+        self.assertIn('$githubAppStatus = "preserved-existing"', self.text)
+        self.assertIn("Both existing GitHub App secrets are kept unchanged", self.text)
+        self.assertIn("Their installation and upstream access are not verified", self.text)
+        self.assertIn('if ($githubAppStatus -eq "created")', self.text)
+        self.assertIn("$secretValues[\"GH_APP_ID\"] = $githubAppId", self.text)
+        self.assertIn("$secretValues[\"GH_APP_PRIVATE_KEY\"] = $githubAppPrivateKey", self.text)
+        self.assertIn('-HasAppId ($existingSecrets.ContainsKey("GH_APP_ID"))', self.text)
+        self.assertIn('-HasPrivateKey ($existingSecrets.ContainsKey("GH_APP_PRIVATE_KEY"))', self.text)
+
+    def test_github_app_setup_action_preserves_only_a_complete_pair(self):
+        result = run_bootstrap_powershell_functions(
+            ["Get-GitHubAppSetupAction"],
+            r"""
+if ((Get-GitHubAppSetupAction -HasAppId $true -HasPrivateKey $true) -cne 'preserve') {
+    throw 'A complete existing App credential pair must be preserved.'
+}
+if ((Get-GitHubAppSetupAction -HasAppId $false -HasPrivateKey $false) -cne 'create') {
+    throw 'A fresh install must still create an App.'
+}
+foreach ($pair in @(@($true, $false), @($false, $true))) {
+    try {
+        Get-GitHubAppSetupAction -HasAppId $pair[0] -HasPrivateKey $pair[1]
+        throw 'A partial App credential pair was accepted.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Only one GitHub App credential exists') { throw }
+    }
+}
+""",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_github_app_secret_listing_failure_fails_closed(self):
+        result = run_bootstrap_powershell_functions(
+            ["Get-ExistingGitHubSecretNames"],
+            r"""
+function gh { $global:LASTEXITCODE = 1 }
+try {
+    Get-ExistingGitHubSecretNames -RepoName 'owner/repo'
+    throw 'A failed secret listing was treated as an empty list.'
+} catch {
+    if ($_.Exception.Message -notmatch 'refusing to assume GitHub App credentials are absent') { throw }
+}
+""",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 # Loads every top-level function and every $script:Cna* table from the bootstrap
 # through the PowerShell AST, replaces `az` with a stateful fake, and runs
