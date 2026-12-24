@@ -485,6 +485,17 @@ jobs:
           fi
           # The installer supports a legacy name and a subscription-qualified
           # name. Resolve both GUIDs so either existing assignment is recognised.
+          # It uses the legacy name only when that definition is assignable at
+          # exactly this subscription. A broader legacy definition is ignored
+          # only when unused; any held legacy grant still has to pass the exact
+          # scope and permission checks below.
+          COVERING=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$CONTAINER_SCOPE" \
+            --include-inherited \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query "[].[roleDefinitionId, scope]" \
+            --output tsv)
           DATA_ROLE_IDS=()
           INVALID_DATA_ROLE_NAMES=()
           for role_name in "$STATE_DATA_ROLE_NAME" "$STATE_DATA_ROLE_NAME ${SUBSCRIPTION_ID,,}"; do
@@ -497,11 +508,12 @@ jobs:
             if [[ "$role_definitions" == "[]" ]]; then
               continue
             fi
-            # A matching name is not proof of the custom role's definition:
-            # the installer rejects drift, and bootstrap must do the same
-            # before assigning a role ID. Require the exact narrow data-role
-            # permissions and subscription scope for either supported name.
-            if ! jq -e \
+            # A matching name is not proof of the custom role's definition.
+            # Require one unambiguous definition with a valid ID and scope
+            # shape. The exact permission allow-list is required for every
+            # usable definition; only the unused legacy multi-scope case is
+            # exempt because the installer selects the suffixed name instead.
+            if ! role_validation=$(jq -r \
               --arg role_name "$role_name" \
               --arg subscription_scope "/subscriptions/$SUBSCRIPTION_ID" '
                 def exact_array($actual; $expected):
@@ -512,44 +524,71 @@ jobs:
                   if ($actual | type) != "array" then false
                   else ($actual | map(ascii_downcase) | sort) == ($expected | map(ascii_downcase) | sort)
                   end;
-                type == "array" and length > 0 and
-                all(.[];
-                  .roleName == $role_name and
+                def valid_identity($expected_name):
+                  type == "object" and .roleName == $expected_name and
                   (.id | type == "string" and test("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")) and
-                  exact_array_ci(.assignableScopes; [$subscription_scope]) and
-                  (.permissions | type == "array" and length == 1) and
-                  exact_array(.permissions[0].actions; ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]) and
-                  exact_array(.permissions[0].notActions // []; []) and
-                  exact_array(.permissions[0].dataActions; [
-                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
-                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
-                    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"
-                  ]) and
-                  exact_array(.permissions[0].notDataActions // []; [])
-                )
-              ' <<< "$role_definitions" >/dev/null 2>&1; then
+                  (.assignableScopes | type == "array" and length > 0 and all(.[]; type == "string" and test("\\S")));
+                def exact_permissions:
+                  if (.permissions | type) != "array" or (.permissions | length) != 1 then false
+                  else
+                    exact_array(.permissions[0].actions; ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]) and
+                    exact_array(.permissions[0].notActions // []; []) and
+                    exact_array(.permissions[0].dataActions; [
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"
+                    ]) and
+                    exact_array(.permissions[0].notDataActions // []; [])
+                  end;
+                if type != "array" or length != 1 then "invalid"
+                else .[0] as $definition
+                  | if ($definition | valid_identity($role_name)) | not then "invalid"
+                    elif exact_array_ci($definition.assignableScopes; [$subscription_scope]) and ($definition | exact_permissions)
+                      then "valid\t\($definition.id)"
+                    elif ($definition.assignableScopes | length) > 1
+                      then "multi_scope\t\($definition.id)"
+                    else "invalid"
+                    end
+                end
+              ' <<< "$role_definitions" 2>/dev/null); then
+              role_validation="invalid"
+            fi
+            ROLE_VALIDATION_STATUS="${role_validation%%$'\t'*}"
+            ROLE_ID="${role_validation#*$'\t'}"
+            if [[ "$ROLE_VALIDATION_STATUS" == "multi_scope" && "$role_name" == "$STATE_DATA_ROLE_NAME" ]]; then
+              ROLE_IS_HELD=false
+              while IFS=$'\t' read -r assigned_role_id _; do
+                [[ -z "$assigned_role_id" ]] && continue
+                assigned_guid="${assigned_role_id##*/}"
+                if [[ "${assigned_guid,,}" == "${ROLE_ID,,}" ]]; then
+                  ROLE_IS_HELD=true
+                  break
+                fi
+              done <<< "$COVERING"
+              # Get-CnaStateOperatorRoleName chooses the subscription-qualified
+              # name when the legacy definition has multiple assignable scopes.
+              # Such an unused legacy definition must not block bootstrap, but
+              # it is never eligible for assignment. Its permissions do not
+              # matter while unused; a held grant is rejected below.
+              if [[ "$ROLE_IS_HELD" == false ]]; then
+                echo "Ignoring unused '$role_name' definition with multiple assignable scopes; it will not be assigned."
+                continue
+              fi
+            fi
+            if [[ "$ROLE_VALIDATION_STATUS" != "valid" ]]; then
               INVALID_DATA_ROLE_NAMES+=("$role_name")
               continue
             fi
-            mapfile -t candidate_role_ids < <(jq -r '.[].id' <<< "$role_definitions")
-            DATA_ROLE_IDS+=("${candidate_role_ids[@]}")
+            DATA_ROLE_IDS+=("$ROLE_ID")
           done
           if (( ${#INVALID_DATA_ROLE_NAMES[@]} > 0 )); then
             printf '  %s\n' "${INVALID_DATA_ROLE_NAMES[@]}"
             echo "::error::A state data role definition has an unexpected ID, scope, or permission set. The installer refuses to overwrite drifted definitions. Have a state-backend operator restore the exact definition or safely resolve the stale candidate, then rerun scripts/Initialize-CnaGitHubSecrets.ps1 and workflow 000."
             exit 1
           fi
-          # --include-inherited: assignments at the container AND every parent
-          # scope (account, RG, subscription) — the grants that are actually
-          # effective on the container. A listing failure stops the step
-          # (bash -e); it is never read as "no grant".
-          COVERING=$(az role assignment list \
-            --assignee-object-id "$CLIENT_OID" \
-            --scope "$CONTAINER_SCOPE" \
-            --include-inherited \
-            --subscription "$SUBSCRIPTION_ID" \
-            --query "[].[roleDefinitionId, scope]" \
-            --output tsv)
+          # --include-inherited listed assignments at the container AND every
+          # parent scope (account, RG, subscription). A listing failure stops
+          # the step (bash -e); it is never read as "no grant".
           DATA_ROLE_SCOPES=""
           BUILT_IN_SCOPES=""
           while IFS=$'\t' read -r role_definition_id scope; do

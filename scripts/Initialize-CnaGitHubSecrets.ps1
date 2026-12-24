@@ -2810,7 +2810,7 @@ function Confirm-TfstateBackendResources {
 
             Write-CnaStateResidualGrantWarning -ObjectId $envObjectId -Scope $containerScope -SubscriptionId $SubscriptionId
         } else {
-            Write-Warn "Could not resolve environment deploy SP object ID for $EnvClientId. Resolve the service principal lookup and rerun this installer for this environment; it selects the correct state role from allowSharedKeyAccess and scopes cleanup to this subscription's state resources."
+            throw "Could not resolve environment deploy SP object ID for $EnvClientId. State role migration and cleanup were not completed; resolve the service principal lookup and rerun this installer for this environment."
         }
     }
     return [pscustomobject]@{

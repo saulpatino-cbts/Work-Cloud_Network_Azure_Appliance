@@ -1564,7 +1564,12 @@ function az {
     $global:LASTEXITCODE = 0
     $query = Get-Flag $a '--query'
     switch -Regex ($line) {
-        '^ad sp show' { return "oid-$(Get-Flag $a '--id')" }
+        '^ad sp show' {
+            $id = Get-Flag $a '--id'
+            if ($id -eq 'env' -and $S['envLookupFails']) { $global:LASTEXITCODE = 1; return }
+            if ($id -eq 'env' -and $S['envLookupEmpty']) { return }
+            return "oid-$id"
+        }
         '^group exists' { return 'true' }
         '^storage account show --ids' {
             if ($S['allowSharedKeyFails']) { $global:LASTEXITCODE = 1; return }
@@ -1988,6 +1993,19 @@ class StateAccountGrantBehaviourTests(unittest.TestCase):
         self.assertIn("RESULT=error: Failed to read allowSharedKeyAccess", out)
         self.assertIsNone(self.index(calls, "role assignment create --role CNA"))
         self.assertIsNone(self.index(calls, "role assignment delete"))
+
+    def test_environment_principal_lookup_failure_stops_state_migration(self):
+        ci = {"id": "ci", "principal": "oid-ci", "role": "Storage Blob Data Contributor", "scope": CONTAINER_ID}
+        for scenario in ({"envLookupFails": True}, {"envLookupEmpty": True}):
+            with self.subTest(scenario=scenario):
+                out, calls, state = self.run_installer(
+                    allowSharedKey="false", assignments=[ci, *self.LEGACY], **scenario
+                )
+                self.assertIn("RESULT=error: Could not resolve environment deploy SP object ID", out)
+                self.assertIn("State role migration and cleanup were not completed", out)
+                self.assertIsNone(self.index(calls, "role definition create"))
+                self.assertIsNone(self.index(calls, "role assignment delete"))
+                self.assertTrue({(a["role"], a["scope"]) for a in self.LEGACY} <= self.held(state))
 
     def test_a_drifted_role_definition_is_refused_not_assigned(self):
         out, calls, _ = self.run_installer(definitions={"CNA Terraform State Operator": {

@@ -894,7 +894,7 @@ class WorkflowRegressionTests(unittest.TestCase):
     def run_state_data_role_check(
         self, *, covering="", data_role_id=None, qualified_role_id="", create_rc="0",
         invalid_data_role=False, invalid_qualified_role=False, mixed_case_scope=False,
-        definition_mutation=None
+        definition_mutation=None, multi_scope_unsuffixed=False, duplicate_unsuffixed=False
     ):
         require_bash(self)
         require_jq(self)
@@ -921,10 +921,13 @@ class WorkflowRegressionTests(unittest.TestCase):
             assignable_scope = "/subscriptions/sub-synthetic"
             if mixed_case_scope:
                 assignable_scope = "/SUBSCRIPTIONS/SUB-SYNTHETIC"
+            assignable_scopes = [assignable_scope]
+            if multi_scope_unsuffixed and role_name == step["env"]["STATE_DATA_ROLE_NAME"]:
+                assignable_scopes.append("/subscriptions/sub-other")
             definition = {
                 "id": role_id,
                 "roleName": role_name,
-                "assignableScopes": [assignable_scope],
+                "assignableScopes": assignable_scopes,
                 "permissions": [{
                     "actions": actions,
                     "notActions": [],
@@ -938,7 +941,10 @@ class WorkflowRegressionTests(unittest.TestCase):
             }
             if definition_mutation is not None:
                 definition_mutation(definition)
-            return json.dumps([definition])
+            definitions = [definition]
+            if duplicate_unsuffixed and role_name == step["env"]["STATE_DATA_ROLE_NAME"]:
+                definitions.append(dict(definition))
+            return json.dumps(definitions)
 
         data_role_name = step["env"]["STATE_DATA_ROLE_NAME"]
         qualified_role_name = f"{data_role_name} sub-synthetic"
@@ -1007,6 +1013,79 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("--role %s" % qualified_id, calls)
 
+    def test_unused_unsuffixed_multi_scope_definition_does_not_block_qualified_role(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        result, calls = self.run_state_data_role_check(
+            qualified_role_id=qualified_id,
+            multi_scope_unsuffixed=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Ignoring unused 'CNA Terraform State Data Operator' definition", result.stdout)
+        self.assertIn("--role %s" % qualified_id, calls)
+
+    def test_unused_unsuffixed_multi_scope_definition_ignores_widened_permissions(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+        result, calls = self.run_state_data_role_check(
+            qualified_role_id=qualified_id,
+            multi_scope_unsuffixed=True,
+            invalid_data_role=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Ignoring unused 'CNA Terraform State Data Operator' definition", result.stdout)
+        self.assertIn("--role %s" % qualified_id, calls)
+
+    def test_held_unsuffixed_multi_scope_definition_fails_closed(self):
+        covering = (
+            "/providers/Microsoft.Authorization/roleDefinitions/%s\t/scope\\n" % self.DATA_ROLE_GUID
+        )
+        result, calls = self.run_state_data_role_check(
+            covering=covering,
+            multi_scope_unsuffixed=True,
+            invalid_data_role=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected ID, scope, or permission set", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_malformed_or_ambiguous_unsuffixed_multi_scope_definition_fails_closed(self):
+        def malformed_id(definition):
+            definition["id"] = "not-a-role-guid"
+
+        for kwargs in (
+            {"definition_mutation": malformed_id},
+            {"duplicate_unsuffixed": True},
+        ):
+            with self.subTest(kwargs=kwargs):
+                result, calls = self.run_state_data_role_check(
+                    multi_scope_unsuffixed=True,
+                    **kwargs,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unexpected ID, scope, or permission set", result.stdout)
+                self.assertEqual(calls, "")
+
+    def test_unused_unsuffixed_multi_scope_definition_is_never_assigned(self):
+        result, calls = self.run_state_data_role_check(multi_scope_unsuffixed=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No state data role covers", result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_selected_qualified_multi_scope_definition_fails_closed(self):
+        qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
+
+        def broaden_qualified(definition):
+            if definition["roleName"].endswith(" sub-synthetic"):
+                definition["assignableScopes"].append("/subscriptions/sub-other")
+
+        result, calls = self.run_state_data_role_check(
+            data_role_id="",
+            qualified_role_id=qualified_id,
+            definition_mutation=broaden_qualified,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected ID, scope, or permission set", result.stdout)
+        self.assertEqual(calls, "")
+
     def test_either_data_role_assignment_is_recognised_when_both_definitions_exist(self):
         qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
         for role_id in (self.DATA_ROLE_GUID, qualified_id):
@@ -1060,8 +1139,6 @@ class WorkflowRegressionTests(unittest.TestCase):
              {"actions": [], "notActions": [], "dataActions": [], "notDataActions": []}),
             ("wrong-assignable-scope", ("assignableScopes",), "replace",
              ["/subscriptions/other-subscription"]),
-            ("multiple-assignable-scopes", ("assignableScopes",), "append",
-             "/subscriptions/other-subscription"),
         )
         qualified_id = "b2b2b2b2-2222-4222-8222-222222222222"
         for name, field_path, operation, value in mutations:
