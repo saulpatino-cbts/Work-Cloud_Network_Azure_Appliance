@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still accepts connections; readiness still removes such a replica from traffic.
   `scripts/ci/test_container_apps_web_probes.py` pins the shape in `300-validate`.
   The next `210` run creates one new web revision.
+- **The Terraform guard mutation probe no longer re-runs the PowerShell
+  bootstrap tests.** Since #162 the probe ran `test_least_privilege_rbac.py`'s
+  `pwsh`-driven classes (about 40 s) for every mutated case, twice, and
+  `300-validate`'s Repository Guardrails job was cancelled at its
+  15-minute limit on main and every pull request. The probe now sets
+  `CNA_TERRAFORM_MUTATION_PROBE=1`, under which those classes skip; they
+  still run in full in their own step, and every mutation is still caught.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.

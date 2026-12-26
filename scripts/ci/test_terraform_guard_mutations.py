@@ -410,6 +410,7 @@ def run_guard(sandbox, guard):
         capture_output=True,
         text=True,
         cwd=str(sandbox),
+        env={**os.environ, "CNA_TERRAFORM_MUTATION_PROBE": "1"},
     )
     return completed.returncode, completed.stdout + completed.stderr
 
