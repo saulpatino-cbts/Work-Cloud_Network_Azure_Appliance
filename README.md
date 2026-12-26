@@ -66,6 +66,7 @@ Three documents plus the board; everything long-form is in the core's Wiki.
 ├── 220-fast-redeploy.yml       Image-only rollout for emergencies (does not update the catalog)
 ├── 230-image-update.yml        Picks up new core images: auto-deploys dev, opens the prod request
 ├── 300-validate.yml            CI for this repository: secrets scan, docs guard, terraform fmt/validate
+├── 310-build-engagement-bundle.yml  Build and attest an engagement bundle for 320 (default branch only; no cloud session)
 ├── 320-publish-portal.yml      Publish an engagement's client portal to Azure Blob Storage
 ├── 330-teardown.yml            Delete an environment's resource group with `az group delete` (typed confirmation, reviewed inventory)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
@@ -422,6 +423,7 @@ with only the permissions each needs.
 | `FOUNDRY_LOCATION` (Variable, `saas`) | Explicit client-approved region with quota; no inherited development-region default |
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
 | `CNA_BYO_AI_PROVIDERS` (Variable, `byo-api`) | Explicit JSON array, e.g. `["openai"]` or `["anthropic","openai"]`, approved by client Security/data owner; no keys |
+| `CNA_ENABLE_BYO_API` (Variable, `byo-api`) | R-021 deploy gate ([#32](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/32), [Core #179](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)). Unset means `false`; `210` and Terraform refuse `byo-api` unless it is exactly `true`, and any other value fails. Set it only after the owner approves BYO for this appliance |
 | `CNA_AI_ENGINE_DEFAULT` (Variable, `byo-api`) | One of the approved providers; invalid/missing choices fail rather than silently selecting a provider |
 | `LOCAL_ADMIN_PASSWORD` (optional Secret) | Leave **unset** (#38: Entra-only administration). Only with client owner approval: a supported PBKDF2 hash (`pbkdf2$sha256$210000$...`), never plaintext. Removing it stops new seeding but does not revoke an existing DB-backed login; durable revocation is a Core change |
 
@@ -518,7 +520,12 @@ with the core owner before treating break-glass as disabled.
 
 Use `saas` for new client deployments until Security and the Core owner approve the BYO key
 lifecycle, save-time probe and runtime enforcement ([Core R-011](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)).
-In `byo-api`, only the explicitly selected providers' exact API FQDNs are added to the platform
+`byo-api` also requires the R-021 flag `CNA_ENABLE_BYO_API=true`; without it `210` and
+Terraform refuse the deploy and no provider egress rule is created. Drift plans (`350`/`360`)
+take the flag from the recorded catalog mode instead.
+In `byo-api`, only the explicitly selected providers' exact API FQDNs, plus
+`learn.microsoft.com` for the Core's fixed, non-customer-data Microsoft Learn citation queries
+(Core #305), are added to the platform
 HTTPS egress rules. No wildcard or arbitrary hostname is accepted. API keys are entered only on
 the app's AI Engine page by an authorized admin, never in Terraform, workflow inputs, repo
 Variables, or this runbook. This selection configures Azure network rules only; it is not
@@ -526,6 +533,10 @@ proof that Python traffic traverses those rules. In BYO mode, both workload root
 the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API, in the order it was
 configured (never sorted: the Core uses that order as its tie-break),
 requiring `CNA_AI_ENGINE_DEFAULT` to be in that list. SaaS omits this runtime variable.
+Both tiers also carry the same `CNA_AI_CONFIG_EPOCH` (Core #318), the id of
+`terraform_data.ai_config_epoch`: it changes whenever the mode or the provider *set* changes
+(a revert included), never on reordering or an image-only update, and a `210` rollback
+replaces it. A new epoch invalidates the stored BYO data-egress acknowledgement.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
 enforcement in a client deployment remains **unverified**. The required contract is to reject
@@ -547,6 +558,14 @@ Run `210` so platform network rules and both API/web revisions receive the match
 list intentionally blocks BYO in the new runtime; it must not fall back to keys already stored
 in the database. Verify both revisions and Core's negative-provider tests before client traffic.
 This upgrade does not change `ai_mode`, rotate keys or alter SaaS behavior.
+
+**BYO data-egress re-acknowledgement (Core #305):** after the first `byo-api` deploy of an image
+at or after `sha-8b990c2`, an admin must re-acknowledge data egress once on Admin → AI Engine;
+earlier acknowledgements are invalid and BYO stays blocked until then. Changing
+`CNA_BYO_AI_PROVIDERS`, leaving `byo-api`, or saving/clearing a key withdraws the acknowledgement
+again (reverting the list does not restore it). `CNA_AI_MODE` and `CNA_BYO_AI_PROVIDERS` must be
+identical on web and api — both come from one Terraform map, pinned by the workload roots'
+`terraform test` — or each tier withdraws the other's acknowledgement.
 
 **AWS assessment from this appliance (core #193).** Images from core #193 onward add a keyless
 AWS discovery mode, but only for AWS-hosted appliances. This appliance runs with
@@ -1150,7 +1169,22 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   what a reviewer reads. The job succeeds only when the group is observably
   gone, never on the deletion request merely being accepted.
 - **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage and reports
-  the effective UTC expiry of its direct SAS link in the job summary. Run it only from a private
+  the effective UTC expiry of its direct SAS link in the job summary. Its content comes only from
+  an engagement bundle (AZURE #167, core #351): first run `310 · Build Engagement Bundle` from the
+  default branch with the engagement ID, environment, pinned CLI image and the run ID and name of
+  an artifact in this repository holding the `<engagement_id>/` tree. `310` runs `cna bundle
+  create` with no network and no Azure login, uploads `engagement-bundle-<engagement_id>-<environment>`
+  for seven days and attests it with `actions/attest-build-provenance`. Then dispatch `320` with
+  that `310` run's ID as `bundle_run_id`. Before any Azure login `320` refuses anything but a
+  successful `310` run on the default branch, verifies the attestation with `gh attestation verify
+  --signer-workflow … --source-ref refs/heads/main --deny-self-hosted-runners`, verifies the CLI
+  image signature and extracts the bundle with `cna bundle extract --expected-sha256` (no network);
+  any refusal publishes nothing. The attestation proves what `310` packed and how, not where the
+  source artifact's files were first produced. The CLI container receives the Azure identity only
+  as a GitHub OIDC token (audience `api://AzureADTokenExchange`) minted after every other check,
+  checked to name this repository's `dev`/`hub` environment, written 0400 to a per-run tmpfs and
+  mounted read-only as `AZURE_FEDERATED_TOKEN_FILE` (AZURE #168); it is removed when the container
+  exits and on every failure, and the host's Azure CLI cache is never mounted. Run `320` only from a private
   appliance repository. Download the bearer link from the run's `cna-portal-link-<attempt>` artifact
   within one day; the artifact is available to users with repository read access. Do not make the
   repository public while a link artifact exists. The URL is never included in the log or summary.
@@ -1159,6 +1193,18 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   older images do not accept `--record-file`. Azure's seven-day delegation window includes the
   CLI's clock-skew allowance, and Azure can return an earlier key expiry, so the requested lifetime
   is an upper bound. The separate 30-day `/api/portal/<token>` link comes from the appliance UI.
+- **Client-portal retention (DD-019, core #350):** the CLI writes a write-once
+  `.cna-first-delivery.json` marker into the publish container after the first successful portal
+  upload and never rewrites it; republishing does not restart the 90-day window. When `320` fails
+  with **exit 3** ("Retention window closed or first-delivery backfill needed"), the window has
+  closed or the marker is missing, malformed, names another engagement, is future-dated or could
+  not be read. Do not retry and do not delete the marker. For an engagement delivered before this
+  change, run `cna publish backfill-first-delivery --cloud azure --storage-account <account>
+  --container <container> --evidence <RFC3339>` (a dry run) from the pinned CLI image, record the
+  evidence and the decision on a board issue, then repeat it with `--apply --board-decision
+  <issue>`; it never overwrites an existing marker. Retention cleanup keeps the marker and deletes
+  nothing for an engagement without one. The publish identity's existing blob read and write on
+  the container cover the marker; no new grant is needed.
 
 ---
 
