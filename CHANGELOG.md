@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **A database outage no longer restarts the web tier** (#165, AWS #189, core #338).
+  `/api/health` returns 503 while the database is unreachable, and a Container Apps
+  HTTP probe passes only on 200–399, so the web app's HTTP liveness and startup
+  probes failed on it. Both are now TCP checks on the web port; readiness keeps
+  `/api/health`, so a replica leaves the load balancer during the outage and
+  rejoins without a restart. A TCP probe cannot detect a hung event loop that
+  still accepts connections; readiness still removes such a replica from traffic.
+  `scripts/ci/test_container_apps_web_probes.py` pins the shape in `300-validate`.
+  The next `210` run creates one new web revision.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.
