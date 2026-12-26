@@ -147,6 +147,32 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Resolve portal link lifetime
+        id: link_ttl
+        env:
+          REQUESTED_TTL_HOURS: ${{ vars.CNA_PORTAL_LINK_TTL_HOURS }}
+        run: |
+          set -euo pipefail
+
+          # Azure caps the delegation window at seven days. Core accounts for
+          # its backdated key start and any earlier expiry returned by Azure.
+          MAX_TTL_HOURS=168
+          TTL_HOURS="${REQUESTED_TTL_HOURS:-1}"
+          if ! [[ "$TTL_HOURS" =~ ^[1-9][0-9]{0,2}$ ]] || (( TTL_HOURS > MAX_TTL_HOURS )); then
+            echo "::error::CNA_PORTAL_LINK_TTL_HOURS must be a whole number of hours from 1 to ${MAX_TTL_HOURS}."
+            exit 1
+          fi
+          printf 'ttl_hours=%s\n' "$TTL_HOURS" >> "$GITHUB_OUTPUT"
+
+      - name: Require private link delivery
+        env:
+          REPOSITORY_IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [[ "$REPOSITORY_IS_PRIVATE" != true ]]; then
+            echo "::error::Publish from a private appliance repository so the link artifact is access-controlled."
+            exit 1
+          fi
+
       - name: Validate Docker Hub namespace
         run: |
           if [ -z "$DOCKERHUB_NAMESPACE" ]; then
@@ -282,6 +308,7 @@ jobs:
       - name: Run cna publish
         env:
           CLI_IMAGE: ${{ inputs.cli_image }}
+          TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
           ENGAGEMENT_ID: ${{ inputs.engagement_id }}
           CLOUD: azure
           AZURE_STORAGE_ACCOUNT: ${{ inputs.azure_storage_account }}
@@ -289,17 +316,75 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours 168)
+          publish_dir="$(mktemp -d "$RUNNER_TEMP/cna-portal.XXXXXX")"
+          trap 'rm -rf -- "$publish_dir"' EXIT
+          # The CLI persists an access record under --data-dir before writing
+          # --record-file. Stage a writable copy; manifest paths under
+          # /app/engagements still resolve to the original read-only inputs.
+          cp -R --no-preserve=mode -- "$GITHUB_WORKSPACE/engagements" "$publish_dir/engagements"
+          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
+          ARGS+=(--data-dir /portal-state/engagements --record-file /portal-state/record.json)
           ARGS+=(--storage-account "$AZURE_STORAGE_ACCOUNT")
           if [ -n "$AZURE_CONTAINER" ]; then
             ARGS+=(--container "$AZURE_CONTAINER")
           fi
 
-          docker run --rm \
-            -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
-            -v "${{ github.workspace }}/engagements:/app/engagements:ro" \
-            "$CLI_IMAGE" \
-            "${ARGS[@]}"
+          # The CLI prints a bearer URL, even on some later failures. Never
+          # forward either output stream to Actions, even in a private repo.
+          if ! docker run --rm --log-driver=none \
+              --user="$(id -u):$(id -g)" \
+              -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
+              -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
+              -v "$publish_dir:/portal-state:rw" \
+              "$CLI_IMAGE" \
+              "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1; then
+            echo "::error::The portal CLI failed; no direct link was delivered. Check the image and publish inputs before retrying."
+            exit 1
+          fi
+
+          if ! expires_at="$(jq -ers '
+            select(length == 1) | .[0].expires_at | strings | sub("[+]00:00$"; "Z")
+            | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+            | . as $timestamp | select((fromdateiso8601 | todateiso8601) == $timestamp)
+          ' "$publish_dir/record.json" 2>/dev/null)"; then
+            echo "::error::Publish returned no valid expiry in the CLI access record; do not use the direct link."
+            exit 1
+          fi
+
+          mapfile -t portal_urls < <(sed -n 's/^   Portal URL: //p' "$publish_dir/cli-output")
+          portal_url="${portal_urls[0]:-}"
+          sas_pattern='^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[^/?#[:space:]]+/index\.html\?[^#[:space:]]+$'
+          IFS='&' read -r -a sas_fields <<< "${portal_url#*\?}"
+          signatures=()
+          for field in "${sas_fields[@]}"; do
+            if [[ "$field" == sig || "$field" == sig=* ]]; then
+              signatures+=("$field")
+            fi
+          done
+          if [[ "${#portal_urls[@]}" != 1 || ! "$portal_url" =~ $sas_pattern ||
+                "$portal_url" != "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/"* ||
+                "${#signatures[@]}" != 1 || "${signatures[0]:-}" != sig=?* ]]; then
+            echo "::error::The portal CLI did not return exactly one valid Azure Blob SAS; no direct link was delivered."
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "${portal_url//%/%25}"
+          ( umask 077; printf '%s\n' "$portal_url" > "$RUNNER_TEMP/cna-portal-link.txt" )
+
+          echo "::notice::Direct Azure Blob SAS expires no later than ${expires_at}."
+          printf '### Direct Azure Blob SAS\n\nExpires no later than **%s** (UTC).\n\nThis workflow does not issue the 30-day `/api/portal/<token>` link from the appliance UI.\n' \
+            "$expires_at" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deliver the direct link as a private artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cna-portal-link-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cna-portal-link.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove local portal link file
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/cna-portal-link.txt"
 
       - name: Remove Runner IP from storage account
         if: always() && steps.azure_login.outcome == 'success'
