@@ -27,52 +27,51 @@ from test_frontdoor_viewer_header_strip import (  # noqa: E402
     attr,
     iter_blocks,
     iter_resources,
-    string_attr,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
 
-WEB_PORT = "var.web_target_port"
-HEALTH_PATH = "/api/health"
+#: Each probe's exact right-hand sides. Compared as raw source text, so a
+#: conditional (`"TCP" == x ? "HTTP" : "TCP"`), a variable, a trailing
+#: expression or a case change is a finding, not a pass. None means the
+#: argument must be absent.
 EXPECTED = {
-    "liveness_probe": ("tcp", None),
-    "startup_probe": ("tcp", None),
-    "readiness_probe": ("http", HEALTH_PATH),
+    "liveness_probe": {"transport": '"TCP"', "port": "var.web_target_port", "path": None},
+    "startup_probe": {"transport": '"TCP"', "port": "var.web_target_port", "path": None},
+    "readiness_probe": {"transport": '"HTTP"', "port": "var.web_target_port", "path": '"/api/health"'},
 }
+
+
+def probe_findings(path, probe, blocks):
+    """What is wrong with the web app's `probe` blocks."""
+    if len(blocks) != 1:
+        return [f"{path}: web declares {len(blocks)} {probe} blocks, expected exactly 1"]
+    found = []
+    for name, expected in EXPECTED[probe].items():
+        actual = attr(blocks[0], name)
+        if actual == expected:
+            continue
+        if expected is None:
+            found.append(
+                f"{path}: web {probe} sets {name} {actual}; it must be a TCP check that does not "
+                "depend on /api/health, which returns 503 while the database is down"
+            )
+        else:
+            found.append(f"{path}: web {probe} {name} is {actual!r}, expected exactly {expected}")
+    return found
 
 
 def findings(sources):
     found = []
     webs = 0
     for path, rtype, rname, body in iter_resources(sources):
-        if rtype != "azurerm_container_app" or rname != "web":
+        if (rtype, rname) != ("azurerm_container_app", "web"):
             continue
         webs += 1
-        probes = {}
-        for header, block in iter_blocks(body):
-            if header in EXPECTED:
-                probes.setdefault(header, []).append(block)
-        for probe, (transport, probe_path) in EXPECTED.items():
-            blocks = probes.get(probe, [])
-            if len(blocks) != 1:
-                found.append(f"{path}: web declares {len(blocks)} {probe} blocks, expected exactly 1")
-                continue
-            block = blocks[0]
-            actual_transport = string_attr(block, "transport")
-            if actual_transport != transport:
-                found.append(f"{path}: web {probe} transport is {actual_transport!r}, expected {transport!r}")
-            port = attr(block, "port")
-            if port is None or port.strip() != WEB_PORT:
-                found.append(f"{path}: web {probe} port is {port!r}, expected {WEB_PORT}")
-            actual_path = attr(block, "path")
-            if probe_path is None and actual_path is not None:
-                found.append(
-                    f"{path}: web {probe} sets path {actual_path}; it must be a TCP check that "
-                    "does not depend on /api/health, which returns 503 while the database is down"
-                )
-            if probe_path is not None and string_attr(block, "path") != probe_path:
-                found.append(f"{path}: web {probe} path is {actual_path!r}, expected {probe_path!r}")
+        blocks = [(header, block) for header, block in iter_blocks(body) if header in EXPECTED]
+        for probe in EXPECTED:
+            found += probe_findings(path, probe, [block for header, block in blocks if header == probe])
     if webs != 1:
         found.append(f'found {webs} azurerm_container_app "web" resources, expected exactly 1')
     return found
@@ -122,7 +121,7 @@ class WebProbeGuardTests(unittest.TestCase):
             'liveness_probe {\n        transport = "HTTP"\n        port      = var.web_target_port\n'
             '        path      = "/api/health"\n',
         )
-        self.assert_caught(bad, "liveness_probe transport is 'http'")
+        self.assert_caught(bad, "liveness_probe transport is '\"HTTP\"'")
         self.assert_caught(bad, "liveness_probe sets path")
 
     def test_http_startup_is_a_finding(self):
@@ -130,7 +129,7 @@ class WebProbeGuardTests(unittest.TestCase):
             'startup_probe {\n        transport = "TCP"',
             'startup_probe {\n        transport = "HTTP"',
         )
-        self.assert_caught(bad, "startup_probe transport is 'http'")
+        self.assert_caught(bad, "startup_probe transport is '\"HTTP\"'")
 
     def test_readiness_off_health_is_a_finding(self):
         bad = WEB_OK.replace('path      = "/api/health"', 'path      = "/"')
@@ -142,11 +141,22 @@ class WebProbeGuardTests(unittest.TestCase):
         )
         self.assert_caught(missing, "0 startup_probe blocks")
         non_literal = WEB_OK.replace('transport = "TCP"', "transport = var.t", 1)
-        self.assert_caught(non_literal, "liveness_probe transport is None")
+        self.assert_caught(non_literal, "liveness_probe transport is 'var.t'")
 
     def test_wrong_port_is_a_finding(self):
         bad = WEB_OK.replace("port      = var.web_target_port", "port      = 8080", 1)
         self.assert_caught(bad, "liveness_probe port")
+
+    def test_conditional_or_case_changed_value_is_a_finding(self):
+        # PR #172 review: a quoted prefix or a lower-cased compare must not pass.
+        for old, new, fragment in (
+            ('transport = "TCP"', 'transport = "TCP" == "TCP" ? "HTTP" : "TCP"', "liveness_probe transport"),
+            ('path      = "/api/health"', 'path      = "/API/HEALTH"', "readiness_probe path"),
+            ('path      = "/api/health"', 'path      = "/api/health" == "" ? "/" : "/api/health"', "readiness_probe path"),
+            ('transport = "HTTP"', 'transport = "http"', "readiness_probe transport"),
+        ):
+            with self.subTest(new=new):
+                self.assert_caught(WEB_OK.replace(old, new, 1), fragment)
 
     def test_no_web_app_is_not_a_pass(self):
         self.assert_caught("", 'expected exactly 1')
