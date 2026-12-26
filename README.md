@@ -1184,7 +1184,9 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   the effective UTC expiry of its direct SAS link in the job summary. Its content comes only from
   an engagement bundle (AZURE #167, core #351): first run `310 · Build Engagement Bundle` from the
   default branch with the engagement ID, environment, pinned CLI image and the run ID and name of
-  an artifact in this repository holding the `<engagement_id>/` tree. `310` runs `cna bundle
+  an artifact in this repository holding the `<engagement_id>/` tree. `310` refuses to run in a
+  public repository, mounts that tree at `/app/engagements` (where the records' paths resolve)
+  and runs `cna bundle
   create` with no network and no Azure login, uploads `engagement-bundle-<engagement_id>-<environment>`
   for seven days and attests it with `actions/attest-build-provenance`. Then dispatch `320` with
   that `310` run's ID as `bundle_run_id`. Before any Azure login `320` refuses anything but a

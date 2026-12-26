@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`310` refuses a public repository and mounts the source where its records
+  point** (#167 follow-up, mirror of AWS #226). A new first step,
+  `Require a private repository`, stops the run unless
+  `github.event.repository.private` is `true`, because the bundle is client
+  deliverables in an Actions artifact. `cna bundle create` now sees the source
+  at `/app/engagements` with `--data-dir /app/engagements`, instead of
+  `/source`: the records name their files `engagements/<engagement_id>/...`
+  relative to the CLI's `/app`, so the old mount left every recorded path
+  unresolvable.
 - **The schema leads the web image** (#164, CORE #314, mirror of AWS #209).
   `210` now resolves the migrator and runs the migration before
   `Terraform apply (workload)` on an existing environment; a greenfield

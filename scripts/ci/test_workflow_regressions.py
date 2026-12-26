@@ -3172,6 +3172,25 @@ class PortalBundleTrustTests(unittest.TestCase):
         self.assertIn('-v "$ENGAGEMENTS_DIR:/app/engagements:ro"', publish)
         self.assertNotIn("GITHUB_WORKSPACE/engagements", publish)
 
+    def test_310_mounts_the_source_where_the_records_point(self):
+        """The records name their files engagements/<id>/... relative to the
+        CLI's /app; any other mount leaves them unresolvable (AWS #226)."""
+        create = self.step("Create the bundle", self.producer_steps)["run"]
+        self.assertIn('-v "$source_dir:/app/engagements:ro"', create)
+        self.assertIn("--data-dir /app/engagements", create)
+        self.assertNotIn("/source", create)
+
+    def test_310_refuses_a_public_repository_first(self):
+        """The bundle is client deliverables in an Actions artifact (AWS #226)."""
+        first = self.producer_steps[0]
+        self.assertEqual(first["name"], "Require a private repository")
+        self.assertEqual(first["env"]["REPOSITORY_IS_PRIVATE"], "${{ github.event.repository.private }}")
+        with tempfile.TemporaryDirectory() as directory:
+            for value in ("true", "false", ""):
+                with self.subTest(value=value):
+                    result = self.run_script(first["run"], {"REPOSITORY_IS_PRIVATE": value}, directory)
+                    self.assertEqual(result.returncode == 0, value == "true")
+
     def run_script(self, script, env, directory):
         return subprocess.run(
             [BASH, "-c", script], cwd=directory, env=dict(os.environ, **env),
