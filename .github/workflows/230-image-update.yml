@@ -239,17 +239,38 @@ jobs:
           emit "$GITHUB_OUTPUT" source_run_id  "$SOURCE_RUN_ID"  "$RE_RUN_ID"
 
           # An environment is "behind" when it has been deployed at least once
-          # and its catalog records a different sha than the manifest. Never-
-          # deployed environments are left alone (no auto first deploy, no issue).
+          # and any of the three exact pinned references its catalog records
+          # (api_image, web_image, migrator_image: tag AND digest) differs from
+          # the reference composed from the manifest above. Comparing only the
+          # API build missed an environment whose catalog records a web or
+          # migrator reference from another build (AWS #207, AZURE #164). This
+          # reads only the catalog: a 220 fast redeploy bypasses it, so a live
+          # swap stays invisible here until the follow-up 210 release records
+          # it. A catalog that
+          # predates a field, or records a tag without its digest, cannot show
+          # that it runs the manifest's image, so a missing reference counts as
+          # different. A manifest without a migrator has nothing to compare that
+          # role against. Never-deployed environments are left alone (no auto
+          # first deploy, no issue).
           for ENV_NAME in dev prod; do
             CATALOG=".deployment-catalog/${ENV_NAME}/latest.json"
             BEHIND=false
             AI_MODE=saas
             if [ -f "$CATALOG" ]; then
-              CURRENT=$(jq -r '.api_image // ""' "$CATALOG" | sed -E 's/.*:api-(sha-[0-9a-f]+)(@sha256:[0-9a-f]+)?$/\1/')
               AI_MODE=$(jq -r '.ai_mode // "saas"' "$CATALOG")
-              if [ "$CURRENT" != "$SHA_TAG" ] || [ "$FORCE" = "true" ]; then BEHIND=true; fi
-              echo "${ENV_NAME}: deployed=${CURRENT:-unknown} manifest=${SHA_TAG} ai_mode=${AI_MODE} behind=${BEHIND}"
+              STALE=""
+              for ROLE in api web migrator; do
+                case "$ROLE" in
+                  api) WANT="$API_IMAGE" ;;
+                  web) WANT="$WEB_IMAGE" ;;
+                  migrator) WANT="$MIGRATOR_IMAGE" ;;
+                esac
+                [ -z "$WANT" ] && continue
+                HAVE=$(jq -r --arg k "${ROLE}_image" '.[$k] // "" | strings' "$CATALOG")
+                if [ "$HAVE" != "$WANT" ]; then STALE="${STALE:+${STALE},}${ROLE}"; fi
+              done
+              if [ -n "$STALE" ] || [ "$FORCE" = "true" ]; then BEHIND=true; fi
+              echo "${ENV_NAME}: differs=${STALE:-none} manifest=${SHA_TAG} ai_mode=${AI_MODE} behind=${BEHIND}"
             else
               echo "${ENV_NAME}: no release catalog yet — skipped (deploy it once with 210-deploy first)"
             fi
@@ -314,13 +335,6 @@ jobs:
           curl -sS -o /dev/null -w '' "${H[@]}" -X POST "${API}/labels" \
             -d '{"name":"update-available","color":"1d76db","description":"A newer image set is published; prod is behind"}' || true
 
-          EXISTING=$(curl -sSf "${H[@]}" "${API}/issues?state=open&labels=update-available&per_page=100" \
-            | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' | head -1)
-          if [ -n "$EXISTING" ]; then
-            echo "Issue #${EXISTING} already requests ${SHA_TAG} for prod."
-            exit 0
-          fi
-
           RUN_URL="https://github.com/${REPO}/actions/workflows/210-deploy.yml"
           BODY=$(cat <<EOF
           A newer image set is published and **prod is behind**. dev updates automatically; prod waits for a human.
@@ -338,5 +352,23 @@ jobs:
           _Opened automatically by 230 · Image Update._
           EOF
           )
+
+          # One open request per sha tag. The same tag can be republished
+          # with other digests, so an open request that does not carry the
+          # current exact references is rewritten rather than left stale.
+          EXISTING=$(curl -sSf "${H[@]}" "${API}/issues?state=open&labels=update-available&per_page=100" \
+            | jq -c --arg t "$TITLE" '[.[] | select(.title == $t)] | first // empty')
+          if [ -n "$EXISTING" ]; then
+            NUMBER=$(jq -r '.number' <<<"$EXISTING")
+            if jq -e --arg b "$BODY" '.body == $b' <<<"$EXISTING" >/dev/null; then
+              echo "Issue #${NUMBER} already requests this image set for prod."
+            else
+              jq -n --arg b "$BODY" '{body: $b}' \
+                | curl -sSf "${H[@]}" -X PATCH "${API}/issues/${NUMBER}" -d @- \
+                | jq -r '"Updated issue #\(.number) with the current image set: \(.html_url)"'
+            fi
+            exit 0
+          fi
+
           jq -n --arg t "$TITLE" --arg b "$BODY" '{title: $t, body: $b, labels: ["update-available"]}' \
             | curl -sSf "${H[@]}" -X POST "${API}/issues" -d @- | jq -r '"Opened issue #\(.number): \(.html_url)"'
