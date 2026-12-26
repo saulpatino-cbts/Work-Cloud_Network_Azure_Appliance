@@ -149,6 +149,19 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
     drift_ai_mode="$recorded_ai_mode"
   fi
 fi
+# Optional (#156, mirror of AWS #184's CNA_ROUTE53_ZONE_ID): the customer's
+# public Azure DNS zone that Terraform writes Front Door's `_dnsauth` TXT
+# record into. Unset leaves DNS untouched. The Terraform module checks the
+# rest (custom host in the zone, managed certificate) at plan time.
+if [[ ( "$MODE" == deploy || "$MODE" == drift ) && -n "${CNA_AZURE_DNS_ZONE_ID:-}" ]]; then
+  [[ "${CNA_AZURE_DNS_ZONE_ID,,}" =~ ^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/resourcegroups/[^/]+/providers/microsoft\.network/dnszones/[^/]+$ ]] ||
+    fail "CNA_AZURE_DNS_ZONE_ID must be a public Azure DNS zone resource ID (/subscriptions/<guid>/resourceGroups/<rg>/providers/Microsoft.Network/dnszones/<zone>)."
+  [[ -z "${ARM_SUBSCRIPTION_ID:-}" || "${BASH_REMATCH[1]}" == "${ARM_SUBSCRIPTION_ID,,}" ]] ||
+    fail "CNA_AZURE_DNS_ZONE_ID must be in the deployment subscription."
+  if [[ "$MODE" == deploy && "${CNA_NEXTAUTH_URL:-}" == *.azurefd.net ]]; then
+    fail "CNA_AZURE_DNS_ZONE_ID needs a custom CNA_NEXTAUTH_URL host; the default *.azurefd.net host has no customer zone."
+  fi
+fi
 if [[ "$MODE" == deploy ]]; then
   uuid CNA_ENTRA_CLIENT_ID
   required CNA_NEXTAUTH_URL
@@ -210,6 +223,7 @@ if [[ "${2:-}" == --export ]]; then
   printf 'TF_VAR_tenant_id=%s\nTF_VAR_location=%s\nTF_VAR_region_short=%s\n' "$ARM_TENANT_ID" "$AZURE_LOCATION" "$AZURE_REGION_SHORT" >> "$GITHUB_ENV"
   printf 'TF_VAR_foundry_location=%s\nTF_VAR_foundry_account_name=%s\nTF_VAR_foundry_project_name=%s\n' "${FOUNDRY_LOCATION:-}" "${FOUNDRY_ACCOUNT_NAME:-}" "${FOUNDRY_PROJECT_NAME:-}" >> "$GITHUB_ENV"
   printf 'TF_VAR_firewall_sku_tier=%s\nTF_VAR_foundry_allow_cross_region=%s\nTF_VAR_foundry_chat_deployment_sku=%s\n' "$firewall_sku_tier" "$foundry_allow_cross_region" "$foundry_chat_deployment_sku" >> "$GITHUB_ENV"
+  if [[ -n "${CNA_AZURE_DNS_ZONE_ID:-}" ]]; then printf 'TF_VAR_azure_dns_zone_id=%s\n' "$CNA_AZURE_DNS_ZONE_ID" >> "$GITHUB_ENV"; fi
   if [[ "$MODE" == drift ]]; then printf 'AI_MODE=%s\n' "$drift_ai_mode" >> "$GITHUB_ENV"; fi
   for setting in FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION; do
     if [[ -n "${!setting:-}" ]]; then printf 'TF_VAR_%s=%s\n' "${setting,,}" "${!setting}" >> "$GITHUB_ENV"; fi

@@ -176,4 +176,20 @@ if grep -Fq 'synthetic-test-only' "$ENV_FILE"; then
   echo "FAIL: a runtime secret was persisted in the Terraform environment export" >&2
   exit 1
 fi
+# #156: optional Azure DNS zone for Front Door `_dnsauth` validation.
+zone=/subscriptions/33333333-3333-4333-8333-333333333333/resourceGroups/rg-dns/providers/Microsoft.Network/dnszones/client.test
+for mode in deploy drift; do env CNA_AZURE_DNS_ZONE_ID="$zone" bash "$GUARD" "$mode" > /dev/null; done
+expect_failure "dns zone that is not a zone id" env CNA_AZURE_DNS_ZONE_ID=client.test bash "$GUARD" deploy
+expect_failure "private dns zone id" env CNA_AZURE_DNS_ZONE_ID="${zone/dnszones/privateDnsZones}" bash "$GUARD" deploy
+expect_failure "dns zone in another subscription" env CNA_AZURE_DNS_ZONE_ID="${zone/33333333-3333-4333-8333-333333333333/55555555-5555-4555-8555-555555555555}" bash "$GUARD" drift
+expect_failure "dns zone with the default Front Door host" env CNA_AZURE_DNS_ZONE_ID="$zone" CNA_NEXTAUTH_URL=https://cna-dev.z01.azurefd.net bash "$GUARD" deploy
+: > "$ENV_FILE"
+CNA_AZURE_DNS_ZONE_ID="$zone" GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export > /dev/null
+grep -Fxq "TF_VAR_azure_dns_zone_id=$zone" "$ENV_FILE"
+: > "$ENV_FILE"
+GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export > /dev/null
+if grep -q '^TF_VAR_azure_dns_zone_id=' "$ENV_FILE"; then
+  echo "FAIL: an unset CNA_AZURE_DNS_ZONE_ID was exported" >&2
+  exit 1
+fi
 echo "Client configuration regression tests passed."

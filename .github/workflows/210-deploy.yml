@@ -228,6 +228,7 @@ jobs:
           FOUNDRY_PROJECT_NAME: ${{ vars.FOUNDRY_PROJECT_NAME }}
           CNA_ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
           CNA_NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
+          CNA_AZURE_DNS_ZONE_ID: ${{ vars.CNA_AZURE_DNS_ZONE_ID }}
           CNA_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           CNA_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS || '[]' }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}

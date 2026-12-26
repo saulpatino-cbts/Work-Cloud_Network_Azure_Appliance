@@ -419,3 +419,14 @@ variable "alarm_notification_email" {
   default     = ""
   nullable    = false
 }
+
+variable "azure_dns_zone_id" {
+  description = "Optional resource ID of the customer's public Azure DNS zone for the custom Front Door host (#156, mirroring AWS route53_zone_id). Set it through the CNA_AZURE_DNS_ZONE_ID Actions variable; when set, Terraform writes only Front Door's `_dnsauth` validation TXT record there. Null leaves DNS untouched."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.azure_dns_zone_id == null || try(trimspace(var.azure_dns_zone_id) != "", false)
+    error_message = "azure_dns_zone_id must be null or a non-empty Azure DNS zone resource ID."
+  }
+}

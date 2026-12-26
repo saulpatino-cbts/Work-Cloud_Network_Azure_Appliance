@@ -141,6 +141,7 @@ jobs:
           CNA_AZURE_SUBSCRIPTION_ID_DEV:  ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_DEV }}
           CNA_AZURE_SUBSCRIPTION_ID_PROD: ${{ vars.CNA_AZURE_SUBSCRIPTION_ID_PROD }}
           APPLICATION_INSIGHTS_NAME: ${{ vars.APPLICATION_INSIGHTS_NAME }}
+          CNA_AZURE_DNS_ZONE_ID:     ${{ vars.CNA_AZURE_DNS_ZONE_ID }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Variable Check" >> "$GITHUB_STEP_SUMMARY"
@@ -223,6 +224,12 @@ jobs:
           check_var "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
           check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_DEV" "$CNA_AZURE_SUBSCRIPTION_ID_DEV"
           check_subscription_uuid "CNA_AZURE_SUBSCRIPTION_ID_PROD" "$CNA_AZURE_SUBSCRIPTION_ID_PROD"
+          # #156: optional; 210 and validate_client_config.sh apply the full rules.
+          check_optional_var "CNA_AZURE_DNS_ZONE_ID" "$CNA_AZURE_DNS_ZONE_ID"
+          if [[ -n "$CNA_AZURE_DNS_ZONE_ID" && ! "${CNA_AZURE_DNS_ZONE_ID,,}" =~ ^/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourcegroups/[^/]+/providers/microsoft\.network/dnszones/[^/]+$ ]]; then
+            echo "::error::CNA_AZURE_DNS_ZONE_ID must be a public Azure DNS zone resource ID."
+            FAILED=1
+          fi
 
           if [[ "$CNA_AZURE_SUBSCRIPTION_ID_DEV" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
                 "$CNA_AZURE_SUBSCRIPTION_ID_PROD" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ &&
