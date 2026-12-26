@@ -230,6 +230,7 @@ jobs:
           CNA_NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
           CNA_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           CNA_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS || '[]' }}
+          CNA_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
           IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

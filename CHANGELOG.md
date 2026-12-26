@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`byo-api` needs the R-021 flag `CNA_ENABLE_BYO_API=true`** (#32, core #179 / #305).
+  `validate_client_config.sh` (210) and a new `enable_byo_api` variable in all four roots refuse
+  `byo-api` without it, and provider egress is created only when it is on. Unset means `false`;
+  any value other than `true`/`false` fails. Drift takes it from the recorded catalog mode.
+  BYO egress now also allows `learn.microsoft.com` for the Core's Microsoft Learn citations.
+  The workload `terraform test` pins identical `CNA_AI_MODE` / `CNA_BYO_AI_PROVIDERS` on web
+  and api, and the README adds the one-time data-egress re-acknowledgement after upgrading to
+  `sha-8b990c2` or later. No change for `saas`.
 - **`320` hands the CLI container a confined OIDC token, not a session**
   (#168, AWS #225). After every other check the step mints a GitHub OIDC
   token for `api://AzureADTokenExchange` (request token on curl's stdin),
