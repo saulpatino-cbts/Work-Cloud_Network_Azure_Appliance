@@ -1,0 +1,211 @@
+# CD: Build engagement bundle workflow
+# Triggered manually (workflow_dispatch), from the default branch only.
+#
+# The one approved producer of the engagement bundle that `320` publishes
+# (AZURE #167, core #351 contract item 6). It runs the pinned core CLI's
+# `cna bundle create` with no network and no cloud credentials, uploads
+# engagement-bundle-<engagement_id>-<environment> and attests the archive with
+# `actions/attest-build-provenance`. `320` accepts a bundle only from a
+# successful run of THIS workflow on the default branch whose attestation
+# verifies, and re-checks it with the signed CLI before any Azure login.
+#
+# Where the engagement files come from: an artifact of an earlier, successful
+# run of this repository (`source_run_id` + `source_artifact`) holding the
+# engagement's `<engagement_id>/...` tree. The core keeps engagement data on a
+# local filesystem, so no trusted cloud source exists yet; this workflow proves
+# what it packed and how, not where those files were first produced.
+#
+# No cosign here on purpose: this job never holds a cloud session, and the
+# bundle it writes is re-verified by the signed CLI in `320`, which is where
+# the signature gate (one of the eight COSIGN_VERSION pins) sits.
+name: "310 · Build Engagement Bundle"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Client environment the bundle is bound to (dev or prod); prod runs under the hub environment'
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - prod
+      engagement_id:
+        description: 'Engagement ID (e.g. acme-20260305-a3f2)'
+        required: true
+        type: string
+      cli_image:
+        description: 'Pinned CLI image, docker.io/<ns>/cna:sha-<7>@sha256:<64> (from the core latest-build.json: images.cli + digests.cli)'
+        required: true
+        type: string
+      source_run_id:
+        description: 'Run ID of the successful run in this repository whose artifact holds the <engagement_id>/ tree'
+        required: true
+        type: string
+      source_artifact:
+        description: 'Name of that run''s artifact holding the <engagement_id>/ tree'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read        # download the source artifact from another run
+  id-token: write      # sign the build-provenance attestation
+  attestations: write  # store it
+
+concurrency:
+  group: engagement-bundle-${{ inputs.environment }}-${{ inputs.engagement_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Bundle — ${{ inputs.environment }} / ${{ inputs.engagement_id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    env:
+      DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+      IMAGE_REPOSITORY: cna
+      ENVIRONMENT: ${{ inputs.environment }}
+
+    steps:
+      - name: Validate producer inputs
+        id: inputs
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ENGAGEMENT_ID: ${{ inputs.engagement_id }}
+          CLI_IMAGE: ${{ inputs.cli_image }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_ARTIFACT: ${{ inputs.source_artifact }}
+        run: |
+          set -euo pipefail
+
+          # 320 verifies --source-ref refs/heads/main; a bundle built anywhere
+          # else could never be published, so refuse to build it at all.
+          if [[ "$GITHUB_REF" != refs/heads/main || "$DEFAULT_BRANCH" != main ]]; then
+            echo "::error::Run 310 from refs/heads/main, the default branch; 320 accepts nothing else."
+            exit 1
+          fi
+          # The core's BundleScope rules: the artifact name is built from them.
+          if ! [[ "$ENGAGEMENT_ID" =~ ^[A-Za-z0-9_-]{1,128}$ && "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+            echo "::error::engagement_id or environment is not a valid bundle scope."
+            exit 1
+          fi
+          if [ -z "$DOCKERHUB_NAMESPACE" ]; then
+            echo "::error::DOCKERHUB_NAMESPACE variable is required."
+            exit 1
+          fi
+          PINNED="^docker\.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}:sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$"
+          if ! [[ "$CLI_IMAGE" =~ $PINNED ]]; then
+            echo "::error::cli_image must be a pinned reference, docker.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}:sha-<7>@sha256:<64>."
+            exit 1
+          fi
+          if ! [[ "$SOURCE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo "::error::source_run_id must be a numeric run ID."
+            exit 1
+          fi
+          if ! [[ "$SOURCE_ARTIFACT" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+            echo "::error::source_artifact must be a plain artifact name."
+            exit 1
+          fi
+          printf 'artifact_name=engagement-bundle-%s-%s\n' "$ENGAGEMENT_ID" "$ENVIRONMENT" >> "$GITHUB_OUTPUT"
+
+      - name: Validate the source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+
+          if ! run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}")"; then
+            echo "::error::Run ${SOURCE_RUN_ID} was not found in ${GITHUB_REPOSITORY}."
+            exit 1
+          fi
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .repository.full_name == $repo and .head_repository.full_name == $repo
+              and .status == "completed" and .conclusion == "success"
+            ' <<< "$run_json" > /dev/null; then
+            echo "::error::Run ${SOURCE_RUN_ID} is not a successful run of this repository; refusing its artifacts."
+            exit 1
+          fi
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download the engagement source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.source_artifact }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cna-bundle-source
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_NAMESPACE }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create the bundle
+        id: bundle
+        env:
+          CLI_IMAGE: ${{ inputs.cli_image }}
+          ENGAGEMENT_ID: ${{ inputs.engagement_id }}
+          ARTIFACT_NAME: ${{ steps.inputs.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+
+          source_dir="$RUNNER_TEMP/cna-bundle-source"
+          output_dir="$(mktemp -d "$RUNNER_TEMP/cna-bundle-out.XXXXXX")"
+          if [ ! -d "$source_dir/$ENGAGEMENT_ID" ] || [ -L "$source_dir/$ENGAGEMENT_ID" ]; then
+            echo "::error::The source artifact holds no ${ENGAGEMENT_ID}/ directory."
+            exit 1
+          fi
+          # Reproducible created_at (core #353): the commit this run built from.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          docker pull "$CLI_IMAGE" > /dev/null
+          create_status=0
+          docker run --rm --log-driver=none --network=none \
+              --user="$(id -u):$(id -g)" \
+              -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+              -v "$source_dir:/source:ro" \
+              -v "$output_dir:/out:rw" \
+              "$CLI_IMAGE" \
+              bundle create --engagement-id "$ENGAGEMENT_ID" --environment "$ENVIRONMENT" \
+              --data-dir /source --output-dir /out > "$RUNNER_TEMP/cna-bundle-create.json" || create_status=$?
+          if [ "$create_status" != 0 ]; then
+            echo "::error::cna bundle create refused the engagement (exit ${create_status}); no bundle was produced."
+            exit "$create_status"
+          fi
+          archive="$output_dir/${ARTIFACT_NAME}.tar.gz"
+          if ! reported="$(jq -er --arg name "$ARTIFACT_NAME" '
+              select(.artifact_name == $name and .archive == ("/out/" + $name + ".tar.gz"))
+              | .sha256 | select(test("^[0-9a-f]{64}$"))
+            ' "$RUNNER_TEMP/cna-bundle-create.json")" || [ -L "$archive" ] || [ ! -f "$archive" ]; then
+            echo "::error::cna bundle create did not report the expected archive ${ARTIFACT_NAME}.tar.gz."
+            exit 1
+          fi
+          read -r actual _ < <(sha256sum -- "$archive")
+          if [ "$actual" != "$reported" ]; then
+            echo "::error::The archive digest does not match what cna bundle create reported."
+            exit 1
+          fi
+          printf 'archive=%s\nsha256=%s\n' "$archive" "$actual" >> "$GITHUB_OUTPUT"
+          printf '### Engagement bundle\n\n`%s.tar.gz` — sha256 `%s`\n\nPublish it with `320` using this run ID.\n' \
+            "$ARTIFACT_NAME" "$actual" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest the bundle
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.bundle.outputs.archive }}
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.inputs.outputs.artifact_name }}
+          path: ${{ steps.bundle.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 7
