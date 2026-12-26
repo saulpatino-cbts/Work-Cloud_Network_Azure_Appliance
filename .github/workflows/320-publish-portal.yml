@@ -413,11 +413,40 @@ jobs:
           CLOUD: azure
           AZURE_STORAGE_ACCOUNT: ${{ inputs.azure_storage_account }}
           AZURE_CONTAINER: ${{ inputs.azure_container }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          # The GitHub environment the federated credential is bound to: `prod`
+          # runs under `hub`, exactly as the job's `environment:` above.
+          OIDC_SUBJECT_ENVIRONMENT: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
         run: |
           set -euo pipefail
 
+          # AZURE #168: the CLI container receives the workflow's Azure identity
+          # only as a short-lived GitHub OIDC token (audience
+          # api://AzureADTokenExchange) in a 0400 file on a per-run tmpfs,
+          # mounted read-only as AZURE_FEDERATED_TOKEN_FILE so the SDK uses
+          # WorkloadIdentityCredential. Never an argument, never logged or
+          # uploaded, never the host's Azure CLI cache; removed on every exit.
+          GUID='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          if ! [[ "$AZURE_CLIENT_ID" =~ $GUID && "$AZURE_TENANT_ID" =~ $GUID ]]; then
+            echo "::error::AZURE_CLIENT_ID and AZURE_TENANT_ID must be GUIDs; no token was requested."
+            exit 1
+          fi
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::No GitHub OIDC token endpoint in this job (permissions: id-token: write); no token was requested."
+            exit 1
+          fi
+
           publish_dir="$(mktemp -d "$RUNNER_TEMP/cna-portal.XXXXXX")"
-          trap 'rm -rf -- "$publish_dir"' EXIT
+          token_dir="$(mktemp -d "$RUNNER_TEMP/cna-oidc.XXXXXX")"
+          cleanup() {
+            rm -f -- "$token_dir/token" 2>/dev/null || true
+            sudo umount -- "$token_dir" 2>/dev/null || true
+            rm -rf -- "$publish_dir" "$token_dir"
+          }
+          trap cleanup EXIT
+          sudo mount -t tmpfs -o "size=64k,mode=0700,uid=$(id -u),gid=$(id -g),noexec,nosuid,nodev" tmpfs "$token_dir"
           # The CLI persists an access record under --data-dir before writing
           # --record-file. Stage a writable copy; manifest paths under
           # /app/engagements still resolve to the original read-only inputs.
@@ -429,16 +458,44 @@ jobs:
             ARGS+=(--container "$AZURE_CONTAINER")
           fi
 
+          # Mint last, after every other check. The request token goes to curl
+          # on stdin, not on its command line.
+          token_file="$token_dir/token"
+          if ! ( umask 377
+                 printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+                   curl -sS --fail --max-time 30 -H @- \
+                     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange" |
+                   jq -er '.value | select(test("^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$"))' \
+                   > "$token_file" ) 2>/dev/null; then
+            echo "::error::Could not obtain a GitHub OIDC token for the publish container; nothing was published."
+            exit 1
+          fi
+          # Hand over only the identity this run is meant to have: the token
+          # must name this repository's environment and the Entra exchange.
+          payload="$(cut -d. -f2 < "$token_file" | tr '_-' '/+')"
+          while (( ${#payload} % 4 )); do payload+='='; done
+          if ! printf '%s' "$payload" | base64 -d 2>/dev/null | jq -e \
+              --arg sub "repo:${GITHUB_REPOSITORY}:environment:${OIDC_SUBJECT_ENVIRONMENT}" '
+              .sub == $sub and .aud == "api://AzureADTokenExchange"
+              and .iss == "https://token.actions.githubusercontent.com"
+            ' > /dev/null; then
+            echo "::error::The GitHub OIDC token does not name environment '${OIDC_SUBJECT_ENVIRONMENT}' of this repository for the Entra exchange; it was not handed to the container."
+            exit 1
+          fi
+
           # The CLI prints a bearer URL, even on some later failures. Never
           # forward either output stream to Actions, even in a private repo.
           cli_status=0
           docker run --rm --log-driver=none \
               --user="$(id -u):$(id -g)" \
               -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
+              -e AZURE_FEDERATED_TOKEN_FILE=/run/cna-oidc/token \
+              -v "$token_dir:/run/cna-oidc:ro" \
               -v "$ENGAGEMENTS_DIR:/app/engagements:ro" \
               -v "$publish_dir:/portal-state:rw" \
               "$CLI_IMAGE" \
               "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1 || cli_status=$?
+          rm -f -- "$token_file"
           # Exit 3 is the core's DD-019 retention refusal (core #350): the
           # 90-day window from the immutable first-delivery marker has closed,
           # or the marker is missing, malformed, foreign, future-dated or

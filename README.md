@@ -1161,7 +1161,11 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   --signer-workflow … --source-ref refs/heads/main --deny-self-hosted-runners`, verifies the CLI
   image signature and extracts the bundle with `cna bundle extract --expected-sha256` (no network);
   any refusal publishes nothing. The attestation proves what `310` packed and how, not where the
-  source artifact's files were first produced. Run `320` only from a private
+  source artifact's files were first produced. The CLI container receives the Azure identity only
+  as a GitHub OIDC token (audience `api://AzureADTokenExchange`) minted after every other check,
+  checked to name this repository's `dev`/`hub` environment, written 0400 to a per-run tmpfs and
+  mounted read-only as `AZURE_FEDERATED_TOKEN_FILE` (AZURE #168); it is removed when the container
+  exits and on every failure, and the host's Azure CLI cache is never mounted. Run `320` only from a private
   appliance repository. Download the bearer link from the run's `cna-portal-link-<attempt>` artifact
   within one day; the artifact is available to users with repository read access. Do not make the
   repository public while a link artifact exists. The URL is never included in the log or summary.

@@ -1,5 +1,6 @@
 """Offline tests of the workflow shell bodies and their safety assertions."""
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -2716,6 +2717,48 @@ class PortalPublishImagePinningTests(unittest.TestCase):
         self.assertIn("sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$", self.text)
 
 
+def fake_jwt(**claims):
+    """An unsigned JWT-shaped string; 320 only reads its claims before handing it over."""
+    def part(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+    payload = {
+        "sub": "repo:o/r:environment:hub", "aud": "api://AzureADTokenExchange",
+        "iss": "https://token.actions.githubusercontent.com",
+    }
+    payload.update(claims)
+    return f"{part({'alg': 'RS256'})}.{part(payload)}.c2ln"
+
+
+#: `sudo mount`/`umount` are no-ops here; curl answers the OIDC request only
+#: with the request token on stdin and the Entra exchange audience.
+OIDC_STUBS = textwrap.dedent("""\
+    sudo() { [[ "$1" == mount || "$1" == umount ]]; }
+    curl() {
+      local header url="${@: -1}"
+      header="$(cat)"
+      printf 'curl %s\\n' "$*" >> curl-calls
+      [[ "$*" != *reqtok* && "$header" == "Authorization: bearer reqtok" &&
+         "$url" == "https://oidc.example/token?api-version=2.0&audience=api://AzureADTokenExchange" &&
+         "$FIXTURE_CURL_FAIL" != 1 ]] || return 22
+      printf '{"value":"%s"}\\n' "$FIXTURE_JWT"
+    }
+    """)
+
+
+def oidc_env(**overrides):
+    env = {
+        "AZURE_CLIENT_ID": "11111111-2222-4333-8444-555555555555",
+        "AZURE_TENANT_ID": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+        "AZURE_SUBSCRIPTION_ID": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example/token?api-version=2.0",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "reqtok",
+        "GITHUB_REPOSITORY": "o/r", "OIDC_SUBJECT_ENVIRONMENT": "hub",
+        "FIXTURE_JWT": fake_jwt(), "FIXTURE_CURL_FAIL": "0",
+    }
+    env.update(overrides)
+    return env
+
+
 @unittest.skipUnless(BASH, "bash is required to exercise the portal workflow steps")
 class PortalPublishExpiryTests(unittest.TestCase):
     def setUp(self):
@@ -2789,6 +2832,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
         docker = textwrap.dedent("""\
             docker() {
               local arg state="" ttl="" data="" record="" source_mounted=0 no_docker_log=0
+              local token="" federated=0
               while (( $# )); do
                 arg=$1; shift
                 case "$arg" in
@@ -2796,8 +2840,11 @@ class PortalPublishExpiryTests(unittest.TestCase):
                     case "$1" in
                       *:/portal-state:rw) state=${1%:/portal-state:rw} ;;
                       ./engagements:/app/engagements:ro) source_mounted=1 ;;
+                      *:/run/cna-oidc:ro) token=${1%:/run/cna-oidc:ro} ;;
+                      *) return 2 ;;
                     esac
                     shift ;;
+                  AZURE_FEDERATED_TOKEN_FILE=/run/cna-oidc/token) federated=1 ;;
                   --ttl-hours) ttl=$1; shift ;;
                   --data-dir) data=$1; shift ;;
                   --record-file) record=$1; shift ;;
@@ -2806,7 +2853,8 @@ class PortalPublishExpiryTests(unittest.TestCase):
               done
               [[ "$ttl" == 168 && "$data" == /portal-state/engagements &&
                  "$record" == /portal-state/record.json && "$source_mounted" == 1 &&
-                 "$no_docker_log" == 1 &&
+                 "$no_docker_log" == 1 && "$federated" == 1 &&
+                 "$(cat "$token/token")" == "$FIXTURE_JWT" &&
                  -f "$state/engagements/example/deliverable.txt" ]] || return 2
               printf '{}\\n' > "$state/engagements/example/access_record.json"
               [[ "$FIXTURE_RECORD" == missing ]] ||
@@ -2819,7 +2867,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
         record = '{"expires_at":"2030-01-02T03:04:05+00:00","storage_location":"not-for-summary"}'
         sas = "https://fixture.blob.core.windows.net/example/index.html?sp=r&sig=fixture%3D"
         mask = f"::add-mask::{sas.replace('%', '%25')}"
-        script = docker + self.publish_step["run"]
+        script = OIDC_STUBS + docker + self.publish_step["run"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             original = root / "engagements" / "example"
@@ -2848,6 +2896,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
                             CLOUD="azure", TTL_HOURS="168", CLI_IMAGE="fixture",
                             AZURE_STORAGE_ACCOUNT="fixture", AZURE_CONTAINER="",
                             FIXTURE_RECORD=fixture, FIXTURE_EXIT=status, FIXTURE_URL=url,
+                            **oidc_env(),
                         ),
                         capture_output=True, text=True, timeout=15,
                     )
@@ -3062,6 +3111,78 @@ class PortalBundleTrustTests(unittest.TestCase):
                         output.read_text(encoding="utf-8"),
                         "artifact_name=engagement-bundle-acme-1-prod\n" if accepted else "",
                     )
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "bash and jq are required to exercise the OIDC handoff")
+class PortalOidcHandoffTests(unittest.TestCase):
+    """AZURE #168: the CLI container gets the Azure identity only as a GitHub
+    OIDC token file on a per-run tmpfs, after every check, bound to this
+    repository's environment, and the file never outlives the step."""
+
+    def setUp(self):
+        steps = parsed_workflow("320-publish-portal.yml")["jobs"]["publish"]["steps"]
+        self.step = next(step for step in steps if step.get("name") == "Run cna publish")
+
+    def test_the_step_never_passes_the_token_or_the_cli_cache_to_the_container(self):
+        run = self.step["run"]
+        self.assertEqual(
+            self.step["env"]["OIDC_SUBJECT_ENVIRONMENT"],
+            "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}",
+        )
+        self.assertIn('-v "$token_dir:/run/cna-oidc:ro"', run)
+        self.assertIn("-e AZURE_FEDERATED_TOKEN_FILE=/run/cna-oidc/token", run)
+        self.assertIn("-H @-", run)
+        self.assertIn("trap cleanup EXIT", run)
+        for forbidden in (".azure", "AZURE_FEDERATED_TOKEN=", "--network=host"):
+            self.assertNotIn(forbidden, run)
+
+    def run_step(self, **overrides):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        root = Path(directory)
+        (root / "engagements" / "example").mkdir(parents=True)
+        (root / "temp").mkdir()
+        docker = 'docker() { printf "docker\\n" >> docker-calls; return 0; }\n'
+        result = subprocess.run(
+            [BASH, "-c", OIDC_STUBS + docker + self.step["run"]], cwd=directory,
+            env=dict(
+                os.environ, RUNNER_TEMP="temp", ENGAGEMENTS_DIR="./engagements",
+                GITHUB_STEP_SUMMARY="summary", ENGAGEMENT_ID="example", CLOUD="azure",
+                TTL_HOURS="1", CLI_IMAGE="fixture", AZURE_STORAGE_ACCOUNT="fixture",
+                AZURE_CONTAINER="", **oidc_env(**overrides),
+            ),
+            capture_output=True, text=True, timeout=15,
+        )
+        return result, root
+
+    def test_refusals_happen_before_minting_and_leave_nothing_behind(self):
+        for label, overrides, minted in (
+            ("bad client id", {"AZURE_CLIENT_ID": "not-a-guid"}, False),
+            ("no oidc endpoint", {"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, False),
+            ("mint fails", {"FIXTURE_CURL_FAIL": "1"}, True),
+            ("other environment", {"FIXTURE_JWT": fake_jwt(sub="repo:o/r:environment:dev")}, True),
+            ("other repository", {"FIXTURE_JWT": fake_jwt(sub="repo:x/r:environment:hub")}, True),
+            ("other audience", {"FIXTURE_JWT": fake_jwt(aud="sts.amazonaws.com")}, True),
+            ("other issuer", {"FIXTURE_JWT": fake_jwt(iss="https://evil.example")}, True),
+            ("not a jwt", {"FIXTURE_JWT": "opaque"}, True),
+        ):
+            with self.subTest(label=label):
+                result, root = self.run_step(**overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+                self.assertEqual((root / "curl-calls").exists(), minted)
+                self.assertFalse((root / "docker-calls").exists(), "nothing may reach the container")
+                self.assertEqual(list((root / "temp").iterdir()), [], "the token tmpfs must be removed")
+                self.assertNotIn(oidc_env()["FIXTURE_JWT"].split(".")[1], result.stdout + result.stderr)
+
+    def test_the_bound_token_reaches_the_container_and_is_removed_after(self):
+        result, root = self.run_step()
+        # The docker stub writes no record, so the step stops at the expiry
+        # check -- after the container ran and the token file was removed.
+        self.assertIn("no valid expiry", result.stdout)
+        self.assertTrue((root / "docker-calls").exists())
+        self.assertEqual(list((root / "temp").iterdir()), [])
+        self.assertNotIn("reqtok", (root / "curl-calls").read_text(encoding="utf-8"))
 
 
 class CosignPinInventoryTests(unittest.TestCase):

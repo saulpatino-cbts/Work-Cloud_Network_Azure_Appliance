@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`320` hands the CLI container a confined OIDC token, not a session**
+  (#168, AWS #225). After every other check the step mints a GitHub OIDC
+  token for `api://AzureADTokenExchange` (request token on curl's stdin),
+  refuses it unless it names this repository's `dev`/`hub` environment and the
+  Actions issuer, writes it 0400 to a per-run tmpfs and mounts it read-only as
+  `AZURE_FEDERATED_TOKEN_FILE` with `AZURE_CLIENT_ID`/`AZURE_TENANT_ID`, so the
+  SDK uses WorkloadIdentityCredential. The file is deleted when the container
+  exits and a trap unmounts the tmpfs on every exit; the host Azure CLI cache
+  is never mounted.
 - **`320` publishes only an attested engagement bundle** (#167, core #351,
   AWS #225). New `310 · Build Engagement Bundle` runs `cna bundle create`
   from the default branch with no network and no Azure login, uploads
