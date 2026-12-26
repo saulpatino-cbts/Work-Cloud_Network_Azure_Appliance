@@ -149,7 +149,7 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
     drift_ai_mode="$recorded_ai_mode"
   fi
 fi
-# Optional (#156, mirror of AWS #184's CNA_ROUTE53_ZONE_ID): the customer's
+# Optional (#156, the Azure form of AWS CNA_ROUTE53_ZONE_ID): the customer's
 # public Azure DNS zone that Terraform writes Front Door's `_dnsauth` TXT
 # record into. Unset leaves DNS untouched. The Terraform module checks the
 # rest (custom host in the zone, managed certificate) at plan time.
