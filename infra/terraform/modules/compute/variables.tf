@@ -332,3 +332,22 @@ variable "credential_reencrypt_replica_timeout_seconds" {
     error_message = "credential_reencrypt_replica_timeout_seconds must be between 60 and 86400."
   }
 }
+
+variable "image_repository" {
+  description = "The core's catalog v2 vendor ACR repository (<registry>[-<hash>].azurecr.io/<name>) the images are pulled from by digest, or \"\" for Docker Hub (AZURE #134). Set by 210 from VENDOR_ACR_REPOSITORY, or from the release record on a rollback."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_repository == "" || can(regex("^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\\.azurecr\\.io/[a-z0-9._/-]+$", var.image_repository))
+    error_message = "image_repository must be \"\" (Docker Hub) or an ACR repository reference: <registry>[-<hash>].azurecr.io/<name>."
+  }
+
+  # The ACR pull authenticates as the shared user-assigned identity; without
+  # one the registry block would have no identity to pull as.
+  validation {
+    condition     = var.image_repository == "" || var.key_vault_reference_identity_id != null
+    error_message = "image_repository needs key_vault_reference_identity_id: the ACR pull authenticates as that user-assigned identity."
+  }
+}

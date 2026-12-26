@@ -1843,6 +1843,11 @@ $script:CnaTerraformAssignableRoles = [ordered]@{
     "Key Vault Secrets User"        = "4633458b-17de-408a-b874-0445c86b69e6"
     "Storage Blob Data Contributor" = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
     "Cognitive Services User"       = "a97b65f3-24c7-4388-baec-2e87135dc908"
+    # Catalog v2 (AZURE #134): assigned only when image_registry_scope_id is
+    # set, and this condition covers the workload RG only. A vendor registry
+    # outside it needs its own, vendor-granted, role-assignment right.
+    # ID confirmed against built-in-roles/containers on 2026-12-26.
+    "AcrPull"                       = "7f951dda-4ed3-4680-a7ca-43fe172d538d"
 }
 
 # Display name -> service principal OBJECT id, filled in by New-DeployServicePrincipal.
@@ -3163,7 +3168,7 @@ if (-not $SkipAzureSetup) {
     # It is assigned WITH an ABAC condition (Azure ARCH-10). Unconditioned, the
     # role can grant any role to any principal in the resource group — Owner
     # included — which is a path from deploy rights to ownership of the
-    # appliance RG. The condition narrows it to the four roles Terraform
+    # appliance RG. The condition narrows it to the five roles Terraform
     # actually assigns ($script:CnaTerraformAssignableRoles) for both the create
     # and the delete action.
     $cnaCustomRoleName = "CNA Terraform Workload Extras $($resolvedSubscriptionId.ToLowerInvariant())"

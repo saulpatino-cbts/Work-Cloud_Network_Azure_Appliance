@@ -126,6 +126,10 @@ KNOWN_ROLE_IDS = {
     "Key Vault Secrets User": "4633458b-17de-408a-b874-0445c86b69e6",
     "Storage Blob Data Contributor": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
     "Cognitive Services User": "a97b65f3-24c7-4388-baec-2e87135dc908",
+    # Catalog v2 (AZURE #134): modules/identity, only when image_registry_scope_id is set.
+    # https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers
+    # (checked 2026-12-26)
+    "AcrPull": "7f951dda-4ed3-4680-a7ca-43fe172d538d",
 }
 
 # Azure #103. The only operations the core's Azure discovery performs that Reader's `*/read`

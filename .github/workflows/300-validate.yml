@@ -82,6 +82,13 @@ jobs:
         run: python3 scripts/ci/test_validate_documentation_model.py
       - name: Test image-signature verifier
         run: bash scripts/ci/test_verify_image_signature.sh
+      - name: Image registry selection and ACR copy verification cases
+        # AZURE #134: catalog v2 digest-only ACR mirror. Offline; docker, az
+        # and the signature verifier are mocks.
+        run: |
+          bash -n scripts/ci/image_registry.sh
+          bash -n scripts/ci/test_image_registry.sh
+          bash scripts/ci/test_image_registry.sh
       - name: Test client configuration validation
         run: bash scripts/ci/test_validate_client_config.sh
       - name: Test distinct dev/prod subscription guard

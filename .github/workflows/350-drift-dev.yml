@@ -278,6 +278,8 @@ jobs:
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
+          TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           VAR_ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
@@ -323,6 +325,9 @@ jobs:
               exit 1
             fi
           done
+          # AZURE #134: the registry the release was pulled from is part of what
+          # was deployed. A record without it predates catalog v2 (Docker Hub).
+          export TF_VAR_image_repository="$(catalog_value '.image_repository' "")"
           AI_ENGINE_DEFAULT=$(optional_var "${{ vars.CNA_AI_ENGINE_DEFAULT }}")
           if [ "$AI_MODE" = "byo-api" ]; then
             case "$AI_ENGINE_DEFAULT" in anthropic|openai) ;; *) AI_ENGINE_DEFAULT="anthropic" ;; esac

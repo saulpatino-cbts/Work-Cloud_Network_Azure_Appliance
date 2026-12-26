@@ -311,7 +311,19 @@ class ReencryptJobTests(unittest.TestCase):
 
     def test_job_runs_the_web_image_with_the_web_environment(self):
         text = self.job()
-        self.assertIn("image = var.web_image", text)
+        # Catalog v2 (AZURE #134): the job pulls the web image from the selected
+        # registry -- the same tag and digest as var.web_image, and exactly the
+        # reference the web app pulls.
+        self.assertIn("image = local.pull_web_image", text)
+        code = squash(compute_code())
+        self.assertRegex(
+            code,
+            r"pull_web_image = var\.image_repository == \"\" \? var\.web_image : "
+            r"\"\$\{var\.image_repository\}\$\{regex\(local\._canonical_image_tail, var\.web_image\)\[0\]\}\"",
+        )
+        web = block_body(compute_code(), r'^\s*resource\s+"azurerm_container_app"\s+"web"\s*\{')
+        self.assertIsNotNone(web, "the web app is missing from the compute module")
+        self.assertIn("image = local.pull_web_image", squash(web))
         self.assertIn("for_each = local.web_plain_env_vars", text)
         self.assertIn("for_each = local.web_secret_env_vars", text)
         self.assertIn("for_each = local.kv_secrets_list", text)
