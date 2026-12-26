@@ -114,6 +114,8 @@ jobs:
         run: python3 scripts/ci/test_container_apps_private_origin_mutations.py
       - name: Container Apps peer-to-peer encryption guard (AZURE ARCH-03, issue #46)
         run: python3 scripts/ci/test_container_apps_peer_encryption.py
+      - name: Container Apps web probes survive a database outage (issue #165)
+        run: python3 scripts/ci/test_container_apps_web_probes.py
       - name: Upstream source guard syntax
         # Its behaviour is covered by test_workflow_regressions.py below; this
         # only catches a syntax error before two workflows inherit it.

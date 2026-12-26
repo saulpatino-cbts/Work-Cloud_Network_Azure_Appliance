@@ -190,10 +190,15 @@ resource "azurerm_container_app" "web" {
       cpu    = 0.5
       memory = "1Gi"
 
+      # /api/health answers 503 while the database is unreachable, and a
+      # Container Apps HTTP probe passes only on 200-399 (no exec probes), so
+      # an HTTP liveness probe there restarts the web tier on a database
+      # outage (issue #165, AWS #189). Liveness and startup are therefore TCP:
+      # the process is listening. Readiness keeps /api/health, so a replica
+      # stops taking traffic while the database is down and is not restarted.
       liveness_probe {
-        transport = "HTTP"
+        transport = "TCP"
         port      = var.web_target_port
-        path      = "/api/health"
       }
 
       readiness_probe {
@@ -203,9 +208,8 @@ resource "azurerm_container_app" "web" {
       }
 
       startup_probe {
-        transport = "HTTP"
+        transport = "TCP"
         port      = var.web_target_port
-        path      = "/api/health"
       }
 
       dynamic "env" {
