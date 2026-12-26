@@ -331,15 +331,26 @@ jobs:
 
           # The CLI prints a bearer URL, even on some later failures. Never
           # forward either output stream to Actions, even in a private repo.
-          if ! docker run --rm --log-driver=none \
+          cli_status=0
+          docker run --rm --log-driver=none \
               --user="$(id -u):$(id -g)" \
               -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
               -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
               -v "$publish_dir:/portal-state:rw" \
               "$CLI_IMAGE" \
-              "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1; then
+              "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1 || cli_status=$?
+          # Exit 3 is the core's DD-019 retention refusal (core #350): the
+          # 90-day window from the immutable first-delivery marker has closed,
+          # or the marker is missing, malformed, foreign, future-dated or
+          # unreadable. It is a delivery decision, not an infrastructure fault,
+          # so it is reported as one and its status passed through unchanged.
+          if [ "$cli_status" = 3 ]; then
+            echo "::error::Retention window closed or first-delivery backfill needed (core DD-019, exit 3); no direct link was delivered. Do not retry: see the README's client-portal retention steps."
+            exit 3
+          fi
+          if [ "$cli_status" != 0 ]; then
             echo "::error::The portal CLI failed; no direct link was delivered. Check the image and publish inputs before retrying."
-            exit 1
+            exit "$cli_status"
           fi
 
           if ! expires_at="$(jq -ers '

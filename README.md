@@ -1162,6 +1162,18 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   older images do not accept `--record-file`. Azure's seven-day delegation window includes the
   CLI's clock-skew allowance, and Azure can return an earlier key expiry, so the requested lifetime
   is an upper bound. The separate 30-day `/api/portal/<token>` link comes from the appliance UI.
+- **Client-portal retention (DD-019, core #350):** the CLI writes a write-once
+  `.cna-first-delivery.json` marker into the publish container after the first successful portal
+  upload and never rewrites it; republishing does not restart the 90-day window. When `320` fails
+  with **exit 3** ("Retention window closed or first-delivery backfill needed"), the window has
+  closed or the marker is missing, malformed, names another engagement, is future-dated or could
+  not be read. Do not retry and do not delete the marker. For an engagement delivered before this
+  change, run `cna publish backfill-first-delivery --cloud azure --storage-account <account>
+  --container <container> --evidence <RFC3339>` (a dry run) from the pinned CLI image, record the
+  evidence and the decision on a board issue, then repeat it with `--apply --board-decision
+  <issue>`; it never overwrites an existing marker. Retention cleanup keeps the marker and deletes
+  nothing for an engagement without one. The publish identity's existing blob read and write on
+  the container cover the marker; no new grant is needed.
 
 ---
 

@@ -2831,7 +2831,8 @@ class PortalPublishExpiryTests(unittest.TestCase):
                 (record, "0", sas), ("missing", "0", sas), ("{}", "0", sas),
                 ('{"expires_at":"not-a-timestamp"}', "0", sas),
                 ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", sas),
-                (record, "2", sas), (record, "0", sas.replace("fixture.blob", "other.blob")),
+                (record, "2", sas), (record, "3", sas),
+                (record, "0", sas.replace("fixture.blob", "other.blob")),
                 (record, "0", sas.removesuffix("fixture%3D")),
                 (record, "0", f"{sas}&sig=duplicate"),
             ):
@@ -2865,6 +2866,16 @@ class PortalPublishExpiryTests(unittest.TestCase):
                         self.assertFalse(link_file.exists())
                         if fixture != record:
                             self.assertIn("no valid expiry", result.stdout)
+                        elif status == "3":
+                            # Core DD-019 retention refusal: passed through as
+                            # exit 3 and named, not reported as a CLI fault.
+                            self.assertEqual(result.returncode, 3)
+                            self.assertIn("Retention window closed", result.stdout)
+                            self.assertNotIn("The portal CLI failed", result.stdout)
+                        elif status != "0":
+                            self.assertEqual(result.returncode, int(status))
+                            self.assertIn("The portal CLI failed", result.stdout)
+                            self.assertNotIn("Retention window closed", result.stdout)
                         elif status == "0":
                             self.assertIn("no direct link was delivered", result.stdout)
                     transcript = "\n".join(line for line in result.stdout.splitlines() if line != mask)
