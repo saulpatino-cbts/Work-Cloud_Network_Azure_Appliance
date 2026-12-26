@@ -228,8 +228,10 @@ jobs:
           FOUNDRY_PROJECT_NAME: ${{ vars.FOUNDRY_PROJECT_NAME }}
           CNA_ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
           CNA_NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
+          CNA_AZURE_DNS_ZONE_ID: ${{ vars.CNA_AZURE_DNS_ZONE_ID }}
           CNA_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           CNA_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS || '[]' }}
+          CNA_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
           IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -1091,7 +1093,14 @@ jobs:
           fi
           SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
@@ -1587,7 +1596,14 @@ jobs:
           # plans, so the fingerprint could never match (AZURE #126).
           : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
@@ -1993,7 +2009,14 @@ jobs:
           # plans, so the fingerprint could never match (AZURE #126).
           : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \

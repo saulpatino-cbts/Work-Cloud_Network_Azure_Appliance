@@ -393,6 +393,9 @@ module "security" {
   storage_account_id         = module.storage.storage_account_id
   storage_account_name       = module.storage.storage_account_name
   foundry_account_id         = local.foundry_account_id # null in byo-api: no Foundry private endpoint
+
+  # #156: null unless CNA_AZURE_DNS_ZONE_ID is set; the module validates it.
+  frontdoor_custom_domain_dns_zone_id = var.azure_dns_zone_id
 }
 
 # App-level diagnostics only. Firewall/NSG diagnostics and VNet flow logs are

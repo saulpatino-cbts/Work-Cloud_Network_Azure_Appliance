@@ -115,6 +115,10 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
     Standard|DataZoneStandard|GlobalStandard) ;;
     *) fail "FOUNDRY_CHAT_DEPLOYMENT_SKU must be Standard, DataZoneStandard or GlobalStandard." ;;
   esac
+  # R-021 deploy gate (AZURE #32, core #179): byo-api deploys only when the
+  # owner has set CNA_ENABLE_BYO_API=true. Unset means false; anything else fails.
+  enable_byo_api="${CNA_ENABLE_BYO_API:-false}"
+  case "$enable_byo_api" in true|false) ;; *) fail "CNA_ENABLE_BYO_API must be true or false." ;; esac
   if [[ -n "${FOUNDRY_CHAT_MODEL_NAME:-}${FOUNDRY_CHAT_MODEL_VERSION:-}" ]]; then
     required FOUNDRY_CHAT_MODEL_NAME
     required FOUNDRY_CHAT_MODEL_VERSION
@@ -147,6 +151,19 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
       if [[ "$MODE" == drift ]]; then validate_foundry_residency; fi
     fi
     drift_ai_mode="$recorded_ai_mode"
+  fi
+fi
+# Optional (#156, the Azure form of AWS CNA_ROUTE53_ZONE_ID): the customer's
+# public Azure DNS zone that Terraform writes Front Door's `_dnsauth` TXT
+# record into. Unset leaves DNS untouched. The Terraform module checks the
+# rest (custom host in the zone, managed certificate) at plan time.
+if [[ ( "$MODE" == deploy || "$MODE" == drift ) && -n "${CNA_AZURE_DNS_ZONE_ID:-}" ]]; then
+  [[ "${CNA_AZURE_DNS_ZONE_ID,,}" =~ ^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/resourcegroups/[^/]+/providers/microsoft\.network/dnszones/[^/]+$ ]] ||
+    fail "CNA_AZURE_DNS_ZONE_ID must be a public Azure DNS zone resource ID (/subscriptions/<guid>/resourceGroups/<rg>/providers/Microsoft.Network/dnszones/<zone>)."
+  [[ -z "${ARM_SUBSCRIPTION_ID:-}" || "${BASH_REMATCH[1]}" == "${ARM_SUBSCRIPTION_ID,,}" ]] ||
+    fail "CNA_AZURE_DNS_ZONE_ID must be in the deployment subscription."
+  if [[ "$MODE" == deploy && "${CNA_NEXTAUTH_URL:-}" == *.azurefd.net ]]; then
+    fail "CNA_AZURE_DNS_ZONE_ID needs a custom CNA_NEXTAUTH_URL host; the default *.azurefd.net host has no customer zone."
   fi
 fi
 if [[ "$MODE" == deploy ]]; then
@@ -190,6 +207,8 @@ if [[ "$MODE" == deploy ]]; then
       validate_foundry_residency
       ;;
     byo-api)
+      [[ "$enable_byo_api" == true ]] ||
+        fail "ai_mode byo-api requires CNA_ENABLE_BYO_API=true, set only after the owner approves BYO for this appliance (AZURE #32, core #179)."
       printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -e '
         type == "array" and length > 0 and length == (unique | length)
         and all(.[]; . == "anthropic" or . == "openai")
@@ -210,10 +229,17 @@ if [[ "${2:-}" == --export ]]; then
   printf 'TF_VAR_tenant_id=%s\nTF_VAR_location=%s\nTF_VAR_region_short=%s\n' "$ARM_TENANT_ID" "$AZURE_LOCATION" "$AZURE_REGION_SHORT" >> "$GITHUB_ENV"
   printf 'TF_VAR_foundry_location=%s\nTF_VAR_foundry_account_name=%s\nTF_VAR_foundry_project_name=%s\n' "${FOUNDRY_LOCATION:-}" "${FOUNDRY_ACCOUNT_NAME:-}" "${FOUNDRY_PROJECT_NAME:-}" >> "$GITHUB_ENV"
   printf 'TF_VAR_firewall_sku_tier=%s\nTF_VAR_foundry_allow_cross_region=%s\nTF_VAR_foundry_chat_deployment_sku=%s\n' "$firewall_sku_tier" "$foundry_allow_cross_region" "$foundry_chat_deployment_sku" >> "$GITHUB_ENV"
+  if [[ -n "${CNA_AZURE_DNS_ZONE_ID:-}" ]]; then printf 'TF_VAR_azure_dns_zone_id=%s\n' "$CNA_AZURE_DNS_ZONE_ID" >> "$GITHUB_ENV"; fi
   if [[ "$MODE" == drift ]]; then printf 'AI_MODE=%s\n' "$drift_ai_mode" >> "$GITHUB_ENV"; fi
   for setting in FOUNDRY_CHAT_MODEL_NAME FOUNDRY_CHAT_MODEL_VERSION; do
     if [[ -n "${!setting:-}" ]]; then printf 'TF_VAR_%s=%s\n' "${setting,,}" "${!setting}" >> "$GITHUB_ENV"; fi
   done
   printf 'TF_VAR_byo_ai_providers=%s\n' "$(printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -c .)" >> "$GITHUB_ENV"
+  # Drift plans model what is deployed: a recorded byo-api release already
+  # passed the deploy gate, so drift does not re-ask the owner's flag.
+  if [[ "$MODE" == drift ]]; then
+    if [[ "$drift_ai_mode" == byo-api ]]; then enable_byo_api=true; else enable_byo_api=false; fi
+  fi
+  printf 'TF_VAR_enable_byo_api=%s\n' "$enable_byo_api" >> "$GITHUB_ENV"
 fi
 echo "Client configuration validated (${MODE}); no cloud operations performed."

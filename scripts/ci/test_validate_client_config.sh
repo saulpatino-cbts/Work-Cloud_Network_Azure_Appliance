@@ -117,13 +117,13 @@ env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate ARM_SUBSCRIP
 expect_failure "prod run in the dev subscription" env ENVIRONMENT=prod TFSTATE_RESOURCE_GROUP=rg-cna-prod-weu-tfstate bash "$GUARD" teardown
 expect_failure "dev and prod share a subscription" env CNA_AZURE_SUBSCRIPTION_ID_PROD=33333333-3333-4333-8333-333333333333 bash "$GUARD" deploy
 expect_failure "unregistered prod subscription" env -u CNA_AZURE_SUBSCRIPTION_ID_PROD bash "$GUARD" refresh
-expect_failure "empty BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='[]' bash "$GUARD" deploy
-expect_failure "missing BYO approval" env -u CNA_BYO_AI_PROVIDERS AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai bash "$GUARD" deploy
-expect_failure "placeholder BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='<CLIENT_APPROVED_PROVIDERS>' bash "$GUARD" deploy
-expect_failure "wildcard BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["*"]' bash "$GUARD" deploy
-expect_failure "unapproved engine" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=anthropic CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
-expect_failure "duplicate BYO approval" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai","openai"]' bash "$GUARD" deploy
-env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
+expect_failure "empty BYO approval" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='[]' bash "$GUARD" deploy
+expect_failure "missing BYO approval" env -u CNA_BYO_AI_PROVIDERS AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai bash "$GUARD" deploy
+expect_failure "placeholder BYO approval" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='<CLIENT_APPROVED_PROVIDERS>' bash "$GUARD" deploy
+expect_failure "wildcard BYO approval" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["*"]' bash "$GUARD" deploy
+expect_failure "unapproved engine" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=anthropic CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
+expect_failure "duplicate BYO approval" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai","openai"]' bash "$GUARD" deploy
+env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
 mkdir -p "$CATALOG_DIR/.deployment-catalog/dev"
 printf '{"ai_mode":"saas"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
 expect_failure "existing Foundry names required" env GITHUB_WORKSPACE="$CATALOG_DIR" FOUNDRY_ACCOUNT_NAME= FOUNDRY_PROJECT_NAME= bash "$GUARD" deploy
@@ -161,12 +161,27 @@ grep -Fxq 'TF_VAR_foundry_chat_model_name=gpt-6.1-sol' "$ENV_FILE"
 grep -Fxq 'TF_VAR_foundry_chat_model_version=2026-09-29' "$ENV_FILE"
 env FOUNDRY_CHAT_DEPLOYMENT_SKU=GlobalStandard FOUNDRY_CHAT_MODEL_NAME=gpt-5.6-sol \
     FOUNDRY_CHAT_MODEL_VERSION=2026-07-09 bash "$GUARD" deploy
-expect_failure "multiline model in BYO" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
+expect_failure "multiline model in BYO" env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
     FOUNDRY_CHAT_MODEL_NAME=$'test\nTF_VAR_unrelated=true' bash "$GUARD" deploy
-env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
+env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' \
     FOUNDRY_LOCATION= FOUNDRY_CHAT_MODEL_NAME= FOUNDRY_CHAT_MODEL_VERSION= bash "$GUARD" deploy
-AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
+AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_byo_ai_providers=["openai"]' "$ENV_FILE"
+grep -Fxq 'TF_VAR_enable_byo_api=true' "$ENV_FILE"
+# R-021 deploy gate (AZURE #32, core #179): byo-api needs the owner's explicit flag.
+expect_failure "BYO without the R-021 flag" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
+expect_failure "BYO with the R-021 flag off" env AI_MODE=byo-api CNA_ENABLE_BYO_API=false CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
+for lookalike in True TRUE yes 1 ' true'; do
+  expect_failure "look-alike R-021 flag '$lookalike'" env CNA_ENABLE_BYO_API="$lookalike" bash "$GUARD" deploy
+done
+: > "$ENV_FILE"
+GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
+grep -Fxq 'TF_VAR_enable_byo_api=false' "$ENV_FILE"
+printf '{"ai_mode":"byo-api"}' > "$CATALOG_DIR/.deployment-catalog/dev/latest.json"
+: > "$ENV_FILE"
+env GITHUB_WORKSPACE="$CATALOG_DIR" GITHUB_ENV="$ENV_FILE" bash "$GUARD" drift --export
+grep -Fxq 'TF_VAR_enable_byo_api=true' "$ENV_FILE"
+grep -Fxq 'AI_MODE=byo-api' "$ENV_FILE"
 CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 if grep -Fq "$previous_key_a" "$ENV_FILE"; then
   echo "FAIL: a retired credential key was persisted in the Terraform environment export" >&2
@@ -174,6 +189,22 @@ if grep -Fq "$previous_key_a" "$ENV_FILE"; then
 fi
 if grep -Fq 'synthetic-test-only' "$ENV_FILE"; then
   echo "FAIL: a runtime secret was persisted in the Terraform environment export" >&2
+  exit 1
+fi
+# #156: optional Azure DNS zone for Front Door `_dnsauth` validation.
+zone=/subscriptions/33333333-3333-4333-8333-333333333333/resourceGroups/rg-dns/providers/Microsoft.Network/dnszones/client.test
+for mode in deploy drift; do env CNA_AZURE_DNS_ZONE_ID="$zone" bash "$GUARD" "$mode" > /dev/null; done
+expect_failure "dns zone that is not a zone id" env CNA_AZURE_DNS_ZONE_ID=client.test bash "$GUARD" deploy
+expect_failure "private dns zone id" env CNA_AZURE_DNS_ZONE_ID="${zone/dnszones/privateDnsZones}" bash "$GUARD" deploy
+expect_failure "dns zone in another subscription" env CNA_AZURE_DNS_ZONE_ID="${zone/33333333-3333-4333-8333-333333333333/55555555-5555-4555-8555-555555555555}" bash "$GUARD" drift
+expect_failure "dns zone with the default Front Door host" env CNA_AZURE_DNS_ZONE_ID="$zone" CNA_NEXTAUTH_URL=https://cna-dev.z01.azurefd.net bash "$GUARD" deploy
+: > "$ENV_FILE"
+CNA_AZURE_DNS_ZONE_ID="$zone" GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export > /dev/null
+grep -Fxq "TF_VAR_azure_dns_zone_id=$zone" "$ENV_FILE"
+: > "$ENV_FILE"
+GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export > /dev/null
+if grep -q '^TF_VAR_azure_dns_zone_id=' "$ENV_FILE"; then
+  echo "FAIL: an unset CNA_AZURE_DNS_ZONE_ID was exported" >&2
   exit 1
 fi
 echo "Client configuration regression tests passed."

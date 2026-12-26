@@ -28,6 +28,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the AWS copy (SHA-256 `cb93cae7…1040`; `sibling_shared_files.py` updated),
   and the two AWS bash-run regressions are copied into
   `test_workflow_regressions.py`.
+- **Optional Azure DNS validation for the Front Door managed certificate is
+  wired end to end** (#156, PR B; mirror of AWS #184). A new optional
+  `CNA_AZURE_DNS_ZONE_ID` Actions variable is checked by `100` and
+  `validate_client_config.sh` (zone-ID shape, deployment subscription, a
+  custom `CNA_NEXTAUTH_URL` host) and exported as `TF_VAR_azure_dns_zone_id`
+  only when set, for `210`, `350` and `360`. Both workload roots pass the new
+  `azure_dns_zone_id` variable (default null) to the security module from #163.
+- **`byo-api` needs the R-021 flag `CNA_ENABLE_BYO_API=true`** (#32, core #179 / #305).
+  `validate_client_config.sh` (210) and a new `enable_byo_api` variable in all four roots refuse
+  `byo-api` without it, and provider egress is created only when it is on. Unset means `false`;
+  any value other than `true`/`false` fails. Drift takes it from the recorded catalog mode.
+  BYO egress now also allows `learn.microsoft.com` for the Core's Microsoft Learn citations.
+  The workload `terraform test` pins identical `CNA_AI_MODE` / `CNA_BYO_AI_PROVIDERS` on web
+  and api, and the README adds the one-time data-egress re-acknowledgement after upgrading to
+  `sha-8b990c2` or later. No change for `saas`.
+- **`320` hands the CLI container a confined OIDC token, not a session**
+  (#168, AWS #225). After every other check the step mints a GitHub OIDC
+  token for `api://AzureADTokenExchange` (request token on curl's stdin),
+  refuses it unless it names this repository's `dev`/`hub` environment and the
+  Actions issuer, writes it 0400 to a per-run tmpfs and mounts it read-only as
+  `AZURE_FEDERATED_TOKEN_FILE` with `AZURE_CLIENT_ID`/`AZURE_TENANT_ID`, so the
+  SDK uses WorkloadIdentityCredential. The file is deleted when the container
+  exits and a trap unmounts the tmpfs on every exit; the host Azure CLI cache
+  is never mounted.
+- **`320` publishes only an attested engagement bundle** (#167, core #351,
+  AWS #225). New `310 · Build Engagement Bundle` runs `cna bundle create`
+  from the default branch with no network and no Azure login, uploads
+  `engagement-bundle-<engagement_id>-<environment>` and attests it with
+  `actions/attest-build-provenance`. `320` replaces the `engagement_artifact`
+  input with a required `bundle_run_id`; before any Azure login it accepts only
+  a successful `310` run on the default branch, verifies the attestation
+  (`--signer-workflow`, `--source-ref refs/heads/main`,
+  `--deny-self-hosted-runners`), verifies the CLI signature and extracts with
+  `cna bundle extract --expected-sha256` (no network). The Azure login moved
+  after those checks. Needs a CLI image built from core 1a8024f or later.
+  Shared surface: the AWS sibling mirrors the workflow number, name and inputs.
+- **`320` reports the core's retention refusal as one** (#166, core #350,
+  AWS #225). A CLI exit 3 — the DD-019 90-day window from the write-once
+  first-delivery marker has closed, or the marker is missing, malformed,
+  foreign, future-dated or unreadable — now fails the step with exit 3 and
+  "Retention window closed or first-delivery backfill needed" instead of the
+  generic CLI failure; other CLI exit statuses pass through unchanged. The
+  README gains the backfill steps. Needs a CLI image built from core d7d8b6e
+  or later. No new Azure grant.
+- **Web and api carry `CNA_AI_CONFIG_EPOCH`** (#160, CORE #318, mirror
+  of AWS #210). Both workload roots mint `terraform_data.ai_config_epoch`
+  from the AI mode and the sorted, de-duplicated provider set and add its id
+  to `local.ai_mode_env_vars`, so both tiers get one value. A change of mode
+  or providers, including A -> A+B -> A, issues a new epoch; reordering does
+  not. `210` passes `-replace=terraform_data.ai_config_epoch` on a rollback
+  in all three byte-identical workload plan steps.
+- **A database outage no longer restarts the web tier** (#165, AWS #189, core #338).
+  `/api/health` returns 503 while the database is unreachable, and a Container Apps
+  HTTP probe passes only on 200–399, so the web app's HTTP liveness and startup
+  probes failed on it. Both are now TCP checks on the web port; readiness keeps
+  `/api/health`, so a replica leaves the load balancer during the outage and
+  rejoins without a restart. A TCP probe cannot detect a hung event loop that
+  still accepts connections; readiness still removes such a replica from traffic.
+  `scripts/ci/test_container_apps_web_probes.py` pins the shape in `300-validate`.
+  The next `210` run creates one new web revision.
+- **The Terraform guard mutation probe no longer re-runs the PowerShell
+  bootstrap tests.** Since #162 the probe ran `test_least_privilege_rbac.py`'s
+  `pwsh`-driven classes (about 40 s) for every mutated case, twice, and
+  `300-validate`'s Repository Guardrails job was cancelled at its
+  15-minute limit on main and every pull request. The probe now sets
+  `CNA_TERRAFORM_MUTATION_PROBE=1`, under which those classes skip; they
+  still run in full in their own step, and every mutation is still caught.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.

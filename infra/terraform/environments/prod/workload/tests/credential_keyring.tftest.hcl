@@ -86,6 +86,7 @@ variables {
   credential_encryption_key   = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
   # byo-api: the mode in which cna-api holds the keyring as well as cna-web.
   ai_mode           = "byo-api"
+  enable_byo_api    = true
   byo_ai_providers  = ["openai"]
   ai_engine_default = "openai"
 }
@@ -915,5 +916,52 @@ run "deleting_the_previous_secret_keeps_the_rollout_in_consumer_templates" {
   assert {
     condition     = !contains(module.compute.web_secret_names, "credential-encryption-keys-previous") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
     error_message = "The retained rollout marker must not keep the previous secret configured."
+  }
+}
+
+# AZURE #32 / core #305: web and api must carry the same AI mode contract, or
+# each tier withdraws the other's BYO data-egress acknowledgement on startup.
+run "ai_mode_contract_is_identical_on_web_and_api" {
+  command = plan
+  assert {
+    condition = length(setintersection(
+      keys(local.ai_mode_env_vars),
+      setunion(keys(local.azure_ai_env_vars), keys(local.image_update_env_vars), keys(local.credential_keyring_env_vars)),
+    )) == 0 && contains(keys(local.ai_mode_env_vars), "CNA_BYO_AI_PROVIDERS")
+    error_message = "No map merged beside local.ai_mode_env_vars may redefine CNA_AI_MODE, CNA_BYO_AI_PROVIDERS or the rest of the mode contract; web and api must see it unchanged (scripts/ci/test_ai_mode_contract_parity.py pins the merges)."
+  }
+}
+
+# AZURE #160 / CORE #318: the BYO consent epoch. Order alone must not change it,
+# and it must reach both tiers through the one mode-contract map.
+run "ai_config_epoch_triggers_are_normalised" {
+  command = plan
+  variables {
+    byo_ai_providers = ["openai", "anthropic"]
+  }
+  assert {
+    condition     = jsonencode(terraform_data.ai_config_epoch.triggers_replace) == jsonencode({ mode = "byo-api", providers = ["anthropic", "openai"] })
+    error_message = "The epoch triggers must be the mode and the sorted provider set, so reordering providers keeps the epoch."
+  }
+  assert {
+    condition     = contains(keys(local.ai_mode_env_vars), "CNA_AI_CONFIG_EPOCH")
+    error_message = "CNA_AI_CONFIG_EPOCH must travel in local.ai_mode_env_vars, which web and api both merge."
+  }
+}
+
+run "ai_config_epoch_triggers_ignore_providers_in_saas" {
+  command = plan
+  variables {
+    ai_mode                    = "saas"
+    byo_ai_providers           = []
+    ai_engine_default          = "azure-openai"
+    foundry_location           = "swedencentral"
+    foundry_allow_cross_region = true
+    foundry_chat_model_name    = "gpt-4o-mini"
+    foundry_chat_model_version = "2024-07-18"
+  }
+  assert {
+    condition     = jsonencode(terraform_data.ai_config_epoch.triggers_replace) == jsonencode({ mode = "saas", providers = [] })
+    error_message = "In saas the epoch must depend on the mode only."
   }
 }

@@ -14,8 +14,15 @@ locals {
   # Bring-your-own AI providers are public SaaS endpoints reached through the
   # firewall; saas mode reaches Azure OpenAI over a private endpoint instead,
   # so these are opened only when the workload runs byo-api.
+  # The R-021 flag (var.enable_byo_api) must also be on. Core #305: BYO chat
+  # also makes fixed, non-customer-data Microsoft Learn queries for citations,
+  # so learn.microsoft.com is opened beside the approved providers (AZURE #32).
   byo_ai_provider_hosts = { anthropic = "api.anthropic.com", openai = "api.openai.com" }
-  byo_ai_provider_fqdns = var.ai_mode == "byo-api" ? [for provider in sort(tolist(var.byo_ai_providers)) : local.byo_ai_provider_hosts[provider]] : []
+  byo_ai_learn_fqdn     = "learn.microsoft.com"
+  byo_ai_provider_fqdns = var.ai_mode == "byo-api" && var.enable_byo_api ? sort(concat(
+    [for provider in tolist(var.byo_ai_providers) : local.byo_ai_provider_hosts[provider]],
+    [local.byo_ai_learn_fqdn],
+  )) : []
 
   firewall_application_rule_fqdns = local.firewall_application_rule_base_fqdns
 
