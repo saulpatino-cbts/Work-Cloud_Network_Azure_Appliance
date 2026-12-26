@@ -21,6 +21,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/source`: the records name their files `engagements/<engagement_id>/...`
   relative to the CLI's `/app`, so the old mount left every recorded path
   unresolvable.
+- **`230-image-update` reads registry catalog v2** (#134, core #355, mirror
+  of AWS #228 / AWS #174). The compare step accepts the core's
+  `latest-build.json` as v1 (no `schema_version`, read as before) or v2
+  (`schema_version` the number 2), validated strictly against the core
+  schema: exactly the nine top-level keys, exactly `cli`/`api`/`web`/`migrator`
+  in `images{}` and `digests{}`, a 40-hex `commit`, a UTC `built_at`, a numeric
+  `run_id`, the contract `evidence`, and `registries` holding only `dockerhub`
+  (this namespace), `ecr` and `acr` in their contract forms. Any other
+  `schema_version`, and a v1 body carrying `registries` or `evidence`, is
+  refused. Both forms emit the same canonical
+  `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>` references; `210` maps them
+  to the appliance's registry and re-verifies there. Outputs, `FORCE`,
+  `ai_mode` pass-through, inputs and the three-reference behind comparison
+  are unchanged. Byte-identical with the AWS appliance; its digest in
+  `scripts/ci/sibling_shared_files.py` is now `ea8928fd…b557`.
 - **The schema leads the web image** (#164, CORE #314, mirror of AWS #209).
   `210` now resolves the migrator and runs the migration before
   `Terraform apply (workload)` on an existing environment; a greenfield

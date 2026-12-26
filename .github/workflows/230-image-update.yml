@@ -189,6 +189,58 @@ jobs:
             echo "::error::Manifest commit is not a 40-character hex SHA."
             exit 1
           fi
+
+          # Catalog schema (Core #355, .deployment-catalog/latest-build.schema.json).
+          # v1 has no schema_version, registries or evidence; v2 is the number 2
+          # and is validated strictly. Anything else — another version, "2" as a
+          # string, or a v1 body carrying v2 keys — is refused, never guessed.
+          # Either way the emitted references stay the canonical Docker Hub
+          # docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>: the sha256 is the
+          # registry-independent identity, and each appliance's 210 maps it to
+          # its own registry and re-verifies the digest there.
+          SCHEMA_TYPE=$(jq -r 'if has("schema_version") then (.schema_version | type) else "absent" end' "$M")
+          if [ "$SCHEMA_TYPE" = "absent" ]; then
+            if jq -e 'has("registries") or has("evidence")' "$M" >/dev/null; then
+              echo "::error::Manifest has no schema_version but carries v2 keys (registries/evidence); refusing a mixed catalog."
+              exit 1
+            fi
+            SCHEMA_VERSION=1
+          elif [ "$SCHEMA_TYPE" = "number" ] && jq -e '.schema_version == 2' "$M" >/dev/null; then
+            SCHEMA_VERSION=2
+          else
+            echo "::error::Manifest schema_version is not supported (expected absent for v1 or the number 2)."
+            exit 1
+          fi
+          if [ "$SCHEMA_VERSION" = "2" ]; then
+            RE_BUILT_AT='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+            RE_RUN_ID_V2='^[0-9]{1,20}$'
+            RE_REG_ECR='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+$'
+            RE_REG_ACR='^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\.azurecr\.io/[a-z0-9._/-]+$'
+            v2_fail() { echo "::error::schema_version 2 manifest: $1"; exit 1; }
+            jq -e '(keys - ["schema_version","sha_tag","commit","built_at","run_id","images","digests","registries","evidence"]) == []' "$M" >/dev/null \
+              || v2_fail "unexpected top-level key."
+            jq -e '(.images | type) == "object" and (.images | keys) == ["api","cli","migrator","web"]' "$M" >/dev/null \
+              || v2_fail "images must hold exactly cli, api, web and migrator."
+            jq -e '(.digests | type) == "object" and (.digests | keys) == ["api","cli","migrator","web"]' "$M" >/dev/null \
+              || v2_fail "digests must hold exactly cli, api, web and migrator."
+            [[ "$COMMIT" =~ $RE_COMMIT ]] || v2_fail "commit is required."
+            [[ "$(jq -r '.built_at | strings' "$M")" =~ $RE_BUILT_AT ]] || v2_fail "built_at is not a UTC timestamp."
+            [[ "$(jq -r '.run_id | strings' "$M")" =~ $RE_RUN_ID_V2 ]] || v2_fail "run_id is not a numeric string."
+            [ "$(jq -r '.images.cli | strings' "$M")" = "docker.io/${DOCKERHUB_NAMESPACE}/cna:${SHA_TAG}" ] \
+              || v2_fail "images.cli is not docker.io/${DOCKERHUB_NAMESPACE}/cna:${SHA_TAG}."
+            [[ "$(jq -r '.digests.cli | strings' "$M")" =~ $RE_DIGEST ]] || v2_fail "digests.cli is not a digest of this appliance's repository."
+            jq -e '.evidence == {"role_annotation": true, "provenance": "slsaprovenance02", "sbom": "buildkit-spdx", "signature_storage": "oci-referrers"}' "$M" >/dev/null \
+              || v2_fail "evidence is not the contract's object."
+            jq -e '(.registries | type) == "object" and ((.registries | keys) - ["dockerhub","ecr","acr"]) == [] and (.registries | all(.[]; type == "string"))' "$M" >/dev/null \
+              || v2_fail "registries may only hold dockerhub, ecr and acr strings."
+            [ "$(jq -r '.registries.dockerhub // ""' "$M")" = "docker.io/${DOCKERHUB_NAMESPACE}/cna" ] \
+              || v2_fail "registries.dockerhub is not docker.io/${DOCKERHUB_NAMESPACE}/cna."
+            REG=$(jq -r '.registries.ecr // ""' "$M")
+            [ -z "$REG" ] || [[ "$REG" =~ $RE_REG_ECR ]] || v2_fail "registries.ecr does not match the contract."
+            REG=$(jq -r '.registries.acr // ""' "$M")
+            [ -z "$REG" ] || [[ "$REG" =~ $RE_REG_ACR ]] || v2_fail "registries.acr does not match the contract."
+          fi
+          echo "Manifest schema_version: ${SCHEMA_VERSION}"
           for ROLE in api web migrator; do
             IMG=$(jq -r --arg r "$ROLE" '.images[$r] // empty' "$M")
             [ -z "$IMG" ] && [ "$ROLE" = "migrator" ] && continue
