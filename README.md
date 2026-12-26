@@ -1085,7 +1085,14 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   other Terraform resource-level protection, so that inventory, not a plan, is
   what a reviewer reads. The job succeeds only when the group is observably
   gone, never on the deletion request merely being accepted.
-- **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage.
+- **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage and reports
+  the effective UTC expiry of its direct SAS link in the job summary. Run it only from a private
+  appliance repository: the CLI prints the bearer link in the run log, so anyone who can read that
+  log can use the link within its validity period. Supply a signed, digest-pinned
+  CLI image built with [Core's expiry and access-record support](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/333);
+  older images do not accept `--record-file`. Azure's seven-day delegation window includes the
+  CLI's clock-skew allowance, and Azure can return an earlier key expiry, so the requested lifetime
+  is an upper bound. The separate 30-day `/api/portal/<token>` link comes from the appliance UI.
 
 ---
 
@@ -1110,6 +1117,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The core's signing identity, `https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` refuse any image whose signature and provenance do not verify against it (`100` checks it is set) |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: maximum requested lifetime of `320`'s direct Blob SAS, whole hours 1–168, default 1. Invalid values stop the run before publishing. The job summary reports the effective expiry, which can be earlier. |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT` | Client state backend and region |
 | Variable | `AZURE_TARGET_SUBSCRIPTION_NAME` | Optional name check, set by the installer per `dev` or `prod`/`hub`. The installer sets the repository fallback to `none`, disabling the name check in repository-only preflight and for environments without an override; subscription-ID checks still apply. |

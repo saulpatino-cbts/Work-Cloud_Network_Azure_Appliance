@@ -2165,6 +2165,139 @@ class PortalPublishImagePinningTests(unittest.TestCase):
         self.assertIn("sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$", self.text)
 
 
+@unittest.skipUnless(BASH, "bash is required to exercise the portal workflow steps")
+class PortalPublishExpiryTests(unittest.TestCase):
+    def setUp(self):
+        steps = parsed_workflow("320-publish-portal.yml")["jobs"]["publish"]["steps"]
+        self.ttl_step = next(step for step in steps if step.get("id") == "link_ttl")
+        self.visibility_step = next(step for step in steps if step.get("name") == "Require private publish logs")
+        self.publish_step = next(step for step in steps if step.get("name") == "Run cna publish")
+        login_index = next(i for i, step in enumerate(steps) if step.get("id") == "azure_login")
+        self.assertLess(steps.index(self.ttl_step), login_index)
+        self.assertLess(steps.index(self.visibility_step), login_index)
+        self.assertEqual(
+            self.ttl_step["env"]["REQUESTED_TTL_HOURS"], "${{ vars.CNA_PORTAL_LINK_TTL_HOURS }}"
+        )
+        self.assertEqual(
+            self.publish_step["env"]["TTL_HOURS"], "${{ steps.link_ttl.outputs.ttl_hours }}"
+        )
+
+    def test_ttl_defaults_and_validates_before_publishing(self):
+        script = self.ttl_step["run"] + "\nprintf 'publish reached\\n'\n"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "step-output"
+            for raw, expected in (
+                (None, "1"), ("", "1"), ("1", "1"), ("24", "24"), ("168", "168"),
+                ("0", None), ("01", None), ("-1", None), ("1.5", None), ("169", None),
+                (" 1", None), ("10000", None), ("1\n2", None),
+            ):
+                with self.subTest(raw=raw):
+                    output.write_text("", encoding="utf-8")
+                    env = dict(os.environ, GITHUB_OUTPUT=output.name)
+                    env.pop("REQUESTED_TTL_HOURS", None)
+                    if raw is not None:
+                        env["REQUESTED_TTL_HOURS"] = raw
+                    result = subprocess.run(
+                        [BASH, "-c", script], cwd=directory, env=env,
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("::error::CNA_PORTAL_LINK_TTL_HOURS", result.stdout)
+                        self.assertNotIn("publish reached", result.stdout)
+                        self.assertEqual(output.read_text(encoding="utf-8"), "")
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("publish reached", result.stdout)
+                        self.assertEqual(output.read_text(encoding="utf-8"), f"ttl_hours={expected}\n")
+
+    def test_public_or_unknown_visibility_refuses_to_publish(self):
+        self.assertEqual(
+            self.visibility_step["env"]["REPOSITORY_IS_PRIVATE"], "${{ github.event.repository.private }}"
+        )
+        for value in ("true", "false", ""):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [BASH, "-e", "-c", self.visibility_step["run"] + "\nprintf 'publish reached\\n'"],
+                    env=dict(os.environ, REPOSITORY_IS_PRIVATE=value),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, value == "true")
+                self.assertEqual("publish reached" in result.stdout, value == "true")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required to exercise the expiry record reader")
+    def test_reports_only_a_valid_record_after_successful_cli(self):
+        docker = textwrap.dedent("""\
+            docker() {
+              local arg state="" ttl="" data="" record="" source_mounted=0
+              while (( $# )); do
+                arg=$1; shift
+                case "$arg" in
+                  -v)
+                    case "$1" in
+                      *:/portal-state:rw) state=${1%:/portal-state:rw} ;;
+                      ./engagements:/app/engagements:ro) source_mounted=1 ;;
+                    esac
+                    shift ;;
+                  --ttl-hours) ttl=$1; shift ;;
+                  --data-dir) data=$1; shift ;;
+                  --record-file) record=$1; shift ;;
+                esac
+              done
+              [[ "$ttl" == 168 && "$data" == /portal-state/engagements &&
+                 "$record" == /portal-state/record.json && "$source_mounted" == 1 &&
+                 -f "$state/engagements/example/deliverable.txt" ]] || return 2
+              printf '{}\\n' > "$state/engagements/example/access_record.json"
+              [[ "$FIXTURE_RECORD" == missing ]] ||
+                printf '%s\\n' "$FIXTURE_RECORD" > "$state/record.json"
+              return "$FIXTURE_EXIT"
+            }
+            """)
+        record = '{"expires_at":"2030-01-02T03:04:05+00:00","storage_location":"not-for-summary"}'
+        script = docker + self.publish_step["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "engagements" / "example"
+            original.mkdir(parents=True)
+            (original / "deliverable.txt").touch()
+            (root / "temp").mkdir()
+            summary = root / "summary"
+            for fixture, status in (
+                (record, "0"), ("missing", "0"), ("{}", "0"),
+                ('{"expires_at":"not-a-timestamp"}', "0"),
+                ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0"),
+                (record, "2"),
+            ):
+                with self.subTest(fixture=fixture, status=status):
+                    summary.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        [BASH, "-c", script], cwd=directory,
+                        env=dict(
+                            os.environ, GITHUB_WORKSPACE=".", RUNNER_TEMP="temp",
+                            GITHUB_STEP_SUMMARY=summary.name, ENGAGEMENT_ID="example",
+                            CLOUD="azure", TTL_HOURS="168", CLI_IMAGE="fixture",
+                            AZURE_STORAGE_ACCOUNT="fixture", AZURE_CONTAINER="",
+                            FIXTURE_RECORD=fixture, FIXTURE_EXIT=status,
+                        ),
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    contents = summary.read_text(encoding="utf-8")
+                    if fixture == record and status == "0":
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("::notice::Direct Azure Blob SAS", result.stdout)
+                        self.assertIn("2030-01-02T03:04:05Z", contents)
+                        self.assertIn("/api/portal/<token>", contents)
+                        self.assertNotIn("not-for-summary", contents)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(contents, "")
+                        self.assertNotIn("::notice::", result.stdout)
+                        if status == "0":
+                            self.assertIn("no valid expiry", result.stdout)
+                    self.assertFalse((original / "access_record.json").exists())
+                    self.assertEqual(list((root / "temp").iterdir()), [])
+
+
 class CosignPinInventoryTests(unittest.TestCase):
     """Board AWS ARCH-28 / AZURE ARCH-18.
 

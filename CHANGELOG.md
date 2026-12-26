@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
+  `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
+  an invalid value stops the workflow before Azure login or publication.
+  The signed Core CLI's URL-free access record supplies the notice and job
+  summary; the appliance UI's 30-day portal link is a separate flow.
+  Publishing requires private run logs because the CLI prints the bearer URL.
 - **Existing configured backends are validated before reuse.** The installer
   now rejects incomplete repository or environment backend settings, confirms
   the selected subscription contains the configured storage account and
