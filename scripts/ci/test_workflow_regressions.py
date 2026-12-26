@@ -2170,11 +2170,15 @@ class PortalPublishExpiryTests(unittest.TestCase):
     def setUp(self):
         steps = parsed_workflow("320-publish-portal.yml")["jobs"]["publish"]["steps"]
         self.ttl_step = next(step for step in steps if step.get("id") == "link_ttl")
-        self.visibility_step = next(step for step in steps if step.get("name") == "Require private publish logs")
+        self.visibility_step = next(step for step in steps if step.get("name") == "Require private link delivery")
         self.publish_step = next(step for step in steps if step.get("name") == "Run cna publish")
+        self.artifact_step = next(step for step in steps if step.get("name") == "Deliver the direct link as a private artifact")
+        self.cleanup_step = next(step for step in steps if step.get("name") == "Remove local portal link file")
         login_index = next(i for i, step in enumerate(steps) if step.get("id") == "azure_login")
         self.assertLess(steps.index(self.ttl_step), login_index)
         self.assertLess(steps.index(self.visibility_step), login_index)
+        self.assertLess(steps.index(self.publish_step), steps.index(self.artifact_step))
+        self.assertLess(steps.index(self.artifact_step), steps.index(self.cleanup_step))
         self.assertEqual(
             self.ttl_step["env"]["REQUESTED_TTL_HOURS"], "${{ vars.CNA_PORTAL_LINK_TTL_HOURS }}"
         )
@@ -2227,9 +2231,13 @@ class PortalPublishExpiryTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required to exercise the expiry record reader")
     def test_reports_only_a_valid_record_after_successful_cli(self):
+        self.assertEqual(self.artifact_step["with"]["path"], "${{ runner.temp }}/cna-portal-link.txt")
+        self.assertEqual(self.artifact_step["with"]["retention-days"], 1)
+        self.assertEqual(self.artifact_step["with"]["if-no-files-found"], "error")
+        self.assertEqual(self.cleanup_step["if"], "always()")
         docker = textwrap.dedent("""\
             docker() {
-              local arg state="" ttl="" data="" record="" source_mounted=0
+              local arg state="" ttl="" data="" record="" source_mounted=0 no_docker_log=0
               while (( $# )); do
                 arg=$1; shift
                 case "$arg" in
@@ -2242,18 +2250,24 @@ class PortalPublishExpiryTests(unittest.TestCase):
                   --ttl-hours) ttl=$1; shift ;;
                   --data-dir) data=$1; shift ;;
                   --record-file) record=$1; shift ;;
+                  --log-driver=none) no_docker_log=1 ;;
                 esac
               done
               [[ "$ttl" == 168 && "$data" == /portal-state/engagements &&
                  "$record" == /portal-state/record.json && "$source_mounted" == 1 &&
+                 "$no_docker_log" == 1 &&
                  -f "$state/engagements/example/deliverable.txt" ]] || return 2
               printf '{}\\n' > "$state/engagements/example/access_record.json"
               [[ "$FIXTURE_RECORD" == missing ]] ||
                 printf '%s\\n' "$FIXTURE_RECORD" > "$state/record.json"
+              printf '   Portal URL: %s\\n' "$FIXTURE_URL"
+              printf 'CLI private diagnostic: %s\\n' "$FIXTURE_URL" >&2
               return "$FIXTURE_EXIT"
             }
             """)
         record = '{"expires_at":"2030-01-02T03:04:05+00:00","storage_location":"not-for-summary"}'
+        sas = "https://fixture.blob.core.windows.net/example/index.html?sp=r&sig=fixture%3D"
+        mask = f"::add-mask::{sas.replace('%', '%25')}"
         script = docker + self.publish_step["run"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2262,13 +2276,14 @@ class PortalPublishExpiryTests(unittest.TestCase):
             (original / "deliverable.txt").touch()
             (root / "temp").mkdir()
             summary = root / "summary"
-            for fixture, status in (
-                (record, "0"), ("missing", "0"), ("{}", "0"),
-                ('{"expires_at":"not-a-timestamp"}', "0"),
-                ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0"),
-                (record, "2"),
+            link_file = root / "temp" / "cna-portal-link.txt"
+            for fixture, status, url in (
+                (record, "0", sas), ("missing", "0", sas), ("{}", "0", sas),
+                ('{"expires_at":"not-a-timestamp"}', "0", sas),
+                ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", sas),
+                (record, "2", sas), (record, "0", sas.replace("fixture.blob", "other.blob")),
             ):
-                with self.subTest(fixture=fixture, status=status):
+                with self.subTest(fixture=fixture, status=status, url=url):
                     summary.write_text("", encoding="utf-8")
                     result = subprocess.run(
                         [BASH, "-c", script], cwd=directory,
@@ -2277,24 +2292,38 @@ class PortalPublishExpiryTests(unittest.TestCase):
                             GITHUB_STEP_SUMMARY=summary.name, ENGAGEMENT_ID="example",
                             CLOUD="azure", TTL_HOURS="168", CLI_IMAGE="fixture",
                             AZURE_STORAGE_ACCOUNT="fixture", AZURE_CONTAINER="",
-                            FIXTURE_RECORD=fixture, FIXTURE_EXIT=status,
+                            FIXTURE_RECORD=fixture, FIXTURE_EXIT=status, FIXTURE_URL=url,
                         ),
                         capture_output=True, text=True, timeout=15,
                     )
                     contents = summary.read_text(encoding="utf-8")
-                    if fixture == record and status == "0":
+                    if fixture == record and status == "0" and url == sas:
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(mask, result.stdout.splitlines())
                         self.assertIn("::notice::Direct Azure Blob SAS", result.stdout)
                         self.assertIn("2030-01-02T03:04:05Z", contents)
                         self.assertIn("/api/portal/<token>", contents)
                         self.assertNotIn("not-for-summary", contents)
+                        self.assertEqual(link_file.read_text(encoding="utf-8"), f"{sas}\n")
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(contents, "")
                         self.assertNotIn("::notice::", result.stdout)
-                        if status == "0":
+                        self.assertNotIn("::add-mask::", result.stdout)
+                        if fixture != record:
                             self.assertIn("no valid expiry", result.stdout)
+                        elif status == "0":
+                            self.assertIn("no direct link was delivered", result.stdout)
+                    transcript = "\n".join(line for line in result.stdout.splitlines() if line != mask)
+                    self.assertNotIn(url, transcript + contents + result.stderr)
+                    self.assertNotIn("CLI private diagnostic", result.stderr)
                     self.assertFalse((original / "access_record.json").exists())
+                    cleanup = subprocess.run(
+                        [BASH, "-c", self.cleanup_step["run"]], cwd=directory,
+                        env=dict(os.environ, RUNNER_TEMP="temp"),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
                     self.assertEqual(list((root / "temp").iterdir()), [])
 
 

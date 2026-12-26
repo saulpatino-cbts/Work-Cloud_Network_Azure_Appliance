@@ -164,12 +164,12 @@ jobs:
           fi
           printf 'ttl_hours=%s\n' "$TTL_HOURS" >> "$GITHUB_OUTPUT"
 
-      - name: Require private publish logs
+      - name: Require private link delivery
         env:
           REPOSITORY_IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           if [[ "$REPOSITORY_IS_PRIVATE" != true ]]; then
-            echo "::error::Publish from a private appliance repository. The CLI prints a bearer SAS URL to the run log."
+            echo "::error::Publish from a private appliance repository so the link artifact is access-controlled."
             exit 1
           fi
 
@@ -329,13 +329,18 @@ jobs:
             ARGS+=(--container "$AZURE_CONTAINER")
           fi
 
-          docker run --rm \
-            --user="$(id -u):$(id -g)" \
-            -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
-            -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
-            -v "$publish_dir:/portal-state:rw" \
-            "$CLI_IMAGE" \
-            "${ARGS[@]}"
+          # The CLI prints a bearer URL, even on some later failures. Never
+          # forward either output stream to Actions, even in a private repo.
+          if ! docker run --rm --log-driver=none \
+              --user="$(id -u):$(id -g)" \
+              -e AZURE_CLIENT_ID -e AZURE_TENANT_ID -e AZURE_SUBSCRIPTION_ID \
+              -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
+              -v "$publish_dir:/portal-state:rw" \
+              "$CLI_IMAGE" \
+              "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1; then
+            echo "::error::The portal CLI failed; no direct link was delivered. Check the image and publish inputs before retrying."
+            exit 1
+          fi
 
           if ! expires_at="$(jq -ers '
             select(length == 1) | .[0].expires_at | strings | sub("[+]00:00$"; "Z")
@@ -345,9 +350,34 @@ jobs:
             echo "::error::Publish returned no valid expiry in the CLI access record; do not use the direct link."
             exit 1
           fi
+
+          mapfile -t portal_urls < <(sed -n 's/^   Portal URL: //p' "$publish_dir/cli-output")
+          portal_url="${portal_urls[0]:-}"
+          sas_pattern='^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[^/?#[:space:]]+/index\.html\?[^#[:space:]]+$'
+          if [[ "${#portal_urls[@]}" != 1 || ! "$portal_url" =~ $sas_pattern ||
+                "$portal_url" != "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/"* ||
+                "$portal_url" != *'&sig='* ]]; then
+            echo "::error::The portal CLI did not return exactly one valid Azure Blob SAS; no direct link was delivered."
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "${portal_url//%/%25}"
+          ( umask 077; printf '%s\n' "$portal_url" > "$RUNNER_TEMP/cna-portal-link.txt" )
+
           echo "::notice::Direct Azure Blob SAS expires no later than ${expires_at}."
           printf '### Direct Azure Blob SAS\n\nExpires no later than **%s** (UTC).\n\nThis workflow does not issue the 30-day `/api/portal/<token>` link from the appliance UI.\n' \
             "$expires_at" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deliver the direct link as a private artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cna-portal-link-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cna-portal-link.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove local portal link file
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/cna-portal-link.txt"
 
       - name: Remove Runner IP from storage account
         if: always() && steps.azure_login.outcome == 'success'

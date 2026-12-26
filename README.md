@@ -1087,8 +1087,10 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   gone, never on the deletion request merely being accepted.
 - **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage and reports
   the effective UTC expiry of its direct SAS link in the job summary. Run it only from a private
-  appliance repository: the CLI prints the bearer link in the run log, so anyone who can read that
-  log can use the link within its validity period. Supply a signed, digest-pinned
+  appliance repository. Download the bearer link from the run's `cna-portal-link-<attempt>` artifact
+  within one day; the artifact is available to users with repository read access. Do not make the
+  repository public while a link artifact exists. The URL is never included in the log or summary.
+  Supply a signed, digest-pinned
   CLI image built with [Core's expiry and access-record support](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/333);
   older images do not accept `--record-file`. Azure's seven-day delegation window includes the
   CLI's clock-skew allowance, and Azure can return an earlier key expiry, so the requested lifetime
