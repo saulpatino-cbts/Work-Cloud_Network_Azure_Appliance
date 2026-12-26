@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`300-validate`'s Repository Guardrails job may run for 30 minutes,
+  up from 15.** The Terraform guard mutation probe alone takes about 9
+  minutes on `ubuntu-latest`, and main and every open pull request were being
+  cancelled at 15 minutes. A cancelled guardrails job is a red check that
+  proves nothing.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.
