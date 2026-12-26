@@ -280,6 +280,23 @@ jobs:
       # AADSTS700016 ("application not found"); a LIVE one gets AADSTS7000215
       # ("invalid client secret") — verified against both cases. No credentials
       # are exposed and nothing is issued either way.
+      # #156: optional. Its own step, so the required-variable check above is
+      # unaffected; 210 and validate_client_config.sh apply the full rules.
+      - name: Check optional Azure DNS zone for Front Door validation
+        env:
+          CNA_AZURE_DNS_ZONE_ID: ${{ vars.CNA_AZURE_DNS_ZONE_ID }}
+        run: |
+          if [[ -z "$CNA_AZURE_DNS_ZONE_ID" ]]; then
+            echo "| \`CNA_AZURE_DNS_ZONE_ID\` | _not configured_ | ℹ️ Optional |" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "${CNA_AZURE_DNS_ZONE_ID,,}" =~ ^/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourcegroups/[^/]+/providers/microsoft\.network/dnszones/[^/]+$ ]]; then
+            echo "| \`CNA_AZURE_DNS_ZONE_ID\` | \`$CNA_AZURE_DNS_ZONE_ID\` | ❌ Invalid |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::CNA_AZURE_DNS_ZONE_ID must be a public Azure DNS zone resource ID."
+            exit 1
+          fi
+          echo "| \`CNA_AZURE_DNS_ZONE_ID\` | \`$CNA_AZURE_DNS_ZONE_ID\` | ✅ Set |" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Verify CNA_ENTRA_CLIENT_ID resolves in the tenant
         env:
           CLIENT_ID:  ${{ vars.CNA_ENTRA_CLIENT_ID }}

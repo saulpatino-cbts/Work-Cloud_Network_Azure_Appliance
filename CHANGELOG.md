@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Optional Azure DNS validation for the Front Door managed certificate is
+  wired end to end** (#156, PR B; mirror of AWS #184). A new optional
+  `CNA_AZURE_DNS_ZONE_ID` Actions variable is checked by `100` and
+  `validate_client_config.sh` (zone-ID shape, deployment subscription, a
+  custom `CNA_NEXTAUTH_URL` host) and exported as `TF_VAR_azure_dns_zone_id`
+  only when set, for `210`, `350` and `360`. Both workload roots pass the new
+  `azure_dns_zone_id` variable (default null) to the security module from #163.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.
