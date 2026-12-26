@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Web and api carry `CNA_AI_CONFIG_EPOCH`** (#160, CORE #318, mirror
+  of AWS #210). Both workload roots mint `terraform_data.ai_config_epoch`
+  from the AI mode and the sorted, de-duplicated provider set and add its id
+  to `local.ai_mode_env_vars`, so both tiers get one value. A change of mode
+  or providers, including A -> A+B -> A, issues a new epoch; reordering does
+  not. `210` passes `-replace=terraform_data.ai_config_epoch` on a rollback
+  in all three byte-identical workload plan steps.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.

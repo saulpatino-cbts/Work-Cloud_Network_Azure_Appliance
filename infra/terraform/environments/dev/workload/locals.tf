@@ -72,6 +72,7 @@ locals {
   # cna/ai_engine/chat_agent.py).
   ai_mode_env_vars = merge({
     CNA_AI_MODE           = var.ai_mode
+    CNA_AI_CONFIG_EPOCH   = terraform_data.ai_config_epoch.id
     CNA_APPLIANCE_CLOUD   = "azure"
     CNA_AI_ENGINE_DEFAULT = var.ai_engine_default
     }, local.ai_saas ? {} : {
@@ -128,4 +129,18 @@ locals {
     ],
     local.optional_outbound_fqdns,
   )))
+}
+
+# CNA_AI_CONFIG_EPOCH (AZURE #160, CORE #318 / Core PR #332). The BYO data-egress
+# acknowledgement is bound to this value, so it must change on every AI
+# configuration change, including a revert (A -> A+B -> A), and stay put when
+# only the provider order or the image changes. The id is a fresh UUID each time
+# the triggers change; it lives in state, so a revert never reuses an old one.
+# 210 also replaces it on every rollback. It reaches web and api through
+# local.ai_mode_env_vars, so the two tiers always carry the same value.
+resource "terraform_data" "ai_config_epoch" {
+  triggers_replace = {
+    mode      = var.ai_mode
+    providers = var.ai_mode == "saas" ? [] : sort(distinct(var.byo_ai_providers))
+  }
 }

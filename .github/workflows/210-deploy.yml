@@ -1091,7 +1091,14 @@ jobs:
           fi
           SECRET_EXPIRY=$(date -u -d "+90 days" "+%Y-%m-%dT%H:%M:%SZ")
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
@@ -1587,7 +1594,14 @@ jobs:
           # plans, so the fingerprint could never match (AZURE #126).
           : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
@@ -1993,7 +2007,14 @@ jobs:
           # plans, so the fingerprint could never match (AZURE #126).
           : "${SECRET_EXPIRY:?The approved secret expiration date was not pinned before this step.}"
 
-          terraform plan -out=tfplan \
+          # A rollback must not reuse BYO consent (AZURE #160, CORE #318): it
+          # mints a fresh CNA_AI_CONFIG_EPOCH for web and api.
+          EPOCH_ARGS=()
+          if [ "$DEPLOY_MODE" = "rollback" ]; then
+            EPOCH_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
+
+          terraform plan -out=tfplan "${EPOCH_ARGS[@]}" \
             -var="github_owner=${{ github.repository_owner }}" \
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
