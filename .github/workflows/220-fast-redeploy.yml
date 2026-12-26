@@ -28,7 +28,7 @@ on:
         default: ""
         type: string
       web_image:
-        description: New cna-web image (leave empty to skip)
+        description: New cna-web image from before the shared rate-limit migration (otherwise use 210; empty = skip)
         required: false
         default: ""
         type: string
@@ -208,6 +208,18 @@ jobs:
           [ -n "$INPUT_API_IMAGE" ] && ARGS+=("$INPUT_API_IMAGE")
           [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=("$INPUT_WEB_IMAGE")
           python3 scripts/ci/check_rollback_schema_floor.py "${ARGS[@]}"
+
+      # 220 runs no migrator (AZURE #164, CORE #314): a web image newer than
+      # Core's last pre-migration commit would fail closed on every
+      # rate-limited action. Refused before any app changes; use 210.
+      - name: Refuse a web image that may need the shared rate-limit migration
+        if: inputs.web_image != ''
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+        run: python3 scripts/ci/check_fast_web_redeploy.py "$INPUT_WEB_IMAGE"
 
       - name: Azure login with OIDC
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0

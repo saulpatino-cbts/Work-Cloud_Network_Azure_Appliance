@@ -94,6 +94,8 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Credential keyring plan guard regression tests (#140)
         run: python3 scripts/ci/test_refuse_credential_keyring_plan.py
+      - name: Migration-before-web regression tests (#164)
+        run: python3 scripts/ci/test_fast_web_redeploy.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
       - name: Rollback schema floor guard regression tests (#127)
