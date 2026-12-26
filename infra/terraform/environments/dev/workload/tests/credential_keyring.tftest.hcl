@@ -931,3 +931,37 @@ run "ai_mode_contract_is_identical_on_web_and_api" {
     error_message = "No map merged beside local.ai_mode_env_vars may redefine CNA_AI_MODE, CNA_BYO_AI_PROVIDERS or the rest of the mode contract; web and api must see it unchanged (scripts/ci/test_ai_mode_contract_parity.py pins the merges)."
   }
 }
+
+# AZURE #160 / CORE #318: the BYO consent epoch. Order alone must not change it,
+# and it must reach both tiers through the one mode-contract map.
+run "ai_config_epoch_triggers_are_normalised" {
+  command = plan
+  variables {
+    byo_ai_providers = ["openai", "anthropic"]
+  }
+  assert {
+    condition     = jsonencode(terraform_data.ai_config_epoch.triggers_replace) == jsonencode({ mode = "byo-api", providers = ["anthropic", "openai"] })
+    error_message = "The epoch triggers must be the mode and the sorted provider set, so reordering providers keeps the epoch."
+  }
+  assert {
+    condition     = contains(keys(local.ai_mode_env_vars), "CNA_AI_CONFIG_EPOCH")
+    error_message = "CNA_AI_CONFIG_EPOCH must travel in local.ai_mode_env_vars, which web and api both merge."
+  }
+}
+
+run "ai_config_epoch_triggers_ignore_providers_in_saas" {
+  command = plan
+  variables {
+    ai_mode                    = "saas"
+    byo_ai_providers           = []
+    ai_engine_default          = "azure-openai"
+    foundry_location           = "swedencentral"
+    foundry_allow_cross_region = true
+    foundry_chat_model_name    = "gpt-4o-mini"
+    foundry_chat_model_version = "2024-07-18"
+  }
+  assert {
+    condition     = jsonencode(terraform_data.ai_config_epoch.triggers_replace) == jsonencode({ mode = "saas", providers = [] })
+    error_message = "In saas the epoch must depend on the mode only."
+  }
+}
