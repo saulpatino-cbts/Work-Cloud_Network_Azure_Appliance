@@ -2457,7 +2457,7 @@ class RetiredWorkerTests(unittest.TestCase):
                     self.assertEqual(outputs["migrator_image"], image("migrator") + "@sha256:" + "3" * 64)
                     self.assertNotIn("worker_image", outputs)
 
-    def run_compare(self, directory, manifest, catalogs, force="false"):
+    def run_compare(self, directory, manifest, catalogs, force="false", expect_refusal=False):
         """Run 230's compare step against `manifest` and per-env `catalogs`."""
         if BASH is None:
             self.skipTest("no bash on this host that can start a process")
@@ -2485,11 +2485,92 @@ class RetiredWorkerTests(unittest.TestCase):
                 "GITHUB_OUTPUT": str(output),
             },
         )
+        if expect_refusal:
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("::error::", result.stdout + result.stderr)
+            return result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return github_output(output.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
-    def test_image_update_compares_all_three_pinned_references(self):
+    def test_image_update_reads_catalog_v1_and_v2_and_refuses_anything_else(self):
+        # AWS #174 / Core #355: 230 accepts v1 and the strict v2 contract and
+        # emits the same canonical references for both.
+        roles = ("cli", "api", "web", "migrator")
+        v1 = {
+            "sha_tag": "sha-abcdef1",
+            "commit": "a" * 40,
+            "built_at": "2026-12-26T21:27:05Z",
+            "run_id": "52010197405",
+            "images": {
+                role: "docker.io/example/cna:" + ("" if role == "cli" else f"{role}-") + "sha-abcdef1" for role in roles
+            },
+            "digests": {role: f"docker.io/example/cna@sha256:{digit * 64}" for role, digit in zip(roles, "0123")},
+        }
+        v2 = {
+            "schema_version": 2,
+            **v1,
+            "registries": {
+                "dockerhub": "docker.io/example/cna",
+                "ecr": "123456789012.dkr.ecr.us-east-1.amazonaws.com/vendor/cna",
+                "acr": "vendorcna-abc123.azurecr.io/cna",
+            },
+            "evidence": {
+                "role_annotation": True,
+                "provenance": "slsaprovenance02",
+                "sbom": "buildkit-spdx",
+                "signature_storage": "oci-referrers",
+            },
+        }
+        expected = {
+            "api_image": "docker.io/example/cna:api-sha-abcdef1@sha256:" + "1" * 64,
+            "web_image": "docker.io/example/cna:web-sha-abcdef1@sha256:" + "2" * 64,
+            "migrator_image": "docker.io/example/cna:migrator-sha-abcdef1@sha256:" + "3" * 64,
+        }
+        catalog = {"ai_mode": "byo-api", **expected}
+        for label, manifest in (("v1", v1), ("v2", v2), ("v2 dockerhub only", {**v2, "registries": {"dockerhub": "docker.io/example/cna"}})):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                outputs = self.run_compare(directory, manifest, {"dev": catalog, "prod": catalog})
+                for key, value in expected.items():
+                    self.assertEqual(outputs[key], value)
+                self.assertEqual(outputs["sha_tag"], "sha-abcdef1")
+                self.assertEqual(outputs["source_run_id"], "52010197405")
+                self.assertEqual(outputs["dev_behind"], "false")
+                self.assertEqual(outputs["prod_ai_mode"], "byo-api")
+
+        def changed(base, path, value):
+            manifest = json.loads(json.dumps(base))
+            target = manifest
+            for key in path[:-1]:
+                target = target[key]
+            if value is KeyError:
+                del target[path[-1]]
+            else:
+                target[path[-1]] = value
+            return manifest
+
+        refused = (
+            ("v2 evidence differs", changed(v2, ("evidence", "sbom"), "cyclonedx")),
+            ("v2 evidence missing", changed(v2, ("evidence",), KeyError)),
+            ("v2 registries missing", changed(v2, ("registries",), KeyError)),
+            ("v2 unknown registry", changed(v2, ("registries", "gcr"), "gcr.io/example/cna")),
+            ("v2 foreign dockerhub", changed(v2, ("registries", "dockerhub"), "docker.io/other/cna")),
+            ("v2 malformed ecr", changed(v2, ("registries", "ecr"), "evil.example.com/cna")),
+            ("v2 malformed acr", changed(v2, ("registries", "acr"), "evil.example.com/cna")),
+            ("v2 without cli", changed(changed(v2, ("images", "cli"), KeyError), ("digests", "cli"), KeyError)),
+            ("v2 without migrator", changed(changed(v2, ("images", "migrator"), KeyError), ("digests", "migrator"), KeyError)),
+            ("v2 without commit", changed(v2, ("commit",), KeyError)),
+            ("v2 numeric run_id", changed(v2, ("run_id",), 52010197405)),
+            ("v2 unknown top-level key", changed(v2, ("extra",), "x")),
+            ("schema_version 3", changed(v2, ("schema_version",), 3)),
+            ("schema_version as a string", changed(v2, ("schema_version",), "2")),
+            ("schema_version 1 spelled out", changed(v1, ("schema_version",), 1)),
+            ("v1 body with v2 registries", changed(v1, ("registries",), v2["registries"])),
+            ("v1 body with v2 evidence", changed(v1, ("evidence",), v2["evidence"])),
+        )
+        for label, manifest in refused:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                self.run_compare(directory, manifest, {"dev": catalog}, expect_refusal=True)
         # AWS #207 / AZURE #164: 230 compared only the API sha tag, so an
         # environment whose catalog recorded a web or migrator from another
         # build was never reported behind.
