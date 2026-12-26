@@ -12,6 +12,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`320` hands the CLI container a confined OIDC token, not a session**
+  (#168, AWS #225). After every other check the step mints a GitHub OIDC
+  token for `api://AzureADTokenExchange` (request token on curl's stdin),
+  refuses it unless it names this repository's `dev`/`hub` environment and the
+  Actions issuer, writes it 0400 to a per-run tmpfs and mounts it read-only as
+  `AZURE_FEDERATED_TOKEN_FILE` with `AZURE_CLIENT_ID`/`AZURE_TENANT_ID`, so the
+  SDK uses WorkloadIdentityCredential. The file is deleted when the container
+  exits and a trap unmounts the tmpfs on every exit; the host Azure CLI cache
+  is never mounted.
+- **`320` publishes only an attested engagement bundle** (#167, core #351,
+  AWS #225). New `310 · Build Engagement Bundle` runs `cna bundle create`
+  from the default branch with no network and no Azure login, uploads
+  `engagement-bundle-<engagement_id>-<environment>` and attests it with
+  `actions/attest-build-provenance`. `320` replaces the `engagement_artifact`
+  input with a required `bundle_run_id`; before any Azure login it accepts only
+  a successful `310` run on the default branch, verifies the attestation
+  (`--signer-workflow`, `--source-ref refs/heads/main`,
+  `--deny-self-hosted-runners`), verifies the CLI signature and extracts with
+  `cna bundle extract --expected-sha256` (no network). The Azure login moved
+  after those checks. Needs a CLI image built from core 1a8024f or later.
+  Shared surface: the AWS sibling mirrors the workflow number, name and inputs.
+- **`320` reports the core's retention refusal as one** (#166, core #350,
+  AWS #225). A CLI exit 3 — the DD-019 90-day window from the write-once
+  first-delivery marker has closed, or the marker is missing, malformed,
+  foreign, future-dated or unreadable — now fails the step with exit 3 and
+  "Retention window closed or first-delivery backfill needed" instead of the
+  generic CLI failure; other CLI exit statuses pass through unchanged. The
+  README gains the backfill steps. Needs a CLI image built from core d7d8b6e
+  or later. No new Azure grant.
 - **Web and api carry `CNA_AI_CONFIG_EPOCH`** (#160, CORE #318, mirror
   of AWS #210). Both workload roots mint `terraform_data.ai_config_epoch`
   from the AI mode and the sorted, de-duplicated provider set and add its id

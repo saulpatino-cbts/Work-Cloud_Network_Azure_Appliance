@@ -1,5 +1,7 @@
 """Offline tests of the workflow shell bodies and their safety assertions."""
 
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -2715,6 +2717,48 @@ class PortalPublishImagePinningTests(unittest.TestCase):
         self.assertIn("sha-[0-9a-f]{7}@sha256:[0-9a-f]{64}$", self.text)
 
 
+def fake_jwt(**claims):
+    """An unsigned JWT-shaped string; 320 only reads its claims before handing it over."""
+    def part(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+    payload = {
+        "sub": "repo:o/r:environment:hub", "aud": "api://AzureADTokenExchange",
+        "iss": "https://token.actions.githubusercontent.com",
+    }
+    payload.update(claims)
+    return f"{part({'alg': 'RS256'})}.{part(payload)}.c2ln"
+
+
+#: `sudo mount`/`umount` are no-ops here; curl answers the OIDC request only
+#: with the request token on stdin and the Entra exchange audience.
+OIDC_STUBS = textwrap.dedent("""\
+    sudo() { [[ "$1" == mount || "$1" == umount ]]; }
+    curl() {
+      local header url="${@: -1}"
+      header="$(cat)"
+      printf 'curl %s\\n' "$*" >> curl-calls
+      [[ "$*" != *reqtok* && "$header" == "Authorization: bearer reqtok" &&
+         "$url" == "https://oidc.example/token?api-version=2.0&audience=api://AzureADTokenExchange" &&
+         "$FIXTURE_CURL_FAIL" != 1 ]] || return 22
+      printf '{"value":"%s"}\\n' "$FIXTURE_JWT"
+    }
+    """)
+
+
+def oidc_env(**overrides):
+    env = {
+        "AZURE_CLIENT_ID": "11111111-2222-4333-8444-555555555555",
+        "AZURE_TENANT_ID": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+        "AZURE_SUBSCRIPTION_ID": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example/token?api-version=2.0",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "reqtok",
+        "GITHUB_REPOSITORY": "o/r", "OIDC_SUBJECT_ENVIRONMENT": "hub",
+        "FIXTURE_JWT": fake_jwt(), "FIXTURE_CURL_FAIL": "0",
+    }
+    env.update(overrides)
+    return env
+
+
 @unittest.skipUnless(BASH, "bash is required to exercise the portal workflow steps")
 class PortalPublishExpiryTests(unittest.TestCase):
     def setUp(self):
@@ -2788,6 +2832,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
         docker = textwrap.dedent("""\
             docker() {
               local arg state="" ttl="" data="" record="" source_mounted=0 no_docker_log=0
+              local token="" federated=0
               while (( $# )); do
                 arg=$1; shift
                 case "$arg" in
@@ -2795,8 +2840,11 @@ class PortalPublishExpiryTests(unittest.TestCase):
                     case "$1" in
                       *:/portal-state:rw) state=${1%:/portal-state:rw} ;;
                       ./engagements:/app/engagements:ro) source_mounted=1 ;;
+                      *:/run/cna-oidc:ro) token=${1%:/run/cna-oidc:ro} ;;
+                      *) return 2 ;;
                     esac
                     shift ;;
+                  AZURE_FEDERATED_TOKEN_FILE=/run/cna-oidc/token) federated=1 ;;
                   --ttl-hours) ttl=$1; shift ;;
                   --data-dir) data=$1; shift ;;
                   --record-file) record=$1; shift ;;
@@ -2805,7 +2853,8 @@ class PortalPublishExpiryTests(unittest.TestCase):
               done
               [[ "$ttl" == 168 && "$data" == /portal-state/engagements &&
                  "$record" == /portal-state/record.json && "$source_mounted" == 1 &&
-                 "$no_docker_log" == 1 &&
+                 "$no_docker_log" == 1 && "$federated" == 1 &&
+                 "$(cat "$token/token")" == "$FIXTURE_JWT" &&
                  -f "$state/engagements/example/deliverable.txt" ]] || return 2
               printf '{}\\n' > "$state/engagements/example/access_record.json"
               [[ "$FIXTURE_RECORD" == missing ]] ||
@@ -2818,7 +2867,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
         record = '{"expires_at":"2030-01-02T03:04:05+00:00","storage_location":"not-for-summary"}'
         sas = "https://fixture.blob.core.windows.net/example/index.html?sp=r&sig=fixture%3D"
         mask = f"::add-mask::{sas.replace('%', '%25')}"
-        script = docker + self.publish_step["run"]
+        script = OIDC_STUBS + docker + self.publish_step["run"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             original = root / "engagements" / "example"
@@ -2831,7 +2880,8 @@ class PortalPublishExpiryTests(unittest.TestCase):
                 (record, "0", sas), ("missing", "0", sas), ("{}", "0", sas),
                 ('{"expires_at":"not-a-timestamp"}', "0", sas),
                 ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", sas),
-                (record, "2", sas), (record, "0", sas.replace("fixture.blob", "other.blob")),
+                (record, "2", sas), (record, "3", sas),
+                (record, "0", sas.replace("fixture.blob", "other.blob")),
                 (record, "0", sas.removesuffix("fixture%3D")),
                 (record, "0", f"{sas}&sig=duplicate"),
             ):
@@ -2841,10 +2891,12 @@ class PortalPublishExpiryTests(unittest.TestCase):
                         [BASH, "-c", script], cwd=directory,
                         env=dict(
                             os.environ, GITHUB_WORKSPACE=".", RUNNER_TEMP="temp",
+                            ENGAGEMENTS_DIR="./engagements",
                             GITHUB_STEP_SUMMARY=summary.name, ENGAGEMENT_ID="example",
                             CLOUD="azure", TTL_HOURS="168", CLI_IMAGE="fixture",
                             AZURE_STORAGE_ACCOUNT="fixture", AZURE_CONTAINER="",
                             FIXTURE_RECORD=fixture, FIXTURE_EXIT=status, FIXTURE_URL=url,
+                            **oidc_env(),
                         ),
                         capture_output=True, text=True, timeout=15,
                     )
@@ -2865,6 +2917,16 @@ class PortalPublishExpiryTests(unittest.TestCase):
                         self.assertFalse(link_file.exists())
                         if fixture != record:
                             self.assertIn("no valid expiry", result.stdout)
+                        elif status == "3":
+                            # Core DD-019 retention refusal: passed through as
+                            # exit 3 and named, not reported as a CLI fault.
+                            self.assertEqual(result.returncode, 3)
+                            self.assertIn("Retention window closed", result.stdout)
+                            self.assertNotIn("The portal CLI failed", result.stdout)
+                        elif status != "0":
+                            self.assertEqual(result.returncode, int(status))
+                            self.assertIn("The portal CLI failed", result.stdout)
+                            self.assertNotIn("Retention window closed", result.stdout)
                         elif status == "0":
                             self.assertIn("no direct link was delivered", result.stdout)
                     transcript = "\n".join(line for line in result.stdout.splitlines() if line != mask)
@@ -2878,6 +2940,249 @@ class PortalPublishExpiryTests(unittest.TestCase):
                     )
                     self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
                     self.assertEqual(list((root / "temp").iterdir()), [])
+
+
+PRODUCER_WORKFLOW = ".github/workflows/310-build-engagement-bundle.yml"
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "bash and jq are required to exercise the bundle trust steps")
+class PortalBundleTrustTests(unittest.TestCase):
+    """AZURE #167 / core #351 (contract item 6).
+
+    320 publishes only an engagement bundle produced and attested by 310 on
+    the default branch: it checks the producer run, downloads from that run
+    only, verifies the build-provenance attestation, and extracts with the
+    signed CLI -- all before any Azure login. 310 builds the bundle with no
+    network and no cloud session, from main only, and attests what it uploads.
+    """
+
+    def setUp(self):
+        self.publish = parsed_workflow("320-publish-portal.yml")
+        self.steps = self.publish["jobs"]["publish"]["steps"]
+        self.producer = parsed_workflow("310-build-engagement-bundle.yml")
+        self.producer_steps = self.producer["jobs"]["build"]["steps"]
+
+    def step(self, name, steps=None):
+        return next(step for step in (steps or self.steps) if step.get("name") == name)
+
+    def index(self, predicate):
+        return next(i for i, step in enumerate(self.steps) if predicate(step))
+
+    def test_320_takes_a_producer_run_not_a_free_artifact_name(self):
+        inputs = self.publish[True]["workflow_dispatch"]["inputs"]
+        self.assertNotIn("engagement_artifact", inputs)
+        self.assertTrue(inputs["bundle_run_id"]["required"])
+        self.assertEqual(self.publish["permissions"]["actions"], "read")
+        self.assertEqual(self.publish["permissions"]["attestations"], "read")
+        download = self.step("Download the engagement bundle")
+        self.assertEqual(download["with"]["run-id"], "${{ inputs.bundle_run_id }}")
+        self.assertEqual(download["with"]["name"], "${{ steps.bundle_run.outputs.artifact_name }}")
+        self.assertTrue((ROOT / PRODUCER_WORKFLOW).is_file())
+        for name in ("Validate the bundle producer run", "Verify the bundle attestation"):
+            self.assertEqual(self.step(name)["env"]["PRODUCER_WORKFLOW_PATH"], PRODUCER_WORKFLOW)
+
+    def test_everything_is_verified_before_the_azure_login(self):
+        order = [
+            self.index(lambda s: s.get("id") == "bundle_run"),
+            self.index(lambda s: s.get("name") == "Download the engagement bundle"),
+            self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
+            self.index(lambda s: "verify_image_signature.sh cli" in str(s.get("run", ""))),
+            self.index(lambda s: s.get("name") == "Extract the verified bundle"),
+            self.index(lambda s: s.get("id") == "azure_login"),
+            self.index(lambda s: s.get("name") == "Run cna publish"),
+        ]
+        self.assertEqual(order, sorted(order))
+        verify = self.step("Verify the bundle attestation")["run"]
+        for flag in ("--signer-workflow", "--source-ref refs/heads/main", "--deny-self-hosted-runners"):
+            self.assertIn(flag, verify)
+        extract = self.step("Extract the verified bundle")["run"]
+        self.assertIn("--network=none", extract)
+        self.assertIn('--expected-sha256 "$BUNDLE_SHA256"', extract)
+        self.assertNotIn("AZURE_", extract)
+        publish = self.step("Run cna publish")["run"]
+        self.assertIn('-v "$ENGAGEMENTS_DIR:/app/engagements:ro"', publish)
+        self.assertNotIn("GITHUB_WORKSPACE/engagements", publish)
+
+    def run_script(self, script, env, directory):
+        return subprocess.run(
+            [BASH, "-c", script], cwd=directory, env=dict(os.environ, **env),
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def test_only_a_successful_310_run_on_the_default_branch_is_accepted(self):
+        step = self.step("Validate the bundle producer run")
+        good = {
+            "repository": {"full_name": "o/r"}, "head_repository": {"full_name": "o/r"},
+            "path": PRODUCER_WORKFLOW, "event": "workflow_dispatch", "head_branch": "main",
+            "status": "completed", "conclusion": "success",
+        }
+        cases = [("good", good, "42", "acme-1", True)]
+        for key, value in (
+            ("path", ".github/workflows/320-publish-portal.yml"), ("head_branch", "feature"),
+            ("conclusion", "failure"), ("status", "in_progress"), ("event", "push"),
+            ("head_repository", {"full_name": "fork/r"}), ("repository", {"full_name": "x/y"}),
+        ):
+            cases.append((key, dict(good, **{key: value}), "42", "acme-1", False))
+        cases += [("run-id", good, "42;x", "acme-1", False), ("eid", good, "42", "../acme", False)]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            fixture = Path(directory) / "run.json"
+            for label, run, run_id, eid, accepted in cases:
+                with self.subTest(label=label):
+                    output.write_text("", encoding="utf-8")
+                    fixture.write_text(json.dumps(run), encoding="utf-8")
+                    stub = 'gh() { [[ "$1 $2" == "api repos/o/r/actions/runs/42" ]] || return 1; cat run.json; }\n'
+                    result = self.run_script(stub + step["run"], {
+                        "GITHUB_OUTPUT": output.name, "GITHUB_REPOSITORY": "o/r",
+                        "BUNDLE_RUN_ID": run_id, "ENGAGEMENT_ID": eid, "ENVIRONMENT": "dev",
+                        "DEFAULT_BRANCH": "main", "PRODUCER_WORKFLOW_PATH": PRODUCER_WORKFLOW,
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"),
+                        "artifact_name=engagement-bundle-acme-1-dev\n" if accepted else "",
+                    )
+
+    def test_an_unattested_or_padded_download_is_refused(self):
+        step = self.step("Verify the bundle attestation")
+        name = "engagement-bundle-acme-1-dev"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            download = root / "temp" / "cna-bundle-download"
+            env_file = root / "env"
+            for label, extra, attested, accepted in (
+                ("good", None, True, True), ("unattested", None, False, False),
+                ("extra file", "other.txt", True, False),
+            ):
+                with self.subTest(label=label):
+                    shutil.rmtree(root / "temp", ignore_errors=True)
+                    download.mkdir(parents=True)
+                    (download / f"{name}.tar.gz").write_bytes(b"bundle")
+                    if extra:
+                        (download / extra).write_text("x", encoding="utf-8")
+                    env_file.write_text("", encoding="utf-8")
+                    stub = (
+                        'gh() { [[ "$1 $2" == "attestation verify" && "$*" == *"--signer-workflow o/r/'
+                        + PRODUCER_WORKFLOW + '"* ]] && [[ "$FIXTURE_ATTESTED" == 1 ]]; }\n'
+                    )
+                    result = self.run_script(stub + step["run"], {
+                        "RUNNER_TEMP": "temp", "GITHUB_ENV": env_file.name, "GITHUB_REPOSITORY": "o/r",
+                        "ARTIFACT_NAME": name, "PRODUCER_WORKFLOW_PATH": PRODUCER_WORKFLOW,
+                        "FIXTURE_ATTESTED": "1" if attested else "0",
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    written = env_file.read_text(encoding="utf-8")
+                    if accepted:
+                        self.assertIn(f"BUNDLE_SHA256={hashlib.sha256(b'bundle').hexdigest()}\n", written)
+                    else:
+                        self.assertEqual(written, "")
+
+    def test_310_builds_from_main_offline_and_attests_what_it_uploads(self):
+        self.assertEqual(self.producer["name"], "310 · Build Engagement Bundle")
+        self.assertEqual(self.producer["permissions"]["attestations"], "write")
+        self.assertEqual(self.producer["permissions"]["id-token"], "write")
+        uses = [str(step.get("uses", "")) for step in self.producer_steps]
+        self.assertFalse(any(u.startswith("azure/login") for u in uses), "310 must never hold a cloud session")
+        attest = next(s for s in self.producer_steps if str(s.get("uses", "")).startswith("actions/attest-build-provenance@"))
+        upload = next(s for s in self.producer_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertEqual(attest["with"]["subject-path"], "${{ steps.bundle.outputs.archive }}")
+        self.assertEqual(upload["with"]["path"], "${{ steps.bundle.outputs.archive }}")
+        self.assertEqual(upload["with"]["name"], "${{ steps.inputs.outputs.artifact_name }}")
+        self.assertLess(self.producer_steps.index(attest), self.producer_steps.index(upload))
+        create = self.step("Create the bundle", self.producer_steps)["run"]
+        self.assertIn("--network=none", create)
+        self.assertIn("SOURCE_DATE_EPOCH", create)
+        self.assertNotIn("AZURE_", create)
+        validate = self.step("Validate producer inputs", self.producer_steps)
+        image = "docker.io/ns/cna:sha-0123456@sha256:" + "0" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            for ref, accepted in (("refs/heads/main", True), ("refs/heads/feature", False)):
+                with self.subTest(ref=ref):
+                    output.write_text("", encoding="utf-8")
+                    result = self.run_script(validate["run"], {
+                        "GITHUB_OUTPUT": output.name, "GITHUB_REF": ref, "DEFAULT_BRANCH": "main",
+                        "ENGAGEMENT_ID": "acme-1", "ENVIRONMENT": "prod", "CLI_IMAGE": image,
+                        "DOCKERHUB_NAMESPACE": "ns", "IMAGE_REPOSITORY": "cna",
+                        "SOURCE_RUN_ID": "7", "SOURCE_ARTIFACT": "engagement-source",
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"),
+                        "artifact_name=engagement-bundle-acme-1-prod\n" if accepted else "",
+                    )
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "bash and jq are required to exercise the OIDC handoff")
+class PortalOidcHandoffTests(unittest.TestCase):
+    """AZURE #168: the CLI container gets the Azure identity only as a GitHub
+    OIDC token file on a per-run tmpfs, after every check, bound to this
+    repository's environment, and the file never outlives the step."""
+
+    def setUp(self):
+        steps = parsed_workflow("320-publish-portal.yml")["jobs"]["publish"]["steps"]
+        self.step = next(step for step in steps if step.get("name") == "Run cna publish")
+
+    def test_the_step_never_passes_the_token_or_the_cli_cache_to_the_container(self):
+        run = self.step["run"]
+        self.assertEqual(
+            self.step["env"]["OIDC_SUBJECT_ENVIRONMENT"],
+            "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}",
+        )
+        self.assertIn('-v "$token_dir:/run/cna-oidc:ro"', run)
+        self.assertIn("-e AZURE_FEDERATED_TOKEN_FILE=/run/cna-oidc/token", run)
+        self.assertIn("-H @-", run)
+        self.assertIn("trap cleanup EXIT", run)
+        for forbidden in (".azure", "AZURE_FEDERATED_TOKEN=", "--network=host"):
+            self.assertNotIn(forbidden, run)
+
+    def run_step(self, **overrides):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        root = Path(directory)
+        (root / "engagements" / "example").mkdir(parents=True)
+        (root / "temp").mkdir()
+        docker = 'docker() { printf "docker\\n" >> docker-calls; return 0; }\n'
+        result = subprocess.run(
+            [BASH, "-c", OIDC_STUBS + docker + self.step["run"]], cwd=directory,
+            env=dict(
+                os.environ, RUNNER_TEMP="temp", ENGAGEMENTS_DIR="./engagements",
+                GITHUB_STEP_SUMMARY="summary", ENGAGEMENT_ID="example", CLOUD="azure",
+                TTL_HOURS="1", CLI_IMAGE="fixture", AZURE_STORAGE_ACCOUNT="fixture",
+                AZURE_CONTAINER="", **oidc_env(**overrides),
+            ),
+            capture_output=True, text=True, timeout=15,
+        )
+        return result, root
+
+    def test_refusals_happen_before_minting_and_leave_nothing_behind(self):
+        for label, overrides, minted in (
+            ("bad client id", {"AZURE_CLIENT_ID": "not-a-guid"}, False),
+            ("no oidc endpoint", {"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, False),
+            ("mint fails", {"FIXTURE_CURL_FAIL": "1"}, True),
+            ("other environment", {"FIXTURE_JWT": fake_jwt(sub="repo:o/r:environment:dev")}, True),
+            ("other repository", {"FIXTURE_JWT": fake_jwt(sub="repo:x/r:environment:hub")}, True),
+            ("other audience", {"FIXTURE_JWT": fake_jwt(aud="sts.amazonaws.com")}, True),
+            ("other issuer", {"FIXTURE_JWT": fake_jwt(iss="https://evil.example")}, True),
+            ("not a jwt", {"FIXTURE_JWT": "opaque"}, True),
+        ):
+            with self.subTest(label=label):
+                result, root = self.run_step(**overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+                self.assertEqual((root / "curl-calls").exists(), minted)
+                self.assertFalse((root / "docker-calls").exists(), "nothing may reach the container")
+                self.assertEqual(list((root / "temp").iterdir()), [], "the token tmpfs must be removed")
+                self.assertNotIn(oidc_env()["FIXTURE_JWT"].split(".")[1], result.stdout + result.stderr)
+
+    def test_the_bound_token_reaches_the_container_and_is_removed_after(self):
+        result, root = self.run_step()
+        # The docker stub writes no record, so the step stops at the expiry
+        # check -- after the container ran and the token file was removed.
+        self.assertIn("no valid expiry", result.stdout)
+        self.assertTrue((root / "docker-calls").exists())
+        self.assertEqual(list((root / "temp").iterdir()), [])
+        self.assertNotIn("reqtok", (root / "curl-calls").read_text(encoding="utf-8"))
 
 
 class CosignPinInventoryTests(unittest.TestCase):
