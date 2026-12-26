@@ -647,6 +647,110 @@ class RepositoryTests(unittest.TestCase):
             "the verification date cannot be in the future",
         )
 
+    def test_optional_frontdoor_dns_zone_is_inert_when_unset(self):
+        variables = read(SECURITY_DIR / "variables.tf")
+        main = read(SECURITY_MAIN)
+        variable = re.search(
+            r'variable\s+"frontdoor_custom_domain_dns_zone_id"\s*\{(.*?)\n\}',
+            variables,
+            re.S,
+        )
+        self.assertIsNotNone(variable)
+        self.assertRegex(variable.group(1), r"\bdefault\s*=\s*null\b")
+        self.assertIn("frontdoor_custom_domain_host_name", variable.group(1))
+        self.assertIn("frontdoor_certificate_type", variable.group(1))
+        self.assertIn("workload resource group", variable.group(1))
+        self.assertIn("import it to", variable.group(1))
+        self.assertIn("frontdoor_custom_domain_dns_txt_additional_values", variable.group(1))
+        self.assertRegex(
+            variable.group(1),
+            r"(?s)validation\s*\{.*?Microsoft\\\\\.Network/dnszones",
+        )
+        self.assertRegex(
+            variable.group(1),
+            r"(?s)validation\s*\{.*?frontdoor_custom_domain_host_name.*?!=\s*\"\"",
+        )
+        self.assertRegex(
+            variable.group(1),
+            r"(?s)validation\s*\{.*?frontdoor_certificate_type\s*==\s*\"ManagedCertificate\"",
+        )
+        self.assertIn("frontdoor_custom_domain_dns_txt_ttl to its current TTL", variable.group(1))
+        ttl_variable = re.search(
+            r'variable\s+"frontdoor_custom_domain_dns_txt_ttl"\s*\{(.*?)\n\}',
+            variables,
+            re.S,
+        )
+        self.assertIsNotNone(ttl_variable)
+        self.assertRegex(ttl_variable.group(1), r"\bdefault\s*=\s*3600\b")
+        self.assertRegex(
+            ttl_variable.group(1),
+            r"(?s)validation\s*\{.*?frontdoor_custom_domain_dns_txt_ttl\s*>\s*0"
+            r".*?floor\(var\.frontdoor_custom_domain_dns_txt_ttl\)",
+        )
+        self.assertIn("azurerm_dns_txt_record", main)
+        self.assertRegex(
+            main,
+            r'data\s+"azurerm_client_config"\s+"dns_validation"\s*\{\s*'
+            r'count\s*=\s*local\.use_custom_domain_dns_zone',
+        )
+        self.assertRegex(
+            main,
+            r'resource\s+"azurerm_dns_txt_record"\s+"frontdoor_validation"\s*\{'
+            r'\s*count\s*=\s*local\.use_custom_domain_dns_zone',
+        )
+        self.assertRegex(
+            main,
+            r'use_custom_domain_dns_zone\s*=\s*local\.use_custom_domain\s*&&\s*'
+            r'var\.frontdoor_custom_domain_dns_zone_id\s*!=\s*null',
+        )
+        self.assertRegex(
+            main,
+            r'dns_zone_id\s*=\s*local\.use_custom_domain_dns_zone\s*\?\s*'
+            r'var\.frontdoor_custom_domain_dns_zone_id\s*:\s*null',
+        )
+        self.assertRegex(
+            main,
+            r'custom_domain_in_dns_zone\s*=\s*local\.use_custom_domain_dns_zone\s*&&\s*'
+            r'\(local\.custom_domain_host\s*==\s*local\.dns_zone_name\s*\|\|\s*'
+            r'endswith\(local\.custom_domain_host,\s*"\.\$\{local\.dns_zone_name\}"\)\)',
+        )
+
+    def test_frontdoor_dns_zone_writes_only_the_zone_relative_validation_txt(self):
+        main = read(SECURITY_MAIN)
+        validation = re.search(
+            r'resource\s+"azurerm_dns_txt_record"\s+"frontdoor_validation"\s*\{(.*?)\n\}',
+            main,
+            re.S,
+        )
+        self.assertIsNotNone(validation)
+        body = validation.group(1)
+        self.assertRegex(body, r"\bname\s*=\s*local\.dns_validation_record_name")
+        self.assertRegex(body, r"\bzone_name\s*=\s*local\.dns_zone_name")
+        self.assertRegex(body, r"\bttl\s*=\s*var\.frontdoor_custom_domain_dns_txt_ttl")
+        self.assertRegex(
+            body,
+            r"(?s)record\s*\{\s*value\s*=\s*"
+            r"azurerm_cdn_frontdoor_custom_domain\.platform\[0\]\.validation_token\s*\}"
+            r".*?dynamic\s+\"record\"\s*\{\s*for_each\s*=\s*"
+            r"var\.frontdoor_custom_domain_dns_txt_additional_values",
+        )
+        self.assertEqual(len(re.findall(r"\bprecondition\s*\{", body)), 3)
+        self.assertRegex(
+            body,
+            r"(?s)condition\s*=\s*local\.custom_domain_in_dns_zone.*?"
+            r"condition\s*=\s*lower\(local\.dns_zone_resource_group\)\s*==\s*"
+            r"lower\(var\.resource_group_name\).*?"
+            r"condition\s*=\s*local\.dns_zone_subscription_id\s*==\s*"
+            r"lower\(data\.azurerm_client_config\.dns_validation\[0\]\.subscription_id\)",
+        )
+        self.assertRegex(main, r'dns_validation_record_name\s*=\s*.*"_dnsauth')
+        # Traffic routing stays with the customer; this feature must not add
+        # or replace a CNAME/A record in the customer's zone.
+        self.assertNotRegex(
+            main,
+            r'resource\s+"azurerm_dns_(?:cname|a|aaaa)_record"\s+"frontdoor',
+        )
+
 
 # -- Negative self-tests: each one is a defect this guard must catch ----------
 class GuardCatchesTheDefectTests(unittest.TestCase):

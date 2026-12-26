@@ -12,40 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Steady-state purge rights on the shared Terraform state are removed by
-  the Shared Key cutover
-  ([#157](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/157)).**
-  Builds on #41. The environment deploy identity's state roles are now
-  explicit allow-lists: `CNA Terraform State Operator` (account read,
-  `listKeys`, account write for the Shared Key cutover),
-  `CNA Terraform State Operator (Entra ID)` (read only, assigned once Shared
-  Key is disabled) and, on the container, `CNA Terraform State Data Operator`
-  (blob read, write, delete) in place of Storage Blob Data Contributor. Role
-  definitions are subscription-scoped; the installer reuses a base role name
-  only when its assignable scope is exactly the selected subscription and
-  otherwise uses a lowercase subscription-ID suffix. Cleanup checks the base
-  and selected-subscription names but removes only this identity's assignments
-  at exact state-account/container scopes. None
-  can delete the account or container, change versioning or soft-delete,
-  write a lifecycle policy, or delete blob versions. The bootstrap reads
-  `allowSharedKeyAccess` to pick the account role, assigns before it removes,
-  confirms every removal and refuses drifted definitions. It now sets
-  versioning and soft-delete itself (`-TfstateSoftDeleteRetentionDays`,
-  default 30, only ever raised); `000` verifies them without writing,
-  recognises the data role by role-definition ID, never assigns the built-in
-  data role, and skips the account write when Shared Key is already off.
-  Re-run the bootstrap per environment, and again after the Shared Key
-  cutover. Until both, the Shared Key role's `listKeys` (the key can switch
-  blob soft-delete off through the data plane and delete versions) and
-  account write remain; `000` checks both role-name forms before cutover and
-  warns after cutover if the Shared Key role or Storage Account Contributor
-  remains. Failed role-definition lookup is an incomplete check, not a clean
-  result. A #41 wildcard definition is narrowed in place when its assignable
-  scope is exactly the selected subscription.
-  `000`'s protection check now fails on an unreadable account instead of
-  reporting it unprotected. A missing container that the environment identity
-  cannot create now reports that a state-backend owner must provision it before
-  rerunning `000`. Azure-only.
+- **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
+  `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
+  an invalid value stops the workflow before Azure login or publication.
+  The signed Core CLI's URL-free access record supplies the notice and job
+  summary; the appliance UI's 30-day portal link is a separate flow.
+  The bearer URL is masked, excluded from logs and the job summary, and
+  delivered in a one-day artifact restricted to a private repository.
 - **Existing configured backends are validated before reuse.** The installer
   now rejects incomplete repository or environment backend settings, confirms
   the selected subscription contains the configured storage account and
