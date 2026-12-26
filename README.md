@@ -397,7 +397,13 @@ The `230` updater's `detect` job also has no environment. Set `CORE_OWNER`, `COR
 `IMAGE_SIGNING_IDENTITY` and `DOCKERHUB_NAMESPACE` as repository variables, separately from
 the target environment's deployment configuration. Scheduled/manual manifest polling needs
 `GH_APP_ID` and `GH_APP_PRIVATE_KEY` at repository scope with read access to that upstream
-repository. Dispatch skips polling but still needs those repository variables.
+repository. Dispatch skips polling but still needs those repository variables. On installer
+reruns, a complete existing `GH_APP_ID` / `GH_APP_PRIVATE_KEY` pair is preserved unchanged so
+the app's existing core-repository installation is not replaced; the installer does not read
+secret values and cannot verify that installation or its permissions. If only one secret exists,
+the installer stops before making changes; restore the matching credential before rerunning.
+For a new installation, install the app on both the appliance and configured core repository
+with only the permissions each needs.
 
 | Input | Client value / provisioning rule |
 |---|---|
@@ -425,7 +431,9 @@ credential validity or cryptographic randomness. Local checks use synthetic data
 **Install and deploy order.** After administrators provision approved configuration, run `000`
 once for the selected environment with its explicit location, code, state RG, globally unique
 state account and container. This creates/imports the workload RG and initializes the backend;
-review its effects before approval. Secure the state account as secret-bearing storage: restrict
+the environment identity cannot create a missing state container, so a state-backend owner must
+provision it first if `000` reports the explicit `containers/write` permission error. Review its
+effects before approval. Secure the state account as secret-bearing storage: restrict
 blob readers/writers, enable the client's version/backup/recovery controls, keep dev/prod state
 and access separate, and record a tested recovery process. Do not download state into tickets.
 Run `100` and resolve failures, then `300` local/CI gates before release. Supply all three verified
@@ -609,39 +617,85 @@ operator process rather than purging, changing state, or broadening identities t
 
 ### Terraform state backend
 
-`000` enables **blob versioning** on the state account and creates the state container through the
-control plane (no account key is read). It then checks that the identity it runs as already holds
-an **effective** Storage Blob Data Contributor grant covering the container (at container, account,
-resource group or subscription scope) and, if so, changes nothing; only when none covers it does it
-try to create one **on the container**
-(`…/storageAccounts/<account>/blobServices/default/containers/<container>`), and it fails the run if
-that is not permitted. `000` runs under `environment:` (dev, or `hub` for prod), so it signs in as
-that environment's `AZURE_CLIENT_ID`, which usually cannot assign roles.
-`scripts/Initialize-CnaGitHubSecrets.ps1` grants the container-scoped role to the CI identity and
-the environment deploy identity. Account-scope Storage Blob Data Contributor grants made by earlier
-versions are **left in place**; removing them is a later operator step, once nothing depends on them.
+`000` checks **blob versioning** and blob and container soft-delete on the state account and
+checks the state container through the control plane (no account key is read). If it is missing,
+`000` attempts control-plane creation; the environment identity deliberately lacks
+`containers/write`, so a denied create stops with instructions for a state-backend owner to
+provision the container before rerunning. It then checks
+that the identity it runs as already holds an **effective** state data role covering the container
+(at container, account, resource group or subscription scope), matched by role-definition ID:
+**CNA Terraform State Data Operator**, or the built-in Storage Blob Data Contributor, which it still
+accepts with a warning so an existing environment keeps working. If one covers it, nothing changes;
+only when none does is **CNA Terraform State Data Operator** (never the built-in role) assigned
+**on the container** (`…/storageAccounts/<account>/blobServices/default/containers/<container>`),
+and the run fails if that is not permitted. If both supported definitions exist and neither
+covers the container, `000` asks the operator to rerun the installer instead of choosing one.
+`000` runs under `environment:` (dev, or `hub` for
+prod), so it signs in as that environment's `AZURE_CLIENT_ID`, which usually cannot assign roles.
+`scripts/Initialize-CnaGitHubSecrets.ps1` grants the container-scoped data role to the environment
+deploy identity (the repository-level CI identity keeps Storage Blob Data Contributor on the
+container; it also holds subscription Contributor, so narrowing its data role alone would change
+nothing).
 
-**State-account role (#41).** On the state account itself the deploy identity holds the custom
-role **CNA Terraform State Operator \<subscription-id\>** (or the existing unsuffixed role in a
-subscription where it was already installed): the built-in Storage Account Contributor (which includes
-`listKeys`, for Shared Key mode, and the blob-service settings `000` writes) **minus**
-`Microsoft.Storage/storageAccounts/delete` and `…/blobServices/containers/delete`. On a legacy
-shared backend, the built-in role let either environment's identity delete the
-whole state account. Re-running the bootstrap creates the custom role, assigns it, removes the
-deploy identity's earlier Storage Account Contributor assignment on the account, and fails if it
-cannot confirm that removal. Consequently
-`330` with `destroy_tfstate_backend: true` **fails at the delete** under the steady-state
-identity. Deleting a backend is a deliberate operator action: grant that environment's identity a
-role that permits `storageAccounts/delete` and `resourceGroups/delete` on the state resource
-group for that run only, run `330`, then remove the grant. Never grant it permanently.
+**No steady-state purge rights (#41, #157).** Dev and prod normally share the state account, so
+whatever one environment's deploy identity holds there, it holds over the other environment's state
+too. The bootstrap gives that identity only explicit allow-list custom roles, never a wildcard:
+each definition is scoped to the selected subscription. It reuses an unsuffixed legacy role name
+only when that definition is assignable to exactly the selected subscription; otherwise it uses
+the role name suffixed with that subscription's lowercase ID. Cleanup considers the unsuffixed
+and selected-subscription names, but removes assignments only for this environment's principal
+at the exact state-account or container scope.
 
-**What #41 does not yet remove.** Account deletion is blocked; a purge of the state is not. The
-container's Storage Blob Data Contributor itself carries `…/blobServices/containers/delete`, so
-the container stays deletable; `blobServices/write` can shorten soft-delete first; and while Shared
-Key is enabled, `listKeys` gives full data-plane delete, blob versions included. Closing that path
-needs a narrowed state-data role (which `000`'s grant check must recognise) and the Shared Key
-cutover below; it is tracked in #157.
+| Scope | Role | Holds |
+|---|---|---|
+| State account, while Shared Key is enabled | **CNA Terraform State Operator** (or `CNA Terraform State Operator <lowercase-subscription-id>`) | account and blob-service read, `listKeys` (the backend's Shared Key mode), `storageAccounts/write` (the `000` Shared Key cutover) |
+| State account, once `allowSharedKeyAccess` is `false` | **CNA Terraform State Operator (Entra ID)** (or the same name suffixed with the lowercase subscription ID) | read only: no `listKeys`, no account write, so Shared Key cannot be turned back on by it |
+| State container | **CNA Terraform State Data Operator** (or the same name suffixed with the lowercase subscription ID) | container read; blob read, write and delete |
 
+None holds a delete on the account or the container, `blobServices/write` (which could switch
+versioning and soft-delete off before a delete), `managementPolicies/*` (a lifecycle rule that
+deletes every version), `localUsers/*`, `regenerateKey`, or the data actions
+`blobs/deleteBlobVersion/action` and `permanentDelete`. Blob delete is kept because `330` clears
+state blobs and the Entra probe removes its probe blob; with versioning on, a deleted blob becomes
+a previous version, and deleting a previous version needs `deleteBlobVersion`
+([Microsoft Learn, blob versioning](https://learn.microsoft.com/azure/storage/blobs/versioning-overview),
+checked 2026-12-22).
+
+**What stays open until the cutover and step 5 (owner residual, #157).** While Shared Key is
+enabled, Shared Key mode needs `listKeys`, and the account key is full data-plane access: Set Blob
+Service Properties through the data plane can switch blob soft-delete off, after which the key can
+delete the current blobs and every version
+([Set Blob Service Properties](https://learn.microsoft.com/rest/api/storageservices/set-blob-service-properties),
+checked 2026-12-22). Versioning and container soft-delete are control-plane settings the key cannot
+change, but a key holder can still remove the state for good. The Shared Key role also keeps
+`storageAccounts/write`, which can change the account's network rules or customer-managed-key
+settings (locking state out or making it unreadable). So **no purge path is closed until Shared Key
+is disabled (step 4) and the bootstrap has been re-run (step 5)**. After step 5 the environment
+identities hold no `listKeys`, no account write and no version delete. A `000` run checks both the
+unsuffixed and selected-subscription Shared Key role names; the cutover job repeats the check after
+disabling Shared Key and warns if that role or Storage Account Contributor remains. A failed
+role-definition lookup is reported as an incomplete check, not as proof that no grant remains.
+Out of scope here: the repository-level CI identity (subscription Contributor, see
+above) and any human or group holding Owner or Storage Blob Data Owner.
+
+**Upgrading from #41.** An environment bootstrapped by #41 has a wildcard `CNA Terraform State
+Operator` (`storageAccounts/*` minus two deletes). The bootstrap recognises that exact definition
+and narrows it in place to the allow-list above (`az role definition update`), so its existing
+assignments shrink with it. Any other difference is still refused.
+
+Re-running the bootstrap reads `allowSharedKeyAccess` (and stops if it cannot), defines the roles,
+or **refuses** an existing definition that differs from the source, assigns the two roles, and only
+then removes the identity's earlier Storage Account Contributor (account), Storage Blob Data
+Contributor (account and container), and legacy or alternate base/qualified state-role assignments
+at the exact target scopes, listing again and failing if any is still there. A failed assignment
+removes nothing. Delete-capable built-in roles that still
+cover the container from a broader scope or through a group are reported as warnings for an
+operator to remove; the bootstrap did not grant them and does not remove them. Re-run it for each
+environment **after** the Shared Key cutover, so the Shared Key role is swapped for the read-only
+one. Consequently `330` with `destroy_tfstate_backend: true` **fails at the delete** under the
+steady-state identity. Deleting a backend is a deliberate operator action: grant that environment's
+identity a role that permits `storageAccounts/delete` and `resourceGroups/delete` on the state
+resource group for that run only, run `330`, then remove the grant. Never grant it permanently.
 `TFSTATE_USE_AZUREAD_AUTH` may be set per environment (the dev environment, and `hub` for prod) or
 at repository level; an environment value overrides the repository value for jobs that run under
 that environment.
@@ -690,10 +744,10 @@ is left enabled. Before each Azure login, the peer proof (when it shares the acc
 check their own environment's subscription secret against the distinct dev/prod subscription
 registry. Before step 4, set the variable to `true` at repository level (or in **every**
 environment that shares the account, `hub` included), and confirm every sharing environment's
-identity holds the grant — `Initialize-CnaGitHubSecrets.ps1` grants only the environment named by
+identity holds the data role — `Initialize-CnaGitHubSecrets.ps1` grants only the environment named by
 its `-Environment`, so step 0 is one run per environment. The grant check counts only direct (not
-group-held) Storage Blob Data Contributor assignments; a group-held or Storage Blob Data Owner
-grant makes `000` try to create one and stop safely.
+group-held) assignments of the two data roles above; a group-held or Storage Blob Data Owner grant
+makes `000` try to assign CNA Terraform State Data Operator and stop safely.
 
 **In-flight runs.** Every workflow serialises only on its own environment
 (`azure-environment-<env>`), so a run in the other environment can already hold state initialised
@@ -736,11 +790,12 @@ Moving `terraform init` off the account key and then disabling Shared Key goes i
 
 0. Re-run `scripts/Initialize-CnaGitHubSecrets.ps1` (or grant the role manually) so that every
    identity that runs `terraform init` against this state — the repository-level and each
-   environment's `AZURE_CLIENT_ID`, including `hub` for prod — holds Storage Blob Data Contributor
-   on the container. Without it, `000` stops at its grant step.
-1. Run `000` for the environment (grant check, versioning).
-2. Confirm every identity that runs `terraform init` against this state holds Storage Blob Data
-   Contributor covering the container.
+   environment's `AZURE_CLIENT_ID`, including `hub` for prod — holds a state data role on the
+   container (CNA Terraform State Data Operator for the environment identities). Without it, `000`
+   stops at its grant step.
+1. Run `000` for the environment (grant check, versioning and soft-delete check).
+2. Confirm every identity that runs `terraform init` against this state holds a state data role
+   covering the container.
 3. Set `TFSTATE_USE_AZUREAD_AUTH=true` (repository level, or every environment sharing the
    account) and run a dev `210` or `350` **and** a prod `360` to prove Entra ID access for each
    identity.
@@ -755,20 +810,28 @@ Moving `terraform init` off the account key and then disabling Shared Key goes i
    `allowSharedKeyAccess=false`, re-reads it and re-runs the round trip. Any failure before the
    change leaves Shared Key enabled; a failure after it names the rollback.
 
-Rollback: `az storage account update --name <account> --resource-group <rg> --allow-shared-key-access true`,
-then set `TFSTATE_USE_AZUREAD_AUTH=false`.
+5. Re-run `scripts/Initialize-CnaGitHubSecrets.ps1` for **each** environment sharing the account.
+   It now reads `allowSharedKeyAccess=false`, assigns the subscription-scoped Entra ID state role
+   and removes the Shared Key state-role variant, so `listKeys` and account write leave the steady
+   state.
+
+Rollback: `az storage account update --name <account> --resource-group <rg> --allow-shared-key-access true`
+(an operator action: after step 5 the deploy identities cannot do it), set
+`TFSTATE_USE_AZUREAD_AUTH=false`, then re-run the bootstrap for each environment so the Shared Key
+role (with `listKeys`) is assigned again before the next `terraform init`.
 
 **Retention.** Terraform state can contain **plaintext secrets**. Versioning keeps every superseded
 version of each state file **indefinitely**, including versions that hold pre-rotation secrets, and
-every one of them stays readable by any identity holding Storage Blob Data Contributor on the
-container — including through the account-scope grants that are retained. After this change,
+every one of them stays readable by any identity holding blob read on the container. After this change,
 `330`'s "Clear Terraform state blobs" removes only the current blob; its prior versions survive.
 Each `000` Entra probe run also leaves non-current `cna-entra-probe-*` versions (random bytes, no
-state). `000` also enables blob **and** container soft-delete for
-`TFSTATE_SOFT_DELETE_RETENTION_DAYS` days (repository variable, default `30`, 1-365) and fails if the
-read-back differs, so a deleted state blob or container can be undeleted inside that window (#35).
-Existing backends get this only when `000` is re-run for them (or the same settings are applied by
-an authorized operator); check the `000` run summary for the retention it reads back.
+state). Blob **and** container soft-delete keep a deleted state blob or container recoverable for
+at least `TFSTATE_SOFT_DELETE_RETENTION_DAYS` days (repository variable, default `30`, 1-365) (#35).
+The bootstrap sets them (`-TfstateSoftDeleteRetentionDays`, default `30`) and only ever raises an
+existing retention. `000` verifies them and writes nothing when they hold. If retention is below
+the variable it tries to raise it, which the steady-state identities are not permitted to do (#157),
+and fails naming the operator command. Shortening retention is an operator decision, never a side
+effect of a workflow; check the `000` run summary for the retention it reads back.
 Soft-deleted blobs hold the same plaintext secrets as live ones for that period. No lifecycle
 management policy or version expiry is configured; a version cleanup remains an operator choice.
 

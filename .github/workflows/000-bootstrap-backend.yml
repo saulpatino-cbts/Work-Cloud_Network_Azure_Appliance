@@ -6,11 +6,12 @@ name: "000 · Bootstrap Backend"
 # workload RG into the selected environment state. The setup script writes the
 # TFSTATE_* GitHub Variables ahead of time; this workflow confirms them.
 #
-# State backend hardening (Azure only): enables blob versioning and blob and
-# container soft-delete (TFSTATE_SOFT_DELETE_RETENTION_DAYS, default 30) on the
-# state account (no lifecycle policy, no version expiry),
+# State backend hardening (Azure only): verifies blob versioning and blob and
+# container soft-delete (at least TFSTATE_SOFT_DELETE_RETENTION_DAYS, default
+# 30) on the state account (no lifecycle policy, no version expiry; the
+# operator script sets them, and this run only raises them, #157),
 # creates the container through the control plane (no account key is read),
-# and grants the running identity Storage Blob Data Contributor on the state
+# and checks that the running identity holds a state data role on the state
 # CONTAINER. With `disable_shared_key` it then proves Entra ID access for this
 # environment's identity AND the peer environment's identity (dev and prod
 # normally share the account, and Shared Key is account-wide), refuses while
@@ -335,48 +336,84 @@ jobs:
         # bad apply or a corrupted write can be recovered from. Blob and
         # container soft-delete (#35, owner decision 2026-12-21) also make an
         # accidental delete of a state blob or the container recoverable for
-        # TFSTATE_SOFT_DELETE_RETENTION_DAYS (repository variable, default 30,
-        # Azure allows 1-365). Deliberately NOT configured: a lifecycle
-        # management policy or version expiry; versions are kept until an
-        # operator decides otherwise.
+        # at least TFSTATE_SOFT_DELETE_RETENTION_DAYS (repository variable,
+        # default 30, Azure allows 1-365). Deliberately NOT configured: a
+        # lifecycle management policy or version expiry; versions are kept
+        # until an operator decides otherwise.
+        #
+        # #157: the steady-state identity this job runs as holds no
+        # blobServices/write (it could otherwise switch the protection off
+        # before a delete). scripts/Initialize-CnaGitHubSecrets.ps1, run by an
+        # operator, sets the protection; this step VERIFIES it and writes
+        # nothing when it already holds. It only ever raises retention, never
+        # shortens it, and fails with the operator command when it cannot.
         env:
           TFSTATE_SOFT_DELETE_RETENTION_DAYS: ${{ vars.TFSTATE_SOFT_DELETE_RETENTION_DAYS || '30' }}
         run: |
+          # GitHub runs this with `bash -e` and no pipefail; without it a failed
+          # `az ... show` below would be hidden by `tr` and read as "unprotected".
+          set -o pipefail
           if ! [[ "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" =~ ^[1-9][0-9]{0,2}$ ]] \
             || (( 10#$TFSTATE_SOFT_DELETE_RETENTION_DAYS > 365 )); then
             echo "::error::TFSTATE_SOFT_DELETE_RETENTION_DAYS must be an integer from 1 to 365; got '$TFSTATE_SOFT_DELETE_RETENTION_DAYS'."
             exit 1
           fi
-          az storage account blob-service-properties update \
+          WANT="$TFSTATE_SOFT_DELETE_RETENTION_DAYS"
+          read_protection() {
+            local props
+            props="$(az storage account blob-service-properties show \
+              --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
+              --resource-group "$TFSTATE_RG" \
+              --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+              --query "[isVersioningEnabled, deleteRetentionPolicy.enabled, deleteRetentionPolicy.days, containerDeleteRetentionPolicy.enabled, containerDeleteRetentionPolicy.days]" \
+              --output tsv | tr '\t' '\n')" || return 1
+            VERSIONING="$(sed -n 1p <<< "$props")"
+            BLOB_DAYS="$(sed -n 3p <<< "$props")"
+            CONTAINER_DAYS="$(sed -n 5p <<< "$props")"
+            [[ "$(sed -n 2p <<< "$props")" == "true" && "$BLOB_DAYS" =~ ^[0-9]+$ ]] || BLOB_DAYS=0
+            [[ "$(sed -n 4p <<< "$props")" == "true" && "$CONTAINER_DAYS" =~ ^[0-9]+$ ]] || CONTAINER_DAYS=0
+          }
+          protected() {
+            [[ "$VERSIONING" == "true" ]] && (( BLOB_DAYS >= WANT && CONTAINER_DAYS >= WANT ))
+          }
+          if ! read_protection; then
+            echo "::error::Could not read the blob-service properties of '${TFSTATE_STORAGE_ACCOUNT}'."
+            exit 1
+          fi
+          if protected; then
+            echo "Blob versioning is on and blob/container soft-delete keep ${BLOB_DAYS}/${CONTAINER_DAYS} day(s) (at least ${WANT}) on '${TFSTATE_STORAGE_ACCOUNT}'; nothing changed."
+            exit 0
+          fi
+          TARGET_BLOB=$(( BLOB_DAYS > WANT ? BLOB_DAYS : WANT ))
+          TARGET_CONTAINER=$(( CONTAINER_DAYS > WANT ? CONTAINER_DAYS : WANT ))
+          echo "Protection on '${TFSTATE_STORAGE_ACCOUNT}' is short of the target (versioning=$VERSIONING, blob=${BLOB_DAYS}, container=${CONTAINER_DAYS}, want at least ${WANT}); raising it."
+          if ! az storage account blob-service-properties update \
             --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
             --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
             --enable-versioning true \
             --enable-delete-retention true \
-            --delete-retention-days "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" \
+            --delete-retention-days "$TARGET_BLOB" \
             --enable-container-delete-retention true \
-            --container-delete-retention-days "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" \
+            --container-delete-retention-days "$TARGET_CONTAINER" \
             --only-show-errors \
-            --output none
-          PROPS="$(az storage account blob-service-properties show \
-            --account-name "${TFSTATE_STORAGE_ACCOUNT}" \
-            --resource-group "$TFSTATE_RG" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --query "[isVersioningEnabled, deleteRetentionPolicy.days, containerDeleteRetentionPolicy.days]" \
-            --output tsv | tr '\t' '\n')"
-          VERSIONING="$(sed -n 1p <<< "$PROPS")"
-          BLOB_RETENTION="$(sed -n 2p <<< "$PROPS")"
-          CONTAINER_RETENTION="$(sed -n 3p <<< "$PROPS")"
+            --output none; then
+            echo "::error::This identity cannot change the blob-service settings of '${TFSTATE_STORAGE_ACCOUNT}' (by design since #157). Re-run scripts/Initialize-CnaGitHubSecrets.ps1 -TfstateSoftDeleteRetentionDays ${WANT}, or have an operator run: az storage account blob-service-properties update --account-name ${TFSTATE_STORAGE_ACCOUNT} --resource-group $TFSTATE_RG --enable-versioning true --enable-delete-retention true --delete-retention-days ${TARGET_BLOB} --enable-container-delete-retention true --container-delete-retention-days ${TARGET_CONTAINER}; then re-run 000."
+            exit 1
+          fi
+          if ! read_protection; then
+            echo "::error::Could not re-read the blob-service properties of '${TFSTATE_STORAGE_ACCOUNT}'."
+            exit 1
+          fi
           if [[ "$VERSIONING" != "true" ]]; then
             echo "::error::Blob versioning on '${TFSTATE_STORAGE_ACCOUNT}' reads '$VERSIONING' after enabling it."
             exit 1
           fi
-          if [[ "$BLOB_RETENTION" != "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" || "$CONTAINER_RETENTION" != "$TFSTATE_SOFT_DELETE_RETENTION_DAYS" ]]; then
-            echo "::error::Soft-delete retention on '${TFSTATE_STORAGE_ACCOUNT}' reads blob=$BLOB_RETENTION container=$CONTAINER_RETENTION, expected $TFSTATE_SOFT_DELETE_RETENTION_DAYS days."
+          if ! protected; then
+            echo "::error::Soft-delete retention on '${TFSTATE_STORAGE_ACCOUNT}' reads blob=$BLOB_DAYS container=$CONTAINER_DAYS, expected at least $WANT days."
             exit 1
           fi
-          echo "Blob versioning and ${TFSTATE_SOFT_DELETE_RETENTION_DAYS}-day blob/container soft-delete are enabled on '${TFSTATE_STORAGE_ACCOUNT}'."
-
+          echo "Blob versioning and at least ${WANT}-day blob/container soft-delete are enabled on '${TFSTATE_STORAGE_ACCOUNT}'."
       - name: Create blob container
         # Control plane only (`az storage container-rm`, Microsoft.Storage
         # resource provider): no account key is read and no data-plane call is
@@ -395,37 +432,45 @@ jobs:
           if [[ "$EXISTS" == "true" ]]; then
             echo "Blob container '${TFSTATE_CONTAINER}' already exists; skipping creation."
           elif [[ "$EXISTS" == "false" ]]; then
-            az storage container-rm create \
+            if ! az storage container-rm create \
               --name "${TFSTATE_CONTAINER}" \
               --storage-account "${TFSTATE_STORAGE_ACCOUNT}" \
               --resource-group "$TFSTATE_RG" \
               --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
               --public-access off \
               --only-show-errors \
-              --output none
+              --output none; then
+              echo "::error::Could not create state container '${TFSTATE_CONTAINER}'. The environment identity intentionally has no containers/write permission; ask a state-backend owner to provision the container, then rerun 000."
+              exit 1
+            fi
           else
             echo "::error::Could not determine whether container '${TFSTATE_CONTAINER}' exists (got '$EXISTS')."
             exit 1
           fi
 
-      - name: Ensure Storage Blob Data Contributor covers the state container
+      - name: Ensure a state data role covers the state container
         # This job runs under `environment:`, so it authenticates as that
         # environment's AZURE_CLIENT_ID (the Dev deploy SP, or the Prod SP under
         # `hub`), which usually CANNOT write role assignments in the tfstate RG.
-        # So the check is for an EFFECTIVE grant: any Storage Blob Data
-        # Contributor assignment at the container, account, RG or subscription
-        # scope already covers the container, and then
-        # nothing is created and nothing is touched. Only when no grant covers
-        # it is one created — at CONTAINER scope, never the account. A failed
-        # create stops the run: scripts/Initialize-CnaGitHubSecrets.ps1, run by
-        # an operator who can assign roles, is what grants it. Existing broader
-        # grants are deliberately left in place by this change (README
-        # "Terraform state backend").
+        # So the check is for an EFFECTIVE grant at the container, account, RG
+        # or subscription scope, matched by role-definition ID (a custom role's
+        # name can be reused by another definition; its ID cannot):
+        #   - "CNA Terraform State Data Operator" (#157): blob read, write and
+        #     delete, no container delete and no version delete. Accepted.
+        #   - built-in Storage Blob Data Contributor (ba92f5b4-...): accepted so
+        #     an existing environment keeps working, with a warning, because
+        #     it also carries blobServices/containers/delete.
+        # With neither, the data role (never the built-in one) is assigned at
+        # CONTAINER scope, which normally needs the operator script.
+        env:
+          STATE_DATA_ROLE_NAME: CNA Terraform State Data Operator
+          BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID: ba92f5b4-2d11-453d-a403-e96b0029c9fe
         run: |
+          SUBSCRIPTION_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
           STORAGE_ID=$(az storage account show \
             --name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --subscription "$SUBSCRIPTION_ID" \
             --query id --output tsv)
           if [[ -z "$STORAGE_ID" ]]; then
             echo "::error::Could not resolve the resource id of '${TFSTATE_STORAGE_ACCOUNT}'."
@@ -438,36 +483,161 @@ jobs:
             echo "::error::Could not resolve the service principal object id of the identity this job runs as."
             exit 1
           fi
-          # --include-inherited: assignments at the container AND every parent
-          # scope (account, RG, subscription) — the grants
-          # that are actually effective on the container. A listing failure
-          # stops the step (bash -e); it is never read as "no grant".
-          COVERING_SCOPES=$(az role assignment list \
+          # The installer supports a legacy name and a subscription-qualified
+          # name. Resolve both GUIDs so either existing assignment is recognised.
+          # It uses the legacy name only when that definition is assignable at
+          # exactly this subscription. A broader legacy definition is ignored
+          # only when unused; any held legacy grant still has to pass the exact
+          # scope and permission checks below.
+          COVERING=$(az role assignment list \
             --assignee-object-id "$CLIENT_OID" \
             --scope "$CONTAINER_SCOPE" \
             --include-inherited \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
-            --query "[?roleDefinitionName=='Storage Blob Data Contributor'].scope" \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query "[].[roleDefinitionId, scope]" \
             --output tsv)
-          if [[ -n "$COVERING_SCOPES" ]]; then
-            echo "Storage Blob Data Contributor already covers the state container through:"
-            while IFS= read -r scope; do echo "  $scope"; done <<< "$COVERING_SCOPES"
-            echo "Skipping creation; existing grants are left untouched."
+          DATA_ROLE_IDS=()
+          INVALID_DATA_ROLE_NAMES=()
+          for role_name in "$STATE_DATA_ROLE_NAME" "$STATE_DATA_ROLE_NAME ${SUBSCRIPTION_ID,,}"; do
+            role_definitions=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[].{id:name, roleName:roleName, assignableScopes:assignableScopes, permissions:permissions}" \
+              --output json)
+            if [[ "$role_definitions" == "[]" ]]; then
+              continue
+            fi
+            # A matching name is not proof of the custom role's definition.
+            # Require one unambiguous definition with a valid ID and scope
+            # shape. The exact permission allow-list is required for every
+            # usable definition; only the unused legacy multi-scope case is
+            # exempt because the installer selects the suffixed name instead.
+            if ! role_validation=$(jq -r \
+              --arg role_name "$role_name" \
+              --arg subscription_scope "/subscriptions/$SUBSCRIPTION_ID" '
+                def exact_array($actual; $expected):
+                  if ($actual | type) != "array" then false
+                  else ($actual | sort) == ($expected | sort)
+                  end;
+                def exact_array_ci($actual; $expected):
+                  if ($actual | type) != "array" then false
+                  else ($actual | map(ascii_downcase) | sort) == ($expected | map(ascii_downcase) | sort)
+                  end;
+                def valid_identity($expected_name):
+                  type == "object" and .roleName == $expected_name and
+                  (.id | type == "string" and test("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")) and
+                  (.assignableScopes | type == "array" and length > 0 and all(.[]; type == "string" and test("\\S")));
+                def exact_permissions:
+                  if (.permissions | type) != "array" or (.permissions | length) != 1 then false
+                  else
+                    exact_array(.permissions[0].actions; ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]) and
+                    exact_array(.permissions[0].notActions // []; []) and
+                    exact_array(.permissions[0].dataActions; [
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+                      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete"
+                    ]) and
+                    exact_array(.permissions[0].notDataActions // []; [])
+                  end;
+                if type != "array" or length != 1 then "invalid"
+                else .[0] as $definition
+                  | if ($definition | valid_identity($role_name)) | not then "invalid"
+                    elif exact_array_ci($definition.assignableScopes; [$subscription_scope]) and ($definition | exact_permissions)
+                      then "valid\t\($definition.id)"
+                    elif ($definition.assignableScopes | length) > 1
+                      then "multi_scope\t\($definition.id)"
+                    else "invalid"
+                    end
+                end
+              ' <<< "$role_definitions" 2>/dev/null); then
+              role_validation="invalid"
+            fi
+            ROLE_VALIDATION_STATUS="${role_validation%%$'\t'*}"
+            ROLE_ID="${role_validation#*$'\t'}"
+            if [[ "$ROLE_VALIDATION_STATUS" == "multi_scope" && "$role_name" == "$STATE_DATA_ROLE_NAME" ]]; then
+              ROLE_IS_HELD=false
+              while IFS=$'\t' read -r assigned_role_id _; do
+                [[ -z "$assigned_role_id" ]] && continue
+                assigned_guid="${assigned_role_id##*/}"
+                if [[ "${assigned_guid,,}" == "${ROLE_ID,,}" ]]; then
+                  ROLE_IS_HELD=true
+                  break
+                fi
+              done <<< "$COVERING"
+              # Get-CnaStateOperatorRoleName chooses the subscription-qualified
+              # name when the legacy definition has multiple assignable scopes.
+              # Such an unused legacy definition must not block bootstrap, but
+              # it is never eligible for assignment. Its permissions do not
+              # matter while unused; a held grant is rejected below.
+              if [[ "$ROLE_IS_HELD" == false ]]; then
+                echo "Ignoring unused '$role_name' definition with multiple assignable scopes; it will not be assigned."
+                continue
+              fi
+            fi
+            if [[ "$ROLE_VALIDATION_STATUS" != "valid" ]]; then
+              INVALID_DATA_ROLE_NAMES+=("$role_name")
+              continue
+            fi
+            DATA_ROLE_IDS+=("$ROLE_ID")
+          done
+          if (( ${#INVALID_DATA_ROLE_NAMES[@]} > 0 )); then
+            printf '  %s\n' "${INVALID_DATA_ROLE_NAMES[@]}"
+            echo "::error::A state data role definition has an unexpected ID, scope, or permission set. The installer refuses to overwrite drifted definitions. Have a state-backend operator restore the exact definition or safely resolve the stale candidate, then rerun scripts/Initialize-CnaGitHubSecrets.ps1 and workflow 000."
+            exit 1
+          fi
+          # --include-inherited listed assignments at the container AND every
+          # parent scope (account, RG, subscription). A listing failure stops
+          # the step (bash -e); it is never read as "no grant".
+          DATA_ROLE_SCOPES=""
+          BUILT_IN_SCOPES=""
+          while IFS=$'\t' read -r role_definition_id scope; do
+            [[ -z "$role_definition_id" ]] && continue
+            guid="${role_definition_id##*/}"
+            for role_id in "${DATA_ROLE_IDS[@]}"; do
+              if [[ "${guid,,}" == "${role_id,,}" ]]; then
+                DATA_ROLE_SCOPES+="  $scope"$'\n'
+                break
+              fi
+            done
+            if [[ "${guid,,}" == "$BUILT_IN_BLOB_DATA_CONTRIBUTOR_ID" ]]; then
+              BUILT_IN_SCOPES+="  $scope"$'\n'
+            fi
+          done <<< "$COVERING"
+          if [[ -n "$BUILT_IN_SCOPES" ]]; then
+            echo "::warning::Storage Blob Data Contributor still covers the state container, and it can delete the container (#157). Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to replace it with '$STATE_DATA_ROLE_NAME'. Scopes:"
+            printf '%s' "$BUILT_IN_SCOPES"
+          fi
+          if [[ -n "$DATA_ROLE_SCOPES" ]]; then
+            echo "'$STATE_DATA_ROLE_NAME' covers the state container through:"
+            printf '%s' "$DATA_ROLE_SCOPES"
             exit 0
           fi
-          echo "No Storage Blob Data Contributor grant covers the state container; creating one at container scope."
+          if [[ -n "$BUILT_IN_SCOPES" ]]; then
+            echo "Proceeding on the existing Storage Blob Data Contributor grant; nothing was created."
+            exit 0
+          fi
+          if (( ${#DATA_ROLE_IDS[@]} == 0 )); then
+            echo "::error::No state data role covers '${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}' for this identity, and the custom role '$STATE_DATA_ROLE_NAME' is not defined in this subscription. Run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment (it defines the role and assigns it on the container), then re-run 000."
+            exit 1
+          fi
+          if (( ${#DATA_ROLE_IDS[@]} > 1 )); then
+            echo "::error::Multiple state data role definitions exist and none covers the container. Run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to select and assign the correct role, then re-run 000."
+            exit 1
+          fi
+          DATA_ROLE_ID="${DATA_ROLE_IDS[0]}"
+          echo "No state data role covers the state container; assigning '$STATE_DATA_ROLE_NAME' at container scope."
           if ! az role assignment create \
-            --role "Storage Blob Data Contributor" \
+            --role "$DATA_ROLE_ID" \
             --assignee-object-id "$CLIENT_OID" \
             --assignee-principal-type ServicePrincipal \
             --scope "$CONTAINER_SCOPE" \
-            --subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            --subscription "$SUBSCRIPTION_ID" \
             --output none; then
-            echo "::error::This identity holds no Storage Blob Data Contributor grant covering '${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}' and cannot create one. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 (it grants the role on the container to the CI and environment deploy identities), or have an operator grant Storage Blob Data Contributor on the container scope '$CONTAINER_SCOPE' to object id $CLIENT_OID, then re-run 000."
+            echo "::error::This identity holds no state data role covering '${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER}' and cannot create one. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment, or have an operator assign '$STATE_DATA_ROLE_NAME' on the container scope '$CONTAINER_SCOPE' to object id $CLIENT_OID, then re-run 000."
             exit 1
           fi
-          echo "Assigned Storage Blob Data Contributor on the state container."
-
+          echo "Assigned '$STATE_DATA_ROLE_NAME' on the state container."
       - name: Terraform init for bootstrap state
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
         run: |
@@ -553,6 +723,82 @@ jobs:
           fi
           echo "proved=true" >> "$GITHUB_OUTPUT"
 
+      - name: Flag a write-capable state role left after the Shared Key cutover
+        # #157 step 5: once allowSharedKeyAccess is false, the installer gives
+        # this identity the read-only "(Entra ID)" state role and removes the
+        # Shared Key one, which holds storageAccounts/write (it could change
+        # encryption, network rules or blob-service properties). Nothing else
+        # notices a skipped step 5, so this run says so. It only reads, and
+        # warns rather than fails: the deployment still works.
+        env:
+          SHARED_KEY_STATE_ROLE_NAME: CNA Terraform State Operator
+          BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID: 17d1049b-9a84-46fb-8f53-869881c3d3ab
+        run: |
+          SUBSCRIPTION_ID="${{ secrets.AZURE_SUBSCRIPTION_ID }}"
+          ALLOWED=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query "[id, allowSharedKeyAccess]" --output tsv) || {
+            echo "::warning::Could not read '${TFSTATE_STORAGE_ACCOUNT}'; the post-cutover role check did not run."
+            exit 0
+          }
+          STORAGE_ID=$(printf '%s\n' "$ALLOWED" | sed -n 1p)
+          SHARED_KEY=$(printf '%s\n' "$ALLOWED" | sed -n 2p)
+          if [[ "$SHARED_KEY" != "false" ]]; then
+            echo "Shared Key is still allowed on '${TFSTATE_STORAGE_ACCOUNT}'; the Shared Key state role is expected until the cutover."
+            exit 0
+          fi
+          CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv) || CLIENT_OID=""
+          ROLE_NAMES=("$SHARED_KEY_STATE_ROLE_NAME" "$SHARED_KEY_STATE_ROLE_NAME ${SUBSCRIPTION_ID,,}")
+          ROLE_IDS=()
+          ROLE_LABELS=()
+          for role_name in "${ROLE_NAMES[@]}"; do
+            if ! role_id=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[0].name" --output tsv); then
+              echo "::warning::Could not resolve state role '$role_name'; the post-cutover role check did not run."
+              exit 0
+            fi
+            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
+              ROLE_IDS+=("${role_id,,}")
+              ROLE_LABELS+=("$role_name")
+            fi
+          done
+          if (( ${#ROLE_IDS[@]} == 0 )); then
+            echo "::warning::Could not resolve either Shared Key state-role definition; the post-cutover role check did not run."
+            exit 0
+          fi
+          if [[ -z "$CLIENT_OID" ]] || ! HELD=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$STORAGE_ID" \
+            --include-inherited \
+            --query "[].roleDefinitionId" --output tsv); then
+            echo "::warning::Could not list this identity's roles on '${TFSTATE_STORAGE_ACCOUNT}'; the post-cutover role check did not run."
+            exit 0
+          fi
+          LEFT=()
+          while IFS= read -r id; do
+            guid="${id##*/}"
+            guid="${guid,,}"
+            for index in "${!ROLE_IDS[@]}"; do
+              if [[ "$guid" == "${ROLE_IDS[$index]}" ]]; then
+                LEFT+=("${ROLE_LABELS[$index]}")
+              fi
+            done
+            if [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
+              LEFT+=("Storage Account Contributor")
+            fi
+          done <<< "$HELD"
+          if (( ${#LEFT[@]} > 0 )); then
+            echo "::warning::Shared Key is disabled on '${TFSTATE_STORAGE_ACCOUNT}', but this identity still holds: ${LEFT[*]}. Re-run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment (README, Terraform state backend, step 5) to replace it with the read-only Entra ID state role."
+            echo "Post-cutover step 5 pending: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No checked Shared Key state role or Storage Account Contributor assignment remains on '${TFSTATE_STORAGE_ACCOUNT}' for this identity; other write-capable roles were not checked."
+          fi
+
       - name: Summary
         run: |
           SUB_ID=$(az account show --query id -o tsv)
@@ -591,7 +837,7 @@ jobs:
           echo "Imported state key: \`$TFSTATE_KEY\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "State backend data-plane auth: \`$TFSTATE_BACKEND_AUTH_MODE\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Blob versioning enabled: \`$VERSIONING\`; blob/container soft-delete retention: \`$SOFT_DELETE_DAYS\` day(s) (no lifecycle policy or version expiry; prior state versions are retained and readable by any Storage Blob Data Contributor)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Blob versioning enabled: \`$VERSIONING\`; blob/container soft-delete retention: \`$SOFT_DELETE_DAYS\` day(s) (no lifecycle policy or version expiry; prior state versions are retained; deleting one needs blobs/deleteBlobVersion/action, which no steady-state CNA role holds)" >> "$GITHUB_STEP_SUMMARY"
           echo "Shared Key access: \`$SHARED_KEY_STATE\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Set these GitHub Actions **Variables** before running any other workflow:" >> "$GITHUB_STEP_SUMMARY"
@@ -690,7 +936,7 @@ jobs:
         run: |
           if ! TFSTATE_STORAGE_ACCOUNT="$TARGET_STORAGE_ACCOUNT" TFSTATE_CONTAINER="$PEER_TFSTATE_CONTAINER" \
             bash "$GITHUB_WORKSPACE/scripts/ci/tfstate_entra_probe.sh"; then
-            echo "::error::The $PEER_ENVIRONMENT identity cannot reach '$TARGET_STORAGE_ACCOUNT/$PEER_TFSTATE_CONTAINER' through Entra ID. Grant it Storage Blob Data Contributor on that container (scripts/Initialize-CnaGitHubSecrets.ps1 for that environment). Shared Key has NOT been changed."
+            echo "::error::The $PEER_ENVIRONMENT identity cannot reach '$TARGET_STORAGE_ACCOUNT/$PEER_TFSTATE_CONTAINER' through Entra ID. Run scripts/Initialize-CnaGitHubSecrets.ps1 for that environment: it assigns 'CNA Terraform State Data Operator' on that container. Shared Key has NOT been changed."
             exit 1
           fi
 
@@ -796,6 +1042,19 @@ jobs:
             echo "::error::Entra ID access was not proven in this run for every environment using this account; Shared Key remains enabled."
             exit 1
           fi
+          # Re-running the cutover after Shared Key is already off must not
+          # need storageAccounts/write: once the account is in Entra ID mode,
+          # the installer gives this identity the read-only state role (#157).
+          ALREADY=$(az storage account show \
+            --name "${TFSTATE_STORAGE_ACCOUNT}" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$ARM_SUBSCRIPTION_ID" \
+            --query allowSharedKeyAccess \
+            --output tsv)
+          if [[ "$ALREADY" == "false" ]]; then
+            echo "Shared Key is already disabled on '${TFSTATE_STORAGE_ACCOUNT}'; nothing changed."
+            exit 0
+          fi
           if ! az storage account update \
             --name "${TFSTATE_STORAGE_ACCOUNT}" \
             --resource-group "$TFSTATE_RG" \
@@ -830,3 +1089,67 @@ jobs:
           fi
           echo "Shared Key is disabled and Entra ID access to the state container is verified."
           echo "Shared Key access on \`${TFSTATE_STORAGE_ACCOUNT}\`: \`disabled\` (Entra ID proven for this environment and the peer environment before the change)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warn if a write-capable state role remains after Shared Key cutover
+        env:
+          SHARED_KEY_STATE_ROLE_NAME: CNA Terraform State Operator
+          BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID: 17d1049b-9a84-46fb-8f53-869881c3d3ab
+        run: |
+          SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+          STORAGE_ID=$(az storage account show \
+            --name "$TFSTATE_STORAGE_ACCOUNT" \
+            --resource-group "$TFSTATE_RG" \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query id --output tsv) || {
+            echo "::warning::Shared Key was disabled, but the state account could not be read for the post-cutover role check."
+            exit 0
+          }
+          CLIENT_OID=$(az ad sp show --id "${{ secrets.AZURE_CLIENT_ID }}" --query id --output tsv) || CLIENT_OID=""
+          ROLE_NAMES=("$SHARED_KEY_STATE_ROLE_NAME" "$SHARED_KEY_STATE_ROLE_NAME ${SUBSCRIPTION_ID,,}")
+          ROLE_IDS=()
+          ROLE_LABELS=()
+          for role_name in "${ROLE_NAMES[@]}"; do
+            if ! role_id=$(az role definition list \
+              --name "$role_name" \
+              --custom-role-only true \
+              --scope "/subscriptions/$SUBSCRIPTION_ID" \
+              --query "[0].name" --output tsv); then
+              echo "::warning::Could not resolve state role '$role_name'; the post-cutover role check did not run."
+              exit 0
+            fi
+            if [[ -n "$role_id" && "$role_id" != "None" ]]; then
+              ROLE_IDS+=("${role_id,,}")
+              ROLE_LABELS+=("$role_name")
+            fi
+          done
+          if (( ${#ROLE_IDS[@]} == 0 )); then
+            echo "::warning::Could not resolve either Shared Key state-role definition; the post-cutover role check did not run."
+            exit 0
+          fi
+          if [[ -z "$CLIENT_OID" ]] || ! HELD=$(az role assignment list \
+            --assignee-object-id "$CLIENT_OID" \
+            --scope "$STORAGE_ID" \
+            --include-inherited \
+            --query "[].roleDefinitionId" --output tsv); then
+            echo "::warning::Shared Key was disabled, but this identity's roles could not be listed; the post-cutover role check did not run."
+            exit 0
+          fi
+          LEFT=()
+          while IFS= read -r id; do
+            guid="${id##*/}"
+            guid="${guid,,}"
+            for index in "${!ROLE_IDS[@]}"; do
+              if [[ "$guid" == "${ROLE_IDS[$index]}" ]]; then
+                LEFT+=("${ROLE_LABELS[$index]}")
+              fi
+            done
+            if [[ "$guid" == "$BUILT_IN_STORAGE_ACCOUNT_CONTRIBUTOR_ID" ]]; then
+              LEFT+=("Storage Account Contributor")
+            fi
+          done <<< "$HELD"
+          if (( ${#LEFT[@]} > 0 )); then
+            echo "::warning::Shared Key is disabled, but this identity still holds: ${LEFT[*]}. Ask a state-backend owner to rerun scripts/Initialize-CnaGitHubSecrets.ps1 for this environment to replace the Shared Key role with the read-only Entra ID role."
+            echo "Post-cutover cleanup required: this identity still holds ${LEFT[*]} on the state account." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No checked Shared Key state role or Storage Account Contributor assignment remains on '$TFSTATE_STORAGE_ACCOUNT' for this identity; other write-capable roles were not checked."
+          fi

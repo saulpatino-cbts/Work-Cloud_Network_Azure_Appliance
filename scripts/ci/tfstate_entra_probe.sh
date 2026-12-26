@@ -34,8 +34,8 @@
 #   PROBE_INTERVAL_SECONDS   positive integer, wait between attempts
 #
 # With blob versioning enabled on the account, every probe upload that is later
-# deleted leaves a non-current version behind (Storage Blob Data Contributor
-# cannot delete versions), so each run leaves one or more. Their names start
+# deleted leaves a non-current version behind (no CNA state role
+# can delete versions), so each run leaves one or more. Their names start
 # with `cna-entra-probe-`, they hold random bytes and no state, and they are
 # retained like every other version until the operator decides a retention
 # period (see README).
@@ -159,7 +159,7 @@ sweep_leftovers() {
     fi
   done
   if [ "${#remaining[@]}" -gt 0 ]; then
-    echo "::error::Probe blob(s) could not be removed or confirmed absent in ${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER} and may remain: ${remaining[*]}. The warnings above carry the az errors. They hold random bytes and no state; delete any that exist as an identity holding Storage Blob Data Contributor on the container. The Entra ID proof is NOT accepted while they may remain."
+    echo "::error::Probe blob(s) could not be removed or confirmed absent in ${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER} and may remain: ${remaining[*]}. The warnings above carry the az errors. They hold random bytes and no state; delete any that exist as an identity holding blob delete on the container (CNA Terraform State Data Operator). The Entra ID proof is NOT accepted while they may remain."
     return 1
   fi
 }
@@ -184,6 +184,6 @@ if [ "$proved" = "1" ] && [ "$sweep_ok" = "1" ]; then
   exit 0
 fi
 if [ "$proved" != "1" ]; then
-  echo "::error::The logged-in identity could not complete an Entra ID (--auth-mode login) upload/download/delete round trip on ${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER} after $PROBE_ATTEMPTS attempts. It needs Storage Blob Data Contributor on the state container."
+  echo "::error::The logged-in identity could not complete an Entra ID (--auth-mode login) upload/download/delete round trip on ${TFSTATE_STORAGE_ACCOUNT}/${TFSTATE_CONTAINER} after $PROBE_ATTEMPTS attempts. It needs the state data role CNA Terraform State Data Operator on the state container; run scripts/Initialize-CnaGitHubSecrets.ps1 for this environment."
 fi
 exit 1
