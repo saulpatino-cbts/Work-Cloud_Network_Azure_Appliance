@@ -526,6 +526,10 @@ proof that Python traffic traverses those rules. In BYO mode, both workload root
 the same JSON `CNA_BYO_AI_PROVIDERS` list into web and API, in the order it was
 configured (never sorted: the Core uses that order as its tie-break),
 requiring `CNA_AI_ENGINE_DEFAULT` to be in that list. SaaS omits this runtime variable.
+Both tiers also carry the same `CNA_AI_CONFIG_EPOCH` (Core #318), the id of
+`terraform_data.ai_config_epoch`: it changes whenever the mode or the provider *set* changes
+(a revert included), never on reordering or an image-only update, and a `210` rollback
+replaces it. A new epoch invalidates the stored BYO data-egress acknowledgement.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
 enforcement in a client deployment remains **unverified**. The required contract is to reject
