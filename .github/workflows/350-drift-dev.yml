@@ -60,6 +60,7 @@ jobs:
           FOUNDRY_ACCOUNT_NAME: ${{ vars.FOUNDRY_ACCOUNT_NAME }}
           FOUNDRY_PROJECT_NAME: ${{ vars.FOUNDRY_PROJECT_NAME }}
           CNA_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS || '[]' }}
+          CNA_AZURE_DNS_ZONE_ID: ${{ vars.CNA_AZURE_DNS_ZONE_ID }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
         run: bash scripts/ci/validate_client_config.sh drift --export
 

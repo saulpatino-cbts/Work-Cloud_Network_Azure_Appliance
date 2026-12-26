@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Optional Azure DNS validation for the Front Door managed certificate is
+  wired end to end** (#156, PR B; mirror of AWS #184). A new optional
+  `CNA_AZURE_DNS_ZONE_ID` Actions variable is checked by `100` and
+  `validate_client_config.sh` (zone-ID shape, deployment subscription, a
+  custom `CNA_NEXTAUTH_URL` host) and exported as `TF_VAR_azure_dns_zone_id`
+  only when set, for `210`, `350` and `360`. Both workload roots pass the new
+  `azure_dns_zone_id` variable (default null) to the security module from #163.
 - **`byo-api` needs the R-021 flag `CNA_ENABLE_BYO_API=true`** (#32, core #179 / #305).
   `validate_client_config.sh` (210) and a new `enable_byo_api` variable in all four roots refuse
   `byo-api` without it, and provider egress is created only when it is on. Unset means `false`;
