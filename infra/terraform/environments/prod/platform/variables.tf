@@ -98,6 +98,18 @@ variable "ai_mode" {
   }
 }
 
+variable "enable_byo_api" {
+  description = "R-021 deploy gate (AZURE #32, core #179). byo-api sends customer data to public AI providers, so it deploys only when this is true; default false makes ai_mode = \"byo-api\" fail validation. scripts/ci/validate_client_config.sh sets it from the CNA_ENABLE_BYO_API Actions variable (deploy) or from the recorded catalog mode (drift)."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = var.enable_byo_api || var.ai_mode != "byo-api"
+    error_message = "ai_mode = \"byo-api\" requires enable_byo_api = true (Actions variable CNA_ENABLE_BYO_API=true), set only after the owner approves BYO for this appliance (AZURE #32)."
+  }
+}
+
 variable "manage_diagnostic_settings" {
   description = "Whether Terraform manages per-resource diagnostic settings. Defaults FALSE: on an Azure Landing Zone the DeployIfNotExists policy ('setByPolicy-*') already owns diagnostics, and managing our own races the policy's remediation (azurerm 'already exists / needs import'). The only way to turn it on is to export TF_VAR_manage_diagnostic_settings=true on this root's plan and apply steps in 210-deploy. The ALZ_DIAGNOSTICS_MANAGE repository variable does NOT reach this input: 210's ALZ detection is advisory only, because it runs as the deploy identity, which cannot read the management-group-scoped policy assignment and so false-negatives. Turn it on only on a non-governed subscription, or to dual-ship to a different workspace and accept the create-race."
   type        = bool

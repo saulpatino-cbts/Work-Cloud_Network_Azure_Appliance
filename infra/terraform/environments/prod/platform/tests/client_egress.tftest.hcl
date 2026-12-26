@@ -73,10 +73,11 @@ run "openai_only_uses_exact_host_and_https" {
   command = plan
   variables {
     ai_mode          = "byo-api"
+    enable_byo_api   = true
     byo_ai_providers = ["openai"]
   }
   assert {
-    condition     = join(",", local.byo_ai_provider_fqdns) == "api.openai.com"
+    condition     = join(",", local.byo_ai_provider_fqdns) == "api.openai.com,learn.microsoft.com"
     error_message = "Selecting OpenAI must not also allow Anthropic or a wildcard."
   }
   assert {
@@ -100,10 +101,11 @@ run "both_approved_providers" {
   command = plan
   variables {
     ai_mode          = "byo-api"
+    enable_byo_api   = true
     byo_ai_providers = ["openai", "anthropic"]
   }
   assert {
-    condition     = join(",", local.byo_ai_provider_fqdns) == "api.anthropic.com,api.openai.com"
+    condition     = join(",", local.byo_ai_provider_fqdns) == "api.anthropic.com,api.openai.com,learn.microsoft.com"
     error_message = "Both approved providers must map to exact deterministic FQDNs."
   }
 }
@@ -112,6 +114,7 @@ run "byo_without_approval_is_rejected" {
   command = plan
   variables {
     ai_mode          = "byo-api"
+    enable_byo_api   = true
     byo_ai_providers = []
   }
   expect_failures = [var.byo_ai_providers]
@@ -204,6 +207,7 @@ run "no_public_drawio_egress" {
   command = plan
   variables {
     ai_mode          = "byo-api"
+    enable_byo_api   = true
     byo_ai_providers = ["anthropic", "openai"]
   }
   assert {
@@ -231,4 +235,13 @@ run "no_public_drawio_egress" {
     ]) == 0
     error_message = "The draw.io editor is self-hosted in the web image (core #183); no application or network rule may name diagrams.net, draw.io or jgraph, or allow a bare or top-level-domain wildcard that would reach them."
   }
+}
+
+run "byo_without_the_r021_flag_is_rejected" {
+  command = plan
+  variables {
+    ai_mode          = "byo-api"
+    byo_ai_providers = ["openai"]
+  }
+  expect_failures = [var.enable_byo_api]
 }
