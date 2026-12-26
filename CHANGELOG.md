@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The schema leads the web image** (#164, CORE #314, mirror of AWS #209).
+  `210` now resolves the migrator and runs the migration before
+  `Terraform apply (workload)` on an existing environment; a greenfield
+  environment migrates once after the apply, from aliased copies of the same
+  steps. `220` refuses a web image whose tagged Core commit is not `e635c3f`
+  or an ancestor (`scripts/ci/check_fast_web_redeploy.py`, wired into
+  `300-validate` with `test_fast_web_redeploy.py`).
+- **`230` compares all three pinned references** (#164, byte mirror of AWS
+  PR #215 / AWS #207). An environment is behind when the catalog's
+  `api_image`, `web_image` or `migrator_image` differs from the manifest by
+  tag or digest, not only when the API tag differs; a missing or undigested
+  recorded ref counts as behind, and an open prod request for the same tag is
+  rewritten when its refs change. `230-image-update.yml` is byte-identical to
+  the AWS copy (SHA-256 `cb93cae7…1040`; `sibling_shared_files.py` updated),
+  and the two AWS bash-run regressions are copied into
+  `test_workflow_regressions.py`.
 - **Portal workflow 320 reports the effective Azure SAS expiry** (#148).
   `CNA_PORTAL_LINK_TTL_HOURS` accepts whole hours 1–168 and defaults to 1;
   an invalid value stops the workflow before Azure login or publication.

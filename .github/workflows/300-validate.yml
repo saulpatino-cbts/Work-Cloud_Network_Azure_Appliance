@@ -184,6 +184,9 @@ jobs:
         # workflow suite above. It needs the same PyYAML the step before
         # installed, and it imports that suite's bash probe.
         run: python3 scripts/ci/test_no_secrets_on_command_lines.py
+      - name: Migration-before-web regression tests (#164)
+        # Needs the PyYAML installed by the workflow suite step above.
+        run: python3 scripts/ci/test_fast_web_redeploy.py
       - name: Guard wiring contract (issues #87, #90)
         # Asserts every scripts/ci/test_* guard still has a real invocation
         # here, in a step that can still fail the build, and that the job

@@ -1103,6 +1103,15 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
 
 ### Everything else
 
+- **Database migration:** on an environment that already exists, `210` runs the pinned
+  migrator **before** `Terraform apply (workload)`, so the schema always leads the web and api
+  images (AZURE #164); a failed migration stops the run before either app changes. Only a
+  greenfield environment, which has no database until the apply, migrates after it. An image
+  rollback does not undo schema changes. After the first release with Core's shared rate-limit
+  migration, exercise one rate-limited action such as chat: a denial with
+  `[rate-limit] store unavailable` in the web logs means the migration was not applied. The
+  declared limits now hold once per appliance rather than per web replica, so they can be
+  reached sooner under load-balanced traffic.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release
@@ -1135,8 +1144,11 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   is refused; name a post-floor release explicitly with `previous_api_image` and
   `previous_web_image`. The check trusts the commit the image *tag* names, which the signature
   does not cover, so a hand-spliced tag@digest can defeat it.
-- **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
-  real `210` release.
+- **Emergency image swap:** `220` — fast, but it bypasses Terraform, the catalog and the
+  migrator; follow with a real `210` release. API swaps work as before. A web swap is refused
+  unless its tagged Core commit is `e635c3f` (Core main before the shared rate-limit migration,
+  Core #339) or an ancestor (`scripts/ci/check_fast_web_redeploy.py`, AZURE #164); use `210` for
+  any newer web image.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.

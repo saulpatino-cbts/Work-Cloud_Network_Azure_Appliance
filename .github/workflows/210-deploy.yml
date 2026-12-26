@@ -2073,75 +2073,6 @@ jobs:
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
-      - name: Terraform apply (workload)
-        id: tf_apply
-        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
-        run: terraform apply -auto-approve tfplan
-
-      - name: Export resource IDs for approval and evidence
-        id: export_ids
-        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
-        run: |
-          echo "resource_group_name=$(terraform output -raw resource_group_name)" >> "$GITHUB_OUTPUT"
-          echo "container_app_environment_id=$(terraform output -raw container_app_environment_id)" >> "$GITHUB_OUTPUT"
-          echo "web_container_app_name=$(terraform output -raw web_name)" >> "$GITHUB_OUTPUT"
-          echo "private_endpoint_subnet_prefix=$(terraform output -raw private_endpoint_subnet_prefix)" >> "$GITHUB_OUTPUT"
-          echo "database_server_name=$(terraform output -raw database_server_name)" >> "$GITHUB_OUTPUT"
-          echo "database_server_fqdn=$(terraform output -raw database_server_fqdn)" >> "$GITHUB_OUTPUT"
-          echo "database_subnet_prefix=$(terraform output -raw database_subnet_prefix)" >> "$GITHUB_OUTPUT"
-
-      - name: Record Terraform-managed Foundry residency
-        if: inputs.ai_mode == 'saas'
-        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
-        run: |
-          residency="$(terraform output -json foundry_residency)"
-          {
-            echo '### Terraform-managed Foundry residency'
-            echo '```json'
-            printf '%s\n' "$residency"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Runs even when the apply fails: a partial apply can still have created
-      # the Front Door origin, whose AFD-managed private endpoint request then
-      # sits Pending on the Container Apps environment. Without this always()
-      # the approval only ever ran after a fully successful apply, so one
-      # transient origin failure left the request Pending forever and every
-      # retry inherited the stuck half-state (observed 2026-07-01: origin
-      # InternalError + Pending private link + origin present in Azure but
-      # absent from Terraform state). On a failed apply the step derives the
-      # environment from az (Terraform outputs may not exist yet) and tolerates
-      # finding no request at all.
-      - name: Approve Front Door private endpoint connections
-        id: approve_private_link
-        if: always() && steps.tf_apply.outcome != 'skipped'
-        env:
-          MANAGED_ENV_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
-          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
-          REQUEST_DESCRIPTION: Azure Front Door Private Link request for CNA web origin
-          MAX_ATTEMPTS: ${{ steps.tf_apply.outcome == 'success' && '30' || '3' }}
-          SLEEP_SECONDS: "20"
-          TOLERATE_MISSING: ${{ steps.tf_apply.outcome == 'success' && 'false' || 'true' }}
-          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
-        run: |
-          if [[ -z "$RESOURCE_GROUP_NAME" ]]; then
-            if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
-              RESOURCE_GROUP_NAME="${TFSTATE_RESOURCE_GROUP%-tfstate}"
-            else
-              RESOURCE_GROUP_NAME="rg-cna-${ENVIRONMENT}-${REGION_SHORT}"
-            fi
-            export RESOURCE_GROUP_NAME
-          fi
-          if [[ -z "$MANAGED_ENV_ID" ]]; then
-            MANAGED_ENV_NAME=$(az containerapp env list -g "$RESOURCE_GROUP_NAME" --query "[0].name" -o tsv 2>/dev/null || echo "")
-            if [[ -z "$MANAGED_ENV_NAME" ]]; then
-              echo "No Container Apps environment found in $RESOURCE_GROUP_NAME; nothing to approve."
-              exit 0
-            fi
-            export MANAGED_ENV_NAME
-          fi
-          bash ${{ github.workspace }}/scripts/ci/approve_frontdoor_private_link.sh
-
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator
         run: |
@@ -2171,10 +2102,40 @@ jobs:
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "MIGRATOR_IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
-      - name: Wait for PostgreSQL server to be Ready
+      # Migrate before the workload apply (AZURE #164, CORE #314). The apply
+      # rolls web and api onto the new images, and the new web image fails
+      # closed on every rate-limited action until its migration is applied, so
+      # the schema has to lead the images, never follow them. On an environment
+      # that already exists the migration runs here, against the database and
+      # Container Apps environment in the current state, and a failed migration
+      # stops the run before any app changes. A greenfield environment has no
+      # database yet: its migration runs once, after the apply, from the
+      # aliased copies of the same two steps below.
+      - name: Export existing resource IDs for the pre-apply migration
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: |
+          RG=$(terraform output -raw resource_group_name 2>/dev/null || true)
+          CAE_ID=$(terraform output -raw container_app_environment_id 2>/dev/null || true)
+          DB_SERVER=$(terraform output -raw database_server_name 2>/dev/null || true)
+          if [ -n "$RG" ] && [ -n "$CAE_ID" ] && [ -n "$DB_SERVER" ] \
+            && terraform output -raw database_connection_string > /dev/null 2>&1; then
+            {
+              echo "MIGRATION_RESOURCE_GROUP_NAME=$RG"
+              echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CAE_ID"
+              echo "MIGRATION_DATABASE_SERVER_NAME=$DB_SERVER"
+              echo "CNA_MIGRATION_READY=true"
+            } >> "$GITHUB_ENV"
+            echo "Existing environment: migrating before the workload apply."
+          else
+            echo "::notice::No database in the workload state yet (greenfield): the migration runs after the workload apply."
+          fi
+
+      - &wait-for-postgres
+        name: Wait for PostgreSQL server to be Ready
+        if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
         env:
-          DATABASE_SERVER_NAME: ${{ steps.export_ids.outputs.database_server_name }}
-          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
+          DATABASE_SERVER_NAME: ${{ env.MIGRATION_DATABASE_SERVER_NAME }}
+          RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
         run: |
           DB_SERVER="${DATABASE_SERVER_NAME}"
           RG="${RESOURCE_GROUP_NAME}"
@@ -2192,15 +2153,17 @@ jobs:
             [ $i -lt 36 ] && sleep 10 || { echo "::error::Timed out waiting for server Ready"; exit 1; }
           done
 
-      - name: Run database migrations
+      - &run-database-migrations
+        name: Run database migrations
+        if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         # The connectivity probe's job manifest pulls the migrator image with these;
         # they were referenced but never defined, so the (best-effort) probe never ran.
         env:
           DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_NAMESPACE }}
           DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
-          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
-          CONTAINER_APP_ENVIRONMENT_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
+          RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
+          CONTAINER_APP_ENVIRONMENT_ID: ${{ env.MIGRATION_CONTAINER_APP_ENVIRONMENT_ID }}
           MIGRATOR_IMAGE_OUT: ${{ steps.migrator_image.outputs.image }}
         run: |
           DB_URL=$(terraform output -raw database_connection_string)
@@ -2541,6 +2504,96 @@ jobs:
             echo "::error::Migration job did not complete successfully. Final status: $MIGRATION_STATUS"
             exit 1
           fi
+          # One migration per run: the post-apply copy of this step skips.
+          echo "CNA_MIGRATION_DONE=true" >> "$GITHUB_ENV"
+
+      - name: Terraform apply (workload)
+        id: tf_apply
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: terraform apply -auto-approve tfplan
+
+      - name: Export resource IDs for approval and evidence
+        id: export_ids
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: |
+          echo "resource_group_name=$(terraform output -raw resource_group_name)" >> "$GITHUB_OUTPUT"
+          echo "container_app_environment_id=$(terraform output -raw container_app_environment_id)" >> "$GITHUB_OUTPUT"
+          echo "web_container_app_name=$(terraform output -raw web_name)" >> "$GITHUB_OUTPUT"
+          echo "private_endpoint_subnet_prefix=$(terraform output -raw private_endpoint_subnet_prefix)" >> "$GITHUB_OUTPUT"
+          echo "database_server_name=$(terraform output -raw database_server_name)" >> "$GITHUB_OUTPUT"
+          echo "database_server_fqdn=$(terraform output -raw database_server_fqdn)" >> "$GITHUB_OUTPUT"
+          echo "database_subnet_prefix=$(terraform output -raw database_subnet_prefix)" >> "$GITHUB_OUTPUT"
+
+      - name: Record Terraform-managed Foundry residency
+        if: inputs.ai_mode == 'saas'
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        run: |
+          residency="$(terraform output -json foundry_residency)"
+          {
+            echo '### Terraform-managed Foundry residency'
+            echo '```json'
+            printf '%s\n' "$residency"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Runs even when the apply fails: a partial apply can still have created
+      # the Front Door origin, whose AFD-managed private endpoint request then
+      # sits Pending on the Container Apps environment. Without this always()
+      # the approval only ever ran after a fully successful apply, so one
+      # transient origin failure left the request Pending forever and every
+      # retry inherited the stuck half-state (observed 2026-07-01: origin
+      # InternalError + Pending private link + origin present in Azure but
+      # absent from Terraform state). On a failed apply the step derives the
+      # environment from az (Terraform outputs may not exist yet) and tolerates
+      # finding no request at all.
+      - name: Approve Front Door private endpoint connections
+        id: approve_private_link
+        if: always() && steps.tf_apply.outcome != 'skipped'
+        env:
+          MANAGED_ENV_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
+          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
+          REQUEST_DESCRIPTION: Azure Front Door Private Link request for CNA web origin
+          MAX_ATTEMPTS: ${{ steps.tf_apply.outcome == 'success' && '30' || '3' }}
+          SLEEP_SECONDS: "20"
+          TOLERATE_MISSING: ${{ steps.tf_apply.outcome == 'success' && 'false' || 'true' }}
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
+        run: |
+          if [[ -z "$RESOURCE_GROUP_NAME" ]]; then
+            if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
+              RESOURCE_GROUP_NAME="${TFSTATE_RESOURCE_GROUP%-tfstate}"
+            else
+              RESOURCE_GROUP_NAME="rg-cna-${ENVIRONMENT}-${REGION_SHORT}"
+            fi
+            export RESOURCE_GROUP_NAME
+          fi
+          if [[ -z "$MANAGED_ENV_ID" ]]; then
+            MANAGED_ENV_NAME=$(az containerapp env list -g "$RESOURCE_GROUP_NAME" --query "[0].name" -o tsv 2>/dev/null || echo "")
+            if [[ -z "$MANAGED_ENV_NAME" ]]; then
+              echo "No Container Apps environment found in $RESOURCE_GROUP_NAME; nothing to approve."
+              exit 0
+            fi
+            export MANAGED_ENV_NAME
+          fi
+          bash ${{ github.workspace }}/scripts/ci/approve_frontdoor_private_link.sh
+
+      # Greenfield only: nothing existed to migrate before the apply.
+      - name: Export resource IDs for a greenfield migration
+        if: env.CNA_MIGRATION_DONE != 'true'
+        env:
+          RESOURCE_GROUP_NAME: ${{ steps.export_ids.outputs.resource_group_name }}
+          CONTAINER_APP_ENVIRONMENT_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
+          DATABASE_SERVER_NAME: ${{ steps.export_ids.outputs.database_server_name }}
+        run: |
+          {
+            echo "MIGRATION_RESOURCE_GROUP_NAME=$RESOURCE_GROUP_NAME"
+            echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CONTAINER_APP_ENVIRONMENT_ID"
+            echo "MIGRATION_DATABASE_SERVER_NAME=$DATABASE_SERVER_NAME"
+            echo "CNA_MIGRATION_READY=true"
+          } >> "$GITHUB_ENV"
+
+      - *wait-for-postgres
+
+      - *run-database-migrations
 
       - name: Restart Container App revisions to pick up updated secrets
         # Key Vault references auto-refresh within 30 minutes when a new secret

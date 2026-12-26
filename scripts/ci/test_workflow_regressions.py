@@ -2455,6 +2455,175 @@ class RetiredWorkerTests(unittest.TestCase):
                     self.assertEqual(outputs["migrator_image"], image("migrator") + "@sha256:" + "3" * 64)
                     self.assertNotIn("worker_image", outputs)
 
+    def run_compare(self, directory, manifest, catalogs, force="false"):
+        """Run 230's compare step against `manifest` and per-env `catalogs`."""
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
+        path = Path(directory) / "latest-build.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        for env_name, catalog in catalogs.items():
+            target = Path(directory) / ".deployment-catalog" / env_name
+            target.mkdir(parents=True)
+            (target / "latest.json").write_text(json.dumps(catalog), encoding="utf-8")
+        output = Path(directory) / "output"
+        script = self.compare_step()
+        self.assertIn("M=/tmp/latest-build.json", script)
+        result = subprocess.run(
+            [BASH, "-e", "-o", "pipefail", "-c", script.replace("M=/tmp/latest-build.json", f"M='{path.as_posix()}'")],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=directory,
+            env={
+                **os.environ,
+                "CORE_OWNER": "acme-core",
+                "CORE_REPO": "cna-core",
+                "DOCKERHUB_NAMESPACE": "example",
+                "FORCE": force,
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return github_output(output.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_image_update_compares_all_three_pinned_references(self):
+        # AWS #207 / AZURE #164: 230 compared only the API sha tag, so an
+        # environment whose catalog recorded a web or migrator from another
+        # build was never reported behind.
+        def ref(role, tag, digit):
+            return f"docker.io/example/cna:{role}-{tag}@sha256:{digit * 64}"
+
+        manifest = {
+            "sha_tag": "sha-abcdef1",
+            "run_id": "1",
+            "images": {role: f"docker.io/example/cna:{role}-sha-abcdef1" for role in ("api", "web", "migrator")},
+            "digests": {
+                "api": "docker.io/example/cna@sha256:" + "1" * 64,
+                "web": "docker.io/example/cna@sha256:" + "2" * 64,
+                "migrator": "docker.io/example/cna@sha256:" + "3" * 64,
+            },
+        }
+        current = {
+            "ai_mode": "byo-api",
+            "api_image": ref("api", "sha-abcdef1", "1"),
+            "web_image": ref("web", "sha-abcdef1", "2"),
+            "migrator_image": ref("migrator", "sha-abcdef1", "3"),
+        }
+
+        def variant(**changes):
+            catalog = dict(current)
+            for key, value in changes.items():
+                if value is None:
+                    del catalog[key]
+                else:
+                    catalog[key] = value
+            return catalog
+
+        cases = (
+            ("all three match", current, "false"),
+            ("stale web tag", variant(web_image=ref("web", "sha-0000000", "9")), "true"),
+            ("web same tag, other digest", variant(web_image=ref("web", "sha-abcdef1", "9")), "true"),
+            ("stale migrator", variant(migrator_image=ref("migrator", "sha-0000000", "9")), "true"),
+            ("catalog predates migrator", variant(migrator_image=None), "true"),
+            ("catalog migrator empty", variant(migrator_image=""), "true"),
+            ("web recorded without digest", variant(web_image="docker.io/example/cna:web-sha-abcdef1"), "true"),
+            ("stale api", variant(api_image=ref("api", "sha-0000000", "9")), "true"),
+        )
+        for label, catalog, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                outputs = self.run_compare(directory, manifest, {"dev": catalog, "prod": catalog})
+                self.assertEqual(outputs["dev_behind"], expected)
+                self.assertEqual(outputs["prod_behind"], expected)
+                # ai_mode is passed through unchanged whether or not it is behind.
+                self.assertEqual(outputs["dev_ai_mode"], "byo-api")
+                self.assertEqual(outputs["prod_ai_mode"], "byo-api")
+
+        with self.subTest(case="never deployed stays skipped"), tempfile.TemporaryDirectory() as directory:
+            outputs = self.run_compare(directory, manifest, {"dev": current}, force="true")
+            self.assertEqual(outputs["dev_behind"], "true")
+            self.assertEqual(outputs["prod_behind"], "false")
+            self.assertEqual(outputs["prod_ai_mode"], "saas")
+
+        with self.subTest(case="manifest without migrator"), tempfile.TemporaryDirectory() as directory:
+            no_migrator = json.loads(json.dumps(manifest))
+            del no_migrator["images"]["migrator"]
+            del no_migrator["digests"]["migrator"]
+            outputs = self.run_compare(directory, no_migrator, {"dev": variant(migrator_image=None)})
+            self.assertEqual(outputs["dev_behind"], "false")
+            self.assertEqual(outputs["migrator_image"], "")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_image_update_refreshes_an_open_prod_request_for_the_same_tag(self):
+        # AWS #207: a digest-only change makes prod behind under the same sha
+        # tag, so the open request with that title must carry the new refs.
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
+        workflow = yaml.safe_load((WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["request-prod"]["steps"][0]["run"]
+        fake_curl = (
+            "#!/usr/bin/env bash\n"
+            'method=GET; prev=""; url=""\n'
+            'for a in "$@"; do [ "$prev" = -X ] && method=$a; case $a in https://*) url=$a;; esac; prev=$a; done\n'
+            'case "$url" in */labels) exit 0;; esac\n'
+            'echo "$method $url" >> "$FAKE_DIR/calls"\n'
+            'if [ "$method" = GET ]; then cat "$FAKE_DIR/issues.json"; else cat > "$FAKE_DIR/sent.json"; '
+            'echo \'{"number":7,"html_url":"https://example.invalid/7"}\'; fi\n'
+        )
+
+        def run(directory, issues):
+            fake = Path(directory)
+            (fake / "curl").write_text(fake_curl, encoding="utf-8", newline="\n")
+            (fake / "issues.json").write_text(json.dumps(issues), encoding="utf-8")
+            env = {
+                **os.environ,
+                "FAKE_DIR": fake.as_posix(),
+                "GH_TOKEN": "",
+                "REPO": "acme/appliance",
+                "SHA_TAG": "sha-abcdef1",
+                "API_IMAGE": "docker.io/example/cna:api-sha-abcdef1@sha256:" + "1" * 64,
+                "WEB_IMAGE": "docker.io/example/cna:web-sha-abcdef1@sha256:" + "2" * 64,
+                "MIGRATOR_IMAGE": "docker.io/example/cna:migrator-sha-abcdef1@sha256:" + "3" * 64,
+                "AI_MODE": "saas",
+                "SOURCE_REPO": "acme/core",
+                "SOURCE_RUN_ID": "1",
+                "RUNNER_TEMP": fake.as_posix(),
+            }
+            prelude = (
+                f"D='{fake.as_posix()}'; if command -v cygpath >/dev/null; then D=$(cygpath -u \"$D\"); fi\n"
+                'chmod +x "$D/curl"; export PATH="$D:$PATH"\n'
+            )
+            result = subprocess.run(
+                [BASH, "-e", "-o", "pipefail", "-c", prelude + script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=directory,
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = (fake / "calls").read_text(encoding="utf-8").split()
+            sent = fake / "sent.json"
+            return calls, json.loads(sent.read_text(encoding="utf-8")) if sent.exists() else None
+
+        title = "Update available for prod: sha-abcdef1"
+        with self.subTest(case="no open request"), tempfile.TemporaryDirectory() as directory:
+            calls, sent = run(directory, [])
+            self.assertIn("POST", calls)
+            body = sent["body"]
+            self.assertIn("web-sha-abcdef1@sha256:" + "2" * 64, body)
+        with self.subTest(case="open request with older digest"), tempfile.TemporaryDirectory() as directory:
+            stale = body.replace("2" * 64, "9" * 64)
+            calls, sent = run(directory, [{"number": 7, "title": title, "body": stale}])
+            self.assertIn("PATCH", calls)
+            self.assertNotIn("POST", calls)
+            self.assertEqual(sent["body"], body)
+        with self.subTest(case="open request already current"), tempfile.TemporaryDirectory() as directory:
+            calls, sent = run(directory, [{"number": 7, "title": title, "body": body}])
+            self.assertEqual(calls, ["GET", "https://api.github.com/repos/acme/appliance/issues?state=open&labels=update-available&per_page=100"])
+            self.assertIsNone(sent)
+
     def test_no_workflow_script_or_template_references_a_worker(self):
         paths = [
             *sorted(WORKFLOWS.glob("*.yml")),
