@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generic CLI failure; other CLI exit statuses pass through unchanged. The
   README gains the backfill steps. Needs a CLI image built from core d7d8b6e
   or later. No new Azure grant.
+- **A database outage no longer restarts the web tier** (#165, AWS #189, core #338).
+  `/api/health` returns 503 while the database is unreachable, and a Container Apps
+  HTTP probe passes only on 200–399, so the web app's HTTP liveness and startup
+  probes failed on it. Both are now TCP checks on the web port; readiness keeps
+  `/api/health`, so a replica leaves the load balancer during the outage and
+  rejoins without a restart. A TCP probe cannot detect a hung event loop that
+  still accepts connections; readiness still removes such a replica from traffic.
+  `scripts/ci/test_container_apps_web_probes.py` pins the shape in `300-validate`.
+  The next `210` run creates one new web revision.
 - **The Terraform guard mutation probe no longer re-runs the PowerShell
   bootstrap tests.** Since #162 the probe ran `test_least_privilege_rbac.py`'s
   `pwsh`-driven classes (about 40 s) for every mutated case, twice, and
