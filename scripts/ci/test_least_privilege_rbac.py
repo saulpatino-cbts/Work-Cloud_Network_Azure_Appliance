@@ -276,6 +276,15 @@ def powershell_code_lines(path):
     return lines
 
 
+# The Terraform guard mutation probe re-runs this guard once per mutated
+# Terraform case; the PowerShell bootstrap behaviour below cannot change
+# under those mutations and runs in its own 300-validate step.
+SKIP_UNDER_TERRAFORM_PROBE = unittest.skipIf(
+    os.environ.get("CNA_TERRAFORM_MUTATION_PROBE") == "1",
+    "PowerShell bootstrap behaviour is not under the Terraform mutation probe",
+)
+
+
 class TerraformRoleAssignmentTests(unittest.TestCase):
     def test_role_assignments_are_discovered(self):
         # Every assertion below is vacuous without blocks to read.
@@ -519,6 +528,7 @@ class DiscoveryScopeTests(unittest.TestCase):
                     )
 
 
+@SKIP_UNDER_TERRAFORM_PROBE
 class GatewayBgpDepthOptInTests(unittest.TestCase):
     """Azure #103: the three POST operations Reader cannot authorize stay opt-in and exact."""
 
@@ -683,6 +693,7 @@ exit 0
     )
 
 
+@SKIP_UNDER_TERRAFORM_PROBE
 class BootstrapSubscriptionRegistryTests(unittest.TestCase):
     def assert_powershell_passes(self, function_names, assertions):
         result = run_bootstrap_powershell_functions(function_names, assertions)
@@ -1293,6 +1304,7 @@ class BootstrapCustomRoleSubscriptionTests(unittest.TestCase):
         self.assertIn("-Roles @($cnaTaRoleName) -Scope $subscriptionScope", source)
 
 
+@SKIP_UNDER_TERRAFORM_PROBE
 class BootstrapJsonArrayCompatibilityTests(unittest.TestCase):
     def assert_powershell_passes(self, function_names, assertions):
         result = run_bootstrap_powershell_functions(function_names, assertions)
@@ -1375,6 +1387,7 @@ try {
 }
 """,
         )
+@SKIP_UNDER_TERRAFORM_PROBE
 class StateAccountRoleTests(unittest.TestCase):
     """Azure #41 and #157: no steady-state grant on the shared state backend can purge it."""
 
@@ -1730,6 +1743,7 @@ STORAGE_ID = "/subscriptions/sub/resourceGroups/rg-tfstate/providers/Microsoft.S
 CONTAINER_ID = STORAGE_ID + "/blobServices/default/containers/tfstate"
 
 
+@SKIP_UNDER_TERRAFORM_PROBE
 @unittest.skipUnless(
     shutil.which("pwsh") or os.environ.get("CI"),
     "pwsh is not installed (it is on ubuntu-latest, where this must run)",
