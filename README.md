@@ -66,6 +66,7 @@ Three documents plus the board; everything long-form is in the core's Wiki.
 ├── 220-fast-redeploy.yml       Image-only rollout for emergencies (does not update the catalog)
 ├── 230-image-update.yml        Picks up new core images: auto-deploys dev, opens the prod request
 ├── 300-validate.yml            CI for this repository: secrets scan, docs guard, terraform fmt/validate
+├── 310-build-engagement-bundle.yml  Build and attest an engagement bundle for 320 (default branch only; no cloud session)
 ├── 320-publish-portal.yml      Publish an engagement's client portal to Azure Blob Storage
 ├── 330-teardown.yml            Delete an environment's resource group with `az group delete` (typed confirmation, reviewed inventory)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
@@ -1153,7 +1154,18 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   what a reviewer reads. The job succeeds only when the group is observably
   gone, never on the deletion request merely being accepted.
 - **Client portal:** `320` publishes an engagement's deliverables to Azure Blob Storage and reports
-  the effective UTC expiry of its direct SAS link in the job summary. Run it only from a private
+  the effective UTC expiry of its direct SAS link in the job summary. Its content comes only from
+  an engagement bundle (AZURE #167, core #351): first run `310 · Build Engagement Bundle` from the
+  default branch with the engagement ID, environment, pinned CLI image and the run ID and name of
+  an artifact in this repository holding the `<engagement_id>/` tree. `310` runs `cna bundle
+  create` with no network and no Azure login, uploads `engagement-bundle-<engagement_id>-<environment>`
+  for seven days and attests it with `actions/attest-build-provenance`. Then dispatch `320` with
+  that `310` run's ID as `bundle_run_id`. Before any Azure login `320` refuses anything but a
+  successful `310` run on the default branch, verifies the attestation with `gh attestation verify
+  --signer-workflow … --source-ref refs/heads/main --deny-self-hosted-runners`, verifies the CLI
+  image signature and extracts the bundle with `cna bundle extract --expected-sha256` (no network);
+  any refusal publishes nothing. The attestation proves what `310` packed and how, not where the
+  source artifact's files were first produced. Run `320` only from a private
   appliance repository. Download the bearer link from the run's `cna-portal-link-<attempt>` artifact
   within one day; the artifact is available to users with repository read access. Do not make the
   repository public while a link artifact exists. The URL is never included in the log or summary.
@@ -1162,6 +1174,18 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   older images do not accept `--record-file`. Azure's seven-day delegation window includes the
   CLI's clock-skew allowance, and Azure can return an earlier key expiry, so the requested lifetime
   is an upper bound. The separate 30-day `/api/portal/<token>` link comes from the appliance UI.
+- **Client-portal retention (DD-019, core #350):** the CLI writes a write-once
+  `.cna-first-delivery.json` marker into the publish container after the first successful portal
+  upload and never rewrites it; republishing does not restart the 90-day window. When `320` fails
+  with **exit 3** ("Retention window closed or first-delivery backfill needed"), the window has
+  closed or the marker is missing, malformed, names another engagement, is future-dated or could
+  not be read. Do not retry and do not delete the marker. For an engagement delivered before this
+  change, run `cna publish backfill-first-delivery --cloud azure --storage-account <account>
+  --container <container> --evidence <RFC3339>` (a dry run) from the pinned CLI image, record the
+  evidence and the decision on a board issue, then repeat it with `--apply --board-decision
+  <issue>`; it never overwrites an existing marker. Retention cleanup keeps the marker and deletes
+  nothing for an engagement without one. The publish identity's existing blob read and write on
+  the container cover the marker; no new grant is needed.
 
 ---
 
