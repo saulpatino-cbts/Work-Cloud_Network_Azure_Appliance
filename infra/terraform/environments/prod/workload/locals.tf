@@ -140,7 +140,9 @@ locals {
 # local.ai_mode_env_vars, so the two tiers always carry the same value.
 resource "terraform_data" "ai_config_epoch" {
   triggers_replace = {
-    mode      = var.ai_mode
-    providers = var.ai_mode == "saas" ? [] : sort(distinct(var.byo_ai_providers))
+    mode = var.ai_mode
+    # toset(): the set, not its order. The env var itself is never sorted
+    # (the Core reads its order as the tie-break).
+    providers = var.ai_mode == "saas" ? toset([]) : toset(var.byo_ai_providers)
   }
 }
