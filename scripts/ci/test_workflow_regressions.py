@@ -2282,6 +2282,8 @@ class PortalPublishExpiryTests(unittest.TestCase):
                 ('{"expires_at":"not-a-timestamp"}', "0", sas),
                 ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", sas),
                 (record, "2", sas), (record, "0", sas.replace("fixture.blob", "other.blob")),
+                (record, "0", sas.removesuffix("fixture%3D")),
+                (record, "0", f"{sas}&sig=duplicate"),
             ):
                 with self.subTest(fixture=fixture, status=status, url=url):
                     summary.write_text("", encoding="utf-8")
@@ -2310,6 +2312,7 @@ class PortalPublishExpiryTests(unittest.TestCase):
                         self.assertEqual(contents, "")
                         self.assertNotIn("::notice::", result.stdout)
                         self.assertNotIn("::add-mask::", result.stdout)
+                        self.assertFalse(link_file.exists())
                         if fixture != record:
                             self.assertIn("no valid expiry", result.stdout)
                         elif status == "0":

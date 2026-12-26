@@ -354,9 +354,16 @@ jobs:
           mapfile -t portal_urls < <(sed -n 's/^   Portal URL: //p' "$publish_dir/cli-output")
           portal_url="${portal_urls[0]:-}"
           sas_pattern='^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[^/?#[:space:]]+/index\.html\?[^#[:space:]]+$'
+          IFS='&' read -r -a sas_fields <<< "${portal_url#*\?}"
+          signatures=()
+          for field in "${sas_fields[@]}"; do
+            if [[ "$field" == sig || "$field" == sig=* ]]; then
+              signatures+=("$field")
+            fi
+          done
           if [[ "${#portal_urls[@]}" != 1 || ! "$portal_url" =~ $sas_pattern ||
                 "$portal_url" != "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/"* ||
-                "$portal_url" != *'&sig='* ]]; then
+                "${#signatures[@]}" != 1 || "${signatures[0]:-}" != sig=?* ]]; then
             echo "::error::The portal CLI did not return exactly one valid Azure Blob SAS; no direct link was delivered."
             exit 1
           fi
