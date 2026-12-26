@@ -370,23 +370,21 @@ resource "azurerm_role_assignment" "uai_foundry_user" {
 
 
 module "security" {
-  frontdoor_custom_domain_host_name = endswith(var.nextauth_url, ".azurefd.net") ? "" : trimprefix(var.nextauth_url, "https://")
-  # #156: null unless CNA_AZURE_DNS_ZONE_ID is set; the module validates it.
-  frontdoor_custom_domain_dns_zone_id = var.azure_dns_zone_id
-  frontdoor_certificate_pfx_path      = var.frontdoor_certificate_pfx_path
-  frontdoor_certificate_pfx_password  = var.frontdoor_certificate_pfx_password
-  source                              = "../../../modules/security"
-  resource_group_name                 = data.azurerm_resource_group.this.name
-  location                            = data.azurerm_resource_group.this.location
-  name_prefix                         = local.name_prefix
-  key_vault_id                        = module.identity.key_vault_id
-  key_vault_name                      = module.identity.key_vault_name
-  api_container_app_id                = module.compute.api_id
-  api_container_app_fqdn              = module.compute.api_fqdn
-  web_container_app_id                = module.compute.web_id
-  web_container_app_fqdn              = module.compute.web_fqdn
-  container_app_environment_id        = module.compute.container_app_environment_id
-  frontdoor_private_link_enabled      = true
+  frontdoor_custom_domain_host_name  = endswith(var.nextauth_url, ".azurefd.net") ? "" : trimprefix(var.nextauth_url, "https://")
+  frontdoor_certificate_pfx_path     = var.frontdoor_certificate_pfx_path
+  frontdoor_certificate_pfx_password = var.frontdoor_certificate_pfx_password
+  source                             = "../../../modules/security"
+  resource_group_name                = data.azurerm_resource_group.this.name
+  location                           = data.azurerm_resource_group.this.location
+  name_prefix                        = local.name_prefix
+  key_vault_id                       = module.identity.key_vault_id
+  key_vault_name                     = module.identity.key_vault_name
+  api_container_app_id               = module.compute.api_id
+  api_container_app_fqdn             = module.compute.api_fqdn
+  web_container_app_id               = module.compute.web_id
+  web_container_app_fqdn             = module.compute.web_fqdn
+  container_app_environment_id       = module.compute.container_app_environment_id
+  frontdoor_private_link_enabled     = true
   # Prevention mode — signed off per GitHub issue #111. The /auth/* exclusion
   # set (QueryStringArgNames + RequestHeaderNames) is the approved mitigation;
   # any residual false positive on the sign-in POST body surfaces as a Block
@@ -397,6 +395,9 @@ module "security" {
   storage_account_id         = module.storage.storage_account_id
   storage_account_name       = module.storage.storage_account_name
   foundry_account_id         = local.foundry_account_id # null in byo-api: no Foundry private endpoint
+
+  # #156: null unless CNA_AZURE_DNS_ZONE_ID is set; the module validates it.
+  frontdoor_custom_domain_dns_zone_id = var.azure_dns_zone_id
 }
 
 # App-level diagnostics only. Firewall/NSG diagnostics and VNet flow logs are
