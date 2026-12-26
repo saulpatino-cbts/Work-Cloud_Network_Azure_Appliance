@@ -115,6 +115,10 @@ if [[ "$MODE" == deploy || "$MODE" == drift ]]; then
     Standard|DataZoneStandard|GlobalStandard) ;;
     *) fail "FOUNDRY_CHAT_DEPLOYMENT_SKU must be Standard, DataZoneStandard or GlobalStandard." ;;
   esac
+  # R-021 deploy gate (AZURE #32, core #179): byo-api deploys only when the
+  # owner has set CNA_ENABLE_BYO_API=true. Unset means false; anything else fails.
+  enable_byo_api="${CNA_ENABLE_BYO_API:-false}"
+  case "$enable_byo_api" in true|false) ;; *) fail "CNA_ENABLE_BYO_API must be true or false." ;; esac
   if [[ -n "${FOUNDRY_CHAT_MODEL_NAME:-}${FOUNDRY_CHAT_MODEL_VERSION:-}" ]]; then
     required FOUNDRY_CHAT_MODEL_NAME
     required FOUNDRY_CHAT_MODEL_VERSION
@@ -190,6 +194,8 @@ if [[ "$MODE" == deploy ]]; then
       validate_foundry_residency
       ;;
     byo-api)
+      [[ "$enable_byo_api" == true ]] ||
+        fail "ai_mode byo-api requires CNA_ENABLE_BYO_API=true, set only after the owner approves BYO for this appliance (AZURE #32, core #179)."
       printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -e '
         type == "array" and length > 0 and length == (unique | length)
         and all(.[]; . == "anthropic" or . == "openai")
@@ -215,5 +221,11 @@ if [[ "${2:-}" == --export ]]; then
     if [[ -n "${!setting:-}" ]]; then printf 'TF_VAR_%s=%s\n' "${setting,,}" "${!setting}" >> "$GITHUB_ENV"; fi
   done
   printf 'TF_VAR_byo_ai_providers=%s\n' "$(printf '%s' "${CNA_BYO_AI_PROVIDERS:-[]}" | jq -c .)" >> "$GITHUB_ENV"
+  # Drift plans model what is deployed: a recorded byo-api release already
+  # passed the deploy gate, so drift does not re-ask the owner's flag.
+  if [[ "$MODE" == drift ]]; then
+    if [[ "$drift_ai_mode" == byo-api ]]; then enable_byo_api=true; else enable_byo_api=false; fi
+  fi
+  printf 'TF_VAR_enable_byo_api=%s\n' "$enable_byo_api" >> "$GITHUB_ENV"
 fi
 echo "Client configuration validated (${MODE}); no cloud operations performed."

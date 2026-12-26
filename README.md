@@ -421,6 +421,7 @@ with only the permissions each needs.
 | `FOUNDRY_LOCATION` (Variable, `saas`) | Explicit client-approved region with quota; no inherited development-region default |
 | `FOUNDRY_ACCOUNT_NAME`, `FOUNDRY_PROJECT_NAME` (Variables) | Empty derives names only for greenfield. **Upgrades must set the existing names**, including historical suffixes; a recorded SaaS deployment requires both before login, and cloud discovery refuses missing/mismatched existing account names before workload planning |
 | `CNA_BYO_AI_PROVIDERS` (Variable, `byo-api`) | Explicit JSON array, e.g. `["openai"]` or `["anthropic","openai"]`, approved by client Security/data owner; no keys |
+| `CNA_ENABLE_BYO_API` (Variable, `byo-api`) | R-021 deploy gate ([#32](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/32), [Core #179](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)). Unset means `false`; `210` and Terraform refuse `byo-api` unless it is exactly `true`, and any other value fails. Set it only after the owner approves BYO for this appliance |
 | `CNA_AI_ENGINE_DEFAULT` (Variable, `byo-api`) | One of the approved providers; invalid/missing choices fail rather than silently selecting a provider |
 | `LOCAL_ADMIN_PASSWORD` (optional Secret) | Leave **unset** (#38: Entra-only administration). Only with client owner approval: a supported PBKDF2 hash (`pbkdf2$sha256$210000$...`), never plaintext. Removing it stops new seeding but does not revoke an existing DB-backed login; durable revocation is a Core change |
 
@@ -517,7 +518,12 @@ with the core owner before treating break-glass as disabled.
 
 Use `saas` for new client deployments until Security and the Core owner approve the BYO key
 lifecycle, save-time probe and runtime enforcement ([Core R-011](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)).
-In `byo-api`, only the explicitly selected providers' exact API FQDNs are added to the platform
+`byo-api` also requires the R-021 flag `CNA_ENABLE_BYO_API=true`; without it `210` and
+Terraform refuse the deploy and no provider egress rule is created. Drift plans (`350`/`360`)
+take the flag from the recorded catalog mode instead.
+In `byo-api`, only the explicitly selected providers' exact API FQDNs, plus
+`learn.microsoft.com` for the Core's fixed, non-customer-data Microsoft Learn citation queries
+(Core #305), are added to the platform
 HTTPS egress rules. No wildcard or arbitrary hostname is accepted. API keys are entered only on
 the app's AI Engine page by an authorized admin, never in Terraform, workflow inputs, repo
 Variables, or this runbook. This selection configures Azure network rules only; it is not
@@ -546,6 +552,14 @@ Run `210` so platform network rules and both API/web revisions receive the match
 list intentionally blocks BYO in the new runtime; it must not fall back to keys already stored
 in the database. Verify both revisions and Core's negative-provider tests before client traffic.
 This upgrade does not change `ai_mode`, rotate keys or alter SaaS behavior.
+
+**BYO data-egress re-acknowledgement (Core #305):** after the first `byo-api` deploy of an image
+at or after `sha-8b990c2`, an admin must re-acknowledge data egress once on Admin → AI Engine;
+earlier acknowledgements are invalid and BYO stays blocked until then. Changing
+`CNA_BYO_AI_PROVIDERS`, leaving `byo-api`, or saving/clearing a key withdraws the acknowledgement
+again (reverting the list does not restore it). `CNA_AI_MODE` and `CNA_BYO_AI_PROVIDERS` must be
+identical on web and api — both come from one Terraform map, pinned by the workload roots'
+`terraform test` — or each tier withdraws the other's acknowledgement.
 
 **AWS assessment from this appliance (core #193).** Images from core #193 onward add a keyless
 AWS discovery mode, but only for AWS-hosted appliances. This appliance runs with

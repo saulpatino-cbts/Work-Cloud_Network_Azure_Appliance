@@ -86,6 +86,7 @@ variables {
   credential_encryption_key   = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
   # byo-api: the mode in which cna-api holds the keyring as well as cna-web.
   ai_mode           = "byo-api"
+  enable_byo_api    = true
   byo_ai_providers  = ["openai"]
   ai_engine_default = "openai"
 }
@@ -915,5 +916,18 @@ run "deleting_the_previous_secret_keeps_the_rollout_in_consumer_templates" {
   assert {
     condition     = !contains(module.compute.web_secret_names, "credential-encryption-keys-previous") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
     error_message = "The retained rollout marker must not keep the previous secret configured."
+  }
+}
+
+# AZURE #32 / core #305: web and api must carry the same AI mode contract, or
+# each tier withdraws the other's BYO data-egress acknowledgement on startup.
+run "ai_mode_contract_is_identical_on_web_and_api" {
+  command = plan
+  assert {
+    condition = length(setintersection(
+      keys(local.ai_mode_env_vars),
+      setunion(keys(local.azure_ai_env_vars), keys(local.image_update_env_vars), keys(local.credential_keyring_env_vars)),
+    )) == 0 && contains(keys(local.ai_mode_env_vars), "CNA_BYO_AI_PROVIDERS")
+    error_message = "No map merged beside local.ai_mode_env_vars may redefine CNA_AI_MODE, CNA_BYO_AI_PROVIDERS or the rest of the mode contract; web and api must see it unchanged (scripts/ci/test_ai_mode_contract_parity.py pins the merges)."
   }
 }
