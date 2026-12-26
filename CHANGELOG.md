@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **`320` reports the core's retention refusal as one** (#166, core #350,
+  AWS #225). A CLI exit 3 — the DD-019 90-day window from the write-once
+  first-delivery marker has closed, or the marker is missing, malformed,
+  foreign, future-dated or unreadable — now fails the step with exit 3 and
+  "Retention window closed or first-delivery backfill needed" instead of the
+  generic CLI failure; other CLI exit statuses pass through unchanged. The
+  README gains the backfill steps. Needs a CLI image built from core d7d8b6e
+  or later. No new Azure grant.
 - **The Terraform guard mutation probe no longer re-runs the PowerShell
   bootstrap tests.** Since #162 the probe ran `test_least_privilege_rbac.py`'s
   `pwsh`-driven classes (about 40 s) for every mutated case, twice, and
