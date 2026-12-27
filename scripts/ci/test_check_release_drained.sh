@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Offline cases for scripts/ci/check_release_drained.sh (CORE #341 release
+# boundary). `az` and `sleep` are mocks; no Azure call is made.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+GATE="$ROOT/scripts/ci/check_release_drained.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+export MOCK_DIR="$TMP" PATH="$TMP:$PATH" DRAIN_ATTEMPTS=2 DRAIN_SLEEP_SECONDS=0
+cat > "$TMP/az" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$MOCK_DIR/calls"
+key=""
+case "$*" in
+  "containerapp list "*) key=apps ;;
+  "containerapp show --name "*) key="show-$4" ;;
+  "containerapp revision list --name "*) key="revisions-$5" ;;
+  "containerapp job list "*) key=jobs ;;
+  "containerapp job execution list --name "*) key="executions-$6" ;;
+  *) echo "Unexpected mocked command: $*" >&2; exit 99 ;;
+esac
+[[ -f "$MOCK_DIR/fail-$key" ]] && exit 1
+cat "$MOCK_DIR/$key"
+MOCK
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+chmod +x "$TMP/az" "$TMP/sleep"
+
+RG=rg-cna-dev-eus2
+WEB=cna-dev-eus2-ca-web
+NEW=docker.io/ns/cna:web-sha-bbbbbbb
+OLD=docker.io/ns/cna:web-sha-aaaaaaa
+
+revision() { # name active traffic replicas image
+  printf '{"name":"%s","properties":{"active":%s,"trafficWeight":%s,"replicas":%s,"template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$@"
+}
+execution() { printf '{"name":"%s","properties":{"status":"%s"}}' "$@"; }
+
+reset() {
+  rm -f "$TMP"/*.json "$TMP"/fail-* "$TMP"/apps "$TMP"/show-* "$TMP"/revisions-* "$TMP"/jobs "$TMP"/executions-*
+  printf '[{"name":"%s"},{"name":"cna-dev-eus2-ca-api"}]' "$WEB" > "$TMP/apps"
+  printf '[{"name":"cna-web","image":"%s"}]' "$NEW" > "$TMP/show-$WEB"
+  printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+  printf '[{"name":"job-migrate-100"},{"name":"job-aiprobe-100"}]' > "$TMP/jobs"
+  printf '[%s]' "$(execution job-migrate-100-x Succeeded)" > "$TMP/executions-job-migrate-100"
+  : > "$TMP/calls"
+}
+pass() {
+  if ! bash "$GATE" "$@" > "$TMP/output" 2>&1; then
+    cat "$TMP/output" >&2; echo "Expected the gate to pass: $CASE" >&2; exit 1
+  fi
+}
+fail() { # expected-error-substring args...
+  local want="$1"; shift
+  if bash "$GATE" "$@" > "$TMP/output" 2>&1; then
+    cat "$TMP/output" >&2; echo "Expected the gate to fail: $CASE" >&2; exit 1
+  fi
+  if ! grep -q '::error::' "$TMP/output" || ! grep -qF -- "$want" "$TMP/output"; then
+    cat "$TMP/output" >&2; echo "Missing ::error:: '$want': $CASE" >&2; exit 1
+  fi
+}
+
+CASE="drained environment"; reset; pass "$RG" "$WEB"
+grep -q "containerapp revision list --name $WEB --resource-group $RG --all" "$TMP/calls"
+grep -q "containerapp job execution list --name job-migrate-100" "$TMP/calls"
+if grep -q "job-aiprobe-100" <(grep 'execution list' "$TMP/calls"); then
+  echo "Only job-migrate-* executions are the migrator's: $CASE" >&2; exit 1
+fi
+
+CASE="greenfield: no web app, no jobs"; reset; printf '[]' > "$TMP/apps"; printf '[]' > "$TMP/jobs"; pass "$RG" "$WEB"
+
+CASE="web app discovered by suffix without a name"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" true 0 1 "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG"
+
+CASE="older revision still has replicas"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 2 "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+[[ "$(grep -c 'revision list' "$TMP/calls")" == 2 ]]
+
+CASE="older revision still has traffic"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 50 1 "$NEW")" "$(revision "$WEB--old" true 50 0 "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
+CASE="inactive revision of the live image still has replicas"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--prev" false 0 1 "$NEW")" > "$TMP/revisions-$WEB"
+fail "$WEB--prev" "$RG" "$WEB"
+
+CASE="unreported replica count blocks"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 null "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
+CASE="older revision drains while waiting"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 1 "$OLD")" > "$TMP/revisions-$WEB"
+cat > "$TMP/sleep" <<SLEEP
+#!/usr/bin/env bash
+printf '[%s,%s]' '$(revision "$WEB--new" true 100 1 "$NEW")' '$(revision "$WEB--old" false 0 0 "$OLD")' > "$TMP/revisions-$WEB"
+SLEEP
+pass "$RG" "$WEB"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+
+for status in Running Processing Unknown ""; do
+  CASE="migrator execution in status '${status}'"; reset
+  printf '[%s,%s]' "$(execution job-migrate-90-a Succeeded)" "$(execution job-migrate-90-b "$status")" > "$TMP/executions-job-migrate-100"
+  fail "job-migrate-90-b" "$RG" "$WEB"
+done
+
+CASE="ambiguous live web image"; reset
+printf '[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]' "$NEW" "$OLD" > "$TMP/show-$WEB"
+fail "exactly one cna-web" "$RG" "$WEB"
+
+for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
+  CASE="az read failure: $key"; reset; : > "$TMP/fail-$key"
+  fail "failed" "$RG" "$WEB"
+  [[ "$(grep -c "" "$TMP/calls")" -le 5 ]]
+done
+
+for key in apps "revisions-$WEB" jobs executions-job-migrate-100; do
+  CASE="non-array answer: $key"; reset; printf '{"error":"x"}' > "$TMP/$key"
+  fail "not the JSON array" "$RG" "$WEB"
+done
+
+CASE="no resource group"; reset; fail "no resource group" ""
+
+echo "check_release_drained.sh: all cases passed."

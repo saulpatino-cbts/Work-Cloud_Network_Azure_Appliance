@@ -95,6 +95,11 @@ jobs:
         run: bash scripts/ci/test_assert_distinct_azure_subscriptions.sh
       - name: Runner firewall lease regression tests
         run: bash scripts/ci/test_runner_firewall_window.sh
+      - name: Release drain gate cases (CORE #341)
+        # Offline; az and sleep are mocks. Needs jq (on the hosted runner).
+        run: |
+          bash -n scripts/ci/check_release_drained.sh
+          bash scripts/ci/test_check_release_drained.sh
       - name: Bootstrap preflight regression tests
         run: bash scripts/ci/test_bootstrap_preflight.sh
       - name: Destructive plan guard regression tests

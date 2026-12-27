@@ -1137,6 +1137,23 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   `[rate-limit] store unavailable` in the web logs means the migration was not applied. The
   declared limits now hold once per appliance rather than per web replica, so they can be
   reached sooner under load-balanced traffic.
+- **Release boundary for break-glass revocation (CORE #341, Core PR #356):** the migrator
+  carries the reconciler that keeps a revoked local-admin login revoked, and it must not run
+  while an older release can still act on the database. Directly before each copy of
+  `Run database migrations`, `210` runs `scripts/ci/check_release_drained.sh` against the
+  workload resource group and **fails closed** unless (a) in every `*-ca-web` Container App only
+  an active revision running the app's live `cna-web` image has traffic or replicas — a
+  superseded revision still draining, or one whose traffic or replica count is not reported,
+  blocks — and (b) no execution of any `job-migrate-*` job is in a state other than `Succeeded`,
+  `Failed` or `Stopped`. The gate runs before this run creates its own job, so a still-running
+  execution from an earlier attempt of the same run blocks too. It polls (30 × 10 s by default)
+  so a normal drain is waited for; any `az` or JSON read failure stops the run with `::error::`
+  and is never skipped. A resource group with no web app and no migrator job (greenfield)
+  passes. **Once revocation is relied on, never roll back to a web/migrator pair older than the
+  Core PR #356 merge**, by `210` rollback or a `220` web swap: an older migrator would re-seed the
+  revoked login and an older web image would honour it. That floor is not yet enforced; it will
+  be raised through the byte-shared `scripts/ci/check_rollback_schema_floor.py`, which comes from
+  the AWS appliance, after #356 merges. Until then, choose rollback targets by hand.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release

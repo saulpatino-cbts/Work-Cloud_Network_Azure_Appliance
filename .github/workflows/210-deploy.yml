@@ -2342,6 +2342,25 @@ jobs:
             [ $i -lt 36 ] && sleep 10 || { echo "::error::Timed out waiting for server Ready"; exit 1; }
           done
 
+      # CORE #341 release boundary (Core PR #356). The migrator image carries
+      # the break-glass revocation reconciler, which must not run while an
+      # older release can still act on the database: a superseded cna-web
+      # revision that still has traffic or replicas, or a migrator execution
+      # from an older run that is still going. Placed directly before each
+      # copy of the migration so both the pre-apply and the post-apply
+      # (greenfield / registry switch) paths are gated; fails closed on any
+      # unread answer. scripts/ci/check_release_drained.sh holds the rule and
+      # scripts/ci/test_check_release_drained.sh its cases.
+      - &check-release-drained
+        name: Check older web and migrator releases are drained
+        if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
+        run: |
+          WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
+          bash "$GITHUB_WORKSPACE/scripts/ci/check_release_drained.sh" "$RESOURCE_GROUP_NAME" "$WEB_APP"
+
       - &run-database-migrations
         name: Run database migrations
         if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
@@ -2832,6 +2851,8 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - *wait-for-postgres
+
+      - *check-release-drained
 
       - *run-database-migrations
 
