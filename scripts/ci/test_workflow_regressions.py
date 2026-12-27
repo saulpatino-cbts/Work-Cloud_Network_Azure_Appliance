@@ -3239,6 +3239,7 @@ class PortalBundleTrustTests(unittest.TestCase):
             self.index(lambda s: s.get("id") == "bundle_run"),
             self.index(lambda s: s.get("name") == "Download the engagement bundle"),
             self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
+            self.index(lambda s: s.get("name") == "Azure login for the vendor ACR pull"),
             self.index(lambda s: '"$REGISTRY_SCRIPT" verify cli' in str(s.get("run", ""))),
             self.index(lambda s: s.get("name") == "End the ACR pull session"),
             self.index(lambda s: s.get("name") == "Extract the verified bundle"),
@@ -8119,6 +8120,54 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         for name in ("Pull CNA image", "Extract the verified bundle", "Run cna publish"):
             with self.subTest(step=name):
                 self.assertEqual(workflow_step(file, "publish", name)["env"]["CLI_IMAGE"], "${{ steps.cli.outputs.image }}")
+
+    def test_320_ends_the_acr_session_or_stops_before_extraction(self):
+        """Every cleanup is attempted and any failure, or a surviving Azure
+        session or registry credential, fails the step (AZURE #167)."""
+        step = workflow_step("320-publish-portal.yml", "publish", "End the ACR pull session")
+        host = self.ACR.split("/", 1)[0]
+        calls = self.bin / "cleanup.log"
+        self.stub(
+            "az",
+            f'echo "az $*" >> "{calls.as_posix()}"\n'
+            'case "$1 $2" in\n'
+            '  "logout --only-show-errors") exit "${AZ_LOGOUT_RC:-0}" ;;\n'
+            '  "account clear") exit "${AZ_CLEAR_RC:-0}" ;;\n'
+            '  "account show") exit "${AZ_SHOW_RC:-1}" ;;\n'
+            "esac\n"
+            "exit 9\n",
+        )
+        self.stub(
+            "docker",
+            f'echo "docker $*" >> "{calls.as_posix()}"\n'
+            '[ "$1" = logout ] || exit 9\n'
+            'exit "${DOCKER_LOGOUT_RC:-0}"\n',
+        )
+        config_dir = self.bin / "docker-config"
+        config_dir.mkdir(exist_ok=True)
+        cases = (
+            ("clean teardown", {}, None, 0),
+            ("az logout fails", {"AZ_LOGOUT_RC": "1"}, None, 1),
+            ("az account clear fails", {"AZ_CLEAR_RC": "1"}, None, 1),
+            ("docker logout fails", {"DOCKER_LOGOUT_RC": "1"}, None, 1),
+            ("azure session survives", {"AZ_SHOW_RC": "0"}, None, 1),
+            ("registry credential survives", {}, {"auths": {host: {}}}, 1),
+            ("other registry credentials are not this one", {}, {"auths": {"ghcr.io": {}}}, 0),
+        )
+        for label, env, config, expected in cases:
+            with self.subTest(case=label):
+                calls.unlink(missing_ok=True)
+                (config_dir / "config.json").unlink(missing_ok=True)
+                if config is not None:
+                    (config_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                result = self.run_script(
+                    step["run"],
+                    {"CLI_REPOSITORY": self.ACR, "DOCKER_CONFIG": config_dir.as_posix(), **env},
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                log = calls.read_text(encoding="utf-8")
+                for call in ("az logout", "az account clear", f"docker logout {host}", "az account show"):
+                    self.assertIn(call, log, "every cleanup is attempted")
 
     def test_320_verifies_and_pulls_the_cli_from_the_resolved_registry(self):
         workspace = self.bin / "ws320"

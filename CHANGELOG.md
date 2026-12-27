@@ -19,9 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registry credential end before the bundle is extracted (AZURE #167); it no
   longer requires `IMAGE_REGISTRY_FALLBACK=dockerhub`. `210`, `220` and `320`
   take a shared per-run `registry_fallback` input (`none` | `dockerhub`), which
-  wins over the standing variable when it is `dockerhub`. Docker Hub mode now
+  wins over the standing variable when it is `dockerhub` (both values are
+  validated first, and a forced fallback no longer trips over a malformed
+  `VENDOR_ACR_REPOSITORY`). Docker Hub mode now
   also compares the served digest and requires the SPDX SBOM before the
-  signature check. The prod workload root gains the dev root's
+  signature check, and in both modes the SBOM payload itself is fetched and must
+  decode to an SPDX document. `320` attempts every ACR cleanup and stops before
+  extraction if any fails or an Azure session or registry credential survives. The prod workload root gains the dev root's
   `image_registry` tftest, and the dead workload `firewall_application_rule_fqdns`
   local and its helpers are removed (no plan change). Owner registry setup moved
   to runbook #171 section I.

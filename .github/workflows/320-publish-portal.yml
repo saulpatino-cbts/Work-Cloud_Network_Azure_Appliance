@@ -384,13 +384,24 @@ jobs:
         env:
           CLI_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
         run: |
-          az logout --only-show-errors 2>/dev/null || true
-          az account clear --only-show-errors 2>/dev/null || true
-          docker logout "${CLI_REPOSITORY%%/*}" > /dev/null 2>&1 || true
+          set -uo pipefail
+          # Every cleanup is attempted; any failure stops the job before the
+          # bundle is extracted.
+          host="${CLI_REPOSITORY%%/*}"
+          failed=0
+          az logout --only-show-errors || { echo "::error::az logout failed."; failed=1; }
+          az account clear --only-show-errors || { echo "::error::az account clear failed."; failed=1; }
+          docker logout "$host" || { echo "::error::docker logout ${host} failed."; failed=1; }
           if az account show --only-show-errors > /dev/null 2>&1; then
             echo "::error::An Azure session survived the ACR pull; refusing to extract the bundle next to it."
-            exit 1
+            failed=1
           fi
+          config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          if [ -f "$config" ] && jq -e --arg h "$host" '(.auths // {}) | has($h)' "$config" > /dev/null; then
+            echo "::error::A registry credential for ${host} survived docker logout; refusing to extract the bundle next to it."
+            failed=1
+          fi
+          exit "$failed"
       # The signed CLI re-checks the bundle against the digest the attestation
       # proved and refuses (exit 3, nothing left behind) any unsafe member,
       # link, device, size, manifest or scope mismatch. No network, no cloud
