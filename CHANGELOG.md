@@ -33,6 +33,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `image_registry` runs in both workload roots, and by
   `scripts/ci/test_api_identity_wiring.py`; live RBAC propagation is not
   tested.
+- **The `210` BYO exit guard also reads the live Container Apps (#201,
+  mirroring
+  [AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)).**
+  The workload state and the release catalog are both written by an apply, so
+  a failed apply could leave them saying `saas` while BYO-capable replicas
+  still serve. When `ai_mode` is `saas`, both guard steps now read the web and
+  api apps with `az containerapp show` and `az containerapp revision list
+  --all` (names from the workload state's `resource_group_name`/`web_name`
+  outputs, else the Key Vault step's RG derivation) and pass the answers to
+  `refuse_byo_api_exit.py` through the new `--live-dir`/`--live-app`
+  arguments. An app template or an **active** revision with
+  `CNA_AI_MODE=byo-api` counts as leaving `byo-api` and is refused unless
+  `CNA_BYO_EXIT_CONFIRMED` is `true`, naming the app or revision; inactive
+  revisions are ignored. `ResourceNotFound`/`ResourceGroupNotFound` is a
+  greenfield and passes; any other `az` failure, a missing read or unparseable
+  output fails closed, and no environment value other than the mode is ever
+  printed. `apply_platform` now installs the containerapp CLI extension (the
+  `apply` job's step, shared by anchor) before the guard.
+- **`210` refuses leaving `byo-api` until the BYO credentials are confirmed
+  removed (#198, mirroring
+  [AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)
+  / [AWS PR #244](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/244)).**
+  In `saas` no job carries the database together with every keyring the
+  Core #346 BYO cutover needs, so stored BYO credentials must be removed on
+  Admin → AI Engine while still in `byo-api`. The new
+  `scripts/ci/refuse_byo_api_exit.py` runs in `apply_platform` immediately
+  before the #181 keyring mode-transition check (so before the platform apply)
+  and refuses a release whose requested `ai_mode` is `saas` while the workload
+  state's `ai_mode` output or the release catalog's `latest.json` records
+  `byo-api`, unless the new variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`
+  (the owner decision, the same as on AWS #243: no maintenance task). Empty or
+  `false` refuses with the recovery steps; any other value fails every run; an
+  unused `true` logs a warning to delete it. A state with resources but no
+  readable `ai_mode` (or a state without resources whose `ai_mode` output is
+  unknown), a malformed catalog or an unknown mode fails closed. The
+  `apply` job reruns the check after its approval and before the pre-apply
+  database migration and the workload apply, so a
+  confirmation revoked (set to `false`) during prod's approval wait still stops
+  the release before it changes the schema or the workload; the platform is already applied with `saas` inputs by
+  then, so BYO provider egress is gone until the exit finishes or `210` reruns
+  in `byo-api`. `230` replays the recorded mode and is unchanged. Tests:
+  `test_refuse_byo_api_exit.py` (run by `300`) and `ByoExitGuardWiringTests`.
+  README: [Leaving `byo-api`](README.md#leaving-byo-api), whose step 5 also
+  has the owner confirm, before lifting the BYO freeze, that the web
+  Container App runs only the revision `210` just created and no older
+  revision is still active or holds replicas, since a green `210` does not
+  prove that (mirroring
+  [AWS PR #246](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/246)).
+  The runbook also requires Core #357 images for the `byo-api` rerun, the
+  #188 `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` confirmation with the exit,
+  and documents rebuilding in `saas` after a `330-teardown`.
 - **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
   runs the new `scripts/ci/check_release_drained.sh` directly before both
   copies of `Run database migrations` (pre-apply and post-apply), mirroring the
