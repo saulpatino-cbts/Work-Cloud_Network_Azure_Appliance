@@ -11,6 +11,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
+  runs the new `scripts/ci/check_release_drained.sh` directly before both
+  copies of `Run database migrations` (pre-apply and post-apply), mirroring the
+  AWS appliance's migration drain gate (AWS #235). It checks migrators first
+  and fails closed unless no `job-migrate-*` execution is still running, every
+  `cna-web` app is fully drained (no active revision, no traffic or replicas)
+  or on a single completed revision (one active revision, `Provisioned`), and every `cna-web` revision not running the serving image (read
+  from the revisions that carry traffic, not from the desired template) is
+  inactive with no traffic or replicas. It waits up to the
+  `MIGRATION_DRAIN_TIMEOUT_SECONDS` repository variable (whole seconds 0–1800,
+  default 600, polled every 15 s; an out-of-range or overflowing value fails;
+  a clean answer that arrives after the deadline does not count, not even the
+  first probe's, unless the timeout is 0 — as in AWS #241);
+  every read failure, including an empty or multi-document `az` answer or an
+  app or job without a name, stops the run. An extra active `Failed` revision
+  with no traffic or replicas is named as safe to deactivate. It does not drain the
+  live web revision, which before the apply is still the previous release, so
+  the #356 rollout needs a human-scheduled cutover (AZURE #191); README asks
+  for `AUTO_UPDATE_DEV=false` until then, because `230` would otherwise roll
+  the merged #356 to dev. Offline cases: `scripts/ci/test_check_release_drained.sh`, run by
+  `300-validate`; `scripts/ci/test_fast_web_redeploy.py` pins the gate's place.
+  README → Everything else records the release boundary: once break-glass
+  revocation is relied on, no `210` rollback and no `220` web swap (all `220`
+  web images are pre-#356) to a web/migrator pair older than the #356 merge.
+- **Third schema floor: core `44003d0`** (CORE #341, Core PR #356; mirror of
+  AWS #235). The byte-shared `scripts/ci/check_rollback_schema_floor.py` and
+  `scripts/ci/test_check_rollback_schema_floor.py` are copied from the AWS
+  appliance and their digests updated in `scripts/ci/sibling_shared_files.py`,
+  so `210` (release and rollback) and `220` refuse any image whose core commit
+  does not contain `44003d0`: `sha-9aab3d5` is no longer a rollback target and
+  `220` can no longer swap web. This enforces the release boundary above.
+
 ### Changed
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure

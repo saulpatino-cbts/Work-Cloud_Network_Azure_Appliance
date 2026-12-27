@@ -459,7 +459,10 @@ jobs:
       # backwards: 20261213000017 dropped three Account columns, so every image
       # built before core cf4d389 fails every sign-in. Core 9aab3d5 (CORE #304)
       # is a second floor: the v2 credential-ciphertext reader, without which an
-      # image cannot decrypt credentials the core writes after #304. Nothing above can see
+      # image cannot decrypt credentials the core writes after #304. Core 44003d0
+      # (CORE #341, core pull request #356) is the third: its migrator keeps a
+      # revoked break-glass login revoked, and an older web/migrator pair would
+      # re-seed or honour it. Nothing above can see
       # that -- the catalog, the tag and the signature are all valid for an old
       # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
       # history whether each image's tagged commit descends from every recorded
@@ -2342,6 +2345,30 @@ jobs:
             [ $i -lt 36 ] && sleep 10 || { echo "::error::Timed out waiting for server Ready"; exit 1; }
           done
 
+      # CORE #341 release boundary (Core PR #356). The migrator image carries
+      # the break-glass revocation reconciler, which must not run while an
+      # older release can still act on the database: a cna-web revision not
+      # running the serving image that is still active or has traffic or
+      # replicas, or a migrator execution
+      # from an older run that is still going. Placed directly before each
+      # copy of the migration so both the pre-apply and the post-apply
+      # (greenfield / registry switch) paths are gated; fails closed on any
+      # unread answer. It waits up to MIGRATION_DRAIN_TIMEOUT_SECONDS (repository
+      # variable, whole seconds 0-1800; empty means the script's 600) for a
+      # rollout to settle, mirroring the AWS appliance's migration drain gate.
+      # scripts/ci/check_release_drained.sh holds the rule and
+      # scripts/ci/test_check_release_drained.sh its cases.
+      - &check-release-drained
+        name: Check older web and migrator releases are drained
+        if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
+          MIGRATION_DRAIN_TIMEOUT_SECONDS: ${{ vars.MIGRATION_DRAIN_TIMEOUT_SECONDS }}
+        run: |
+          WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
+          bash "$GITHUB_WORKSPACE/scripts/ci/check_release_drained.sh" "$RESOURCE_GROUP_NAME" "$WEB_APP"
+
       - &run-database-migrations
         name: Run database migrations
         if: env.CNA_MIGRATION_READY == 'true' && env.CNA_MIGRATION_DONE != 'true'
@@ -2832,6 +2859,8 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - *wait-for-postgres
+
+      - *check-release-drained
 
       - *run-database-migrations
 
