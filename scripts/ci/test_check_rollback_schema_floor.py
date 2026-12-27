@@ -494,5 +494,118 @@ class MainTests(unittest.TestCase):
             self.assertTrue(line.startswith("::error::"), line)
 
 
+class FullCommitHistory:
+    """Ancestry keyed by the FULL commit, recording what was compared."""
+
+    def __init__(self, relations):
+        self.relations = dict(relations)
+        self.calls = []
+
+    def relation(self, floor, commit):
+        self.calls.append(commit)
+        if commit not in self.relations:
+            raise floor_check.CannotVerify("GitHub answered HTTP 404 for %s" % commit)
+        return self.relations[commit]
+
+
+class SignedCommitTests(unittest.TestCase):
+    """REQUIRE_SIGNED_IMAGE_COMMIT: the compared commit is the signed one (core #361)."""
+
+    run_main = MainTests.run_main
+    good_env = MainTests.good_env
+
+    def signed_env(self, lines, setting="true"):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = Path(directory) / "verified-commits"
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+        return {**self.good_env, "REQUIRE_SIGNED_IMAGE_COMMIT": setting, "SIGNED_COMMITS_FILE": str(path)}
+
+    def signed_lines(self, commit, roles=("api", "web", "migrator")):
+        return ["%s=%s" % (role, commit) for role in roles]
+
+    def test_the_compare_api_is_called_with_the_signed_full_commit(self):
+        fake = FullCommitHistory({AFTER: floor_check.CONTAINS})
+        code, stderr, _ = self.run_main(release(AFTER), self.signed_env(self.signed_lines(AFTER)), fake=fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(fake.calls)
+        self.assertEqual(set(fake.calls), {AFTER})
+
+    def test_the_same_commit_recorded_twice_is_accepted(self):
+        # 210 verifies a role on Docker Hub and again on ECR.
+        lines = self.signed_lines(AFTER) * 2
+        code, stderr, _ = self.run_main(
+            release(AFTER), self.signed_env(lines), fake=FullCommitHistory({AFTER: floor_check.CONTAINS})
+        )
+        self.assertEqual(code, 0, stderr)
+
+    def assert_refused(self, references, environ, *fragments):
+        fake = FullCommitHistory({AFTER: floor_check.CONTAINS})
+        code, stderr, summary_text = self.run_main(references, environ, fake=fake)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("::error::Deploy refused", stderr)
+        for fragment in fragments:
+            self.assertIn(fragment, stderr)
+        self.assertIn("Deploy refused by the migration floor", summary_text)
+        return fake
+
+    def test_a_role_without_a_signed_commit_is_refused(self):
+        self.assert_refused(
+            release(AFTER),
+            self.signed_env(self.signed_lines(AFTER, roles=("api", "migrator"))),
+            "no verified signed commit for role web",
+        )
+
+    def test_a_tag_that_does_not_prefix_the_signed_commit_is_refused(self):
+        # A pre-floor digest relabelled with a post-floor tag.
+        fake = self.assert_refused(
+            release(AFTER),
+            self.signed_env(self.signed_lines(BEFORE)),
+            "tag names %s, signature names %s" % (AFTER[:7], BEFORE),
+        )
+        self.assertEqual(fake.calls, [])
+
+    def test_bad_signed_commit_files_are_refused(self):
+        cases = {
+            "conflicting duplicate": (self.signed_lines(AFTER) + ["web=" + SIDE], "two core commits for the web image"),
+            "short commit": (["api=" + AFTER[:7]], "is not <role>=<40-hex commit>"),
+            "unknown role": (["proxy=" + AFTER], "is not <role>=<40-hex commit>"),
+            "uppercase commit": (["api=" + AFTER.upper()], "is not <role>=<40-hex commit>"),
+            "blank line": (self.signed_lines(AFTER) + [""], "is not <role>=<40-hex commit>"),
+        }
+        for name, (lines, fragment) in cases.items():
+            with self.subTest(name):
+                fake = self.assert_refused(release(AFTER), self.signed_env(lines), fragment)
+                self.assertEqual(fake.calls, [])
+
+    def test_an_invalid_requirement_value_is_refused(self):
+        for setting in ("True", "TRUE", "yes", "1", "on"):
+            with self.subTest(setting=setting):
+                self.assert_refused(
+                    release(AFTER),
+                    self.signed_env(self.signed_lines(AFTER), setting=setting),
+                    "REQUIRE_SIGNED_IMAGE_COMMIT is %r" % setting,
+                )
+
+    def test_a_missing_or_unset_file_is_refused(self):
+        environ = self.signed_env(self.signed_lines(AFTER))
+        unset = {key: value for key, value in environ.items() if key != "SIGNED_COMMITS_FILE"}
+        self.assert_refused(release(AFTER), unset, "SIGNED_COMMITS_FILE is not set")
+        missing = {**environ, "SIGNED_COMMITS_FILE": environ["SIGNED_COMMITS_FILE"] + ".absent"}
+        self.assert_refused(release(AFTER), missing, "could not read the verified signed commits")
+
+    def test_off_the_tag_commit_is_compared_and_the_file_is_ignored(self):
+        for setting in ("", "false"):
+            with self.subTest(setting=setting):
+                environ = self.signed_env(["not a commit line"], setting=setting)
+                fake = history()
+                code, stderr, _ = self.run_main(release(AFTER), environ, fake=fake)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual({call[2] for call in fake.calls}, {AFTER[:7]})
+                code, stderr, _ = self.run_main(release(BEFORE), environ)
+                self.assertEqual(code, 1)
+                self.assertIn("predates", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

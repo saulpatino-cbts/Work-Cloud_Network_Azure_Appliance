@@ -50,14 +50,17 @@ fi
 
 case "$COMMAND" in
   verify)
-    # What a real `cosign verify -a role=<r>` does: refuse unless the signed
-    # payload carries exactly that pair (cosign v3.1.6 reports "missing or
-    # incorrect annotation").
+    # What a real `cosign verify -a <key>=<value>` does: refuse unless the
+    # signed payload carries exactly that pair (cosign v3.1.6 reports "missing
+    # or incorrect annotation"). The payload names MOCK_SIGNED_ROLE and
+    # MOCK_SIGNED_COMMIT.
     for ((i = 0; i < ${#ARGS[@]} - 1; i++)); do
-      if [[ "${ARGS[i]}" == "-a" && "${ARGS[i + 1]}" != "role=${MOCK_SIGNED_ROLE:-}" ]]; then
-        echo "Error: missing or incorrect annotation" >&2
-        exit 1
-      fi
+      [[ "${ARGS[i]}" == "-a" ]] || continue
+      case "${ARGS[i + 1]}" in
+        role=*)   [[ "${ARGS[i + 1]}" == "role=${MOCK_SIGNED_ROLE:-}" ]] ;;
+        commit=*) [[ "${ARGS[i + 1]}" == "commit=${MOCK_SIGNED_COMMIT:-}" ]] ;;
+        *)        false ;;
+      esac || { echo "Error: missing or incorrect annotation" >&2; exit 1; }
     done
     if [[ "${MOCK_NO_SIGNATURE:-0}" == "1" ]]; then
       echo "Error: no signatures found" >&2
@@ -81,7 +84,7 @@ chmod +x "$WORK/bin/cosign"
 
 export PATH="${WORK}/bin:${PATH}"
 # The caller's environment must not leak into the cases below.
-unset REQUIRE_SIGNED_IMAGE_ROLE MOCK_SIGNED_ROLE MOCK_NO_SIGNATURE MOCK_COSIGN_ARGS_LOG
+unset REQUIRE_SIGNED_IMAGE_ROLE REQUIRE_SIGNED_IMAGE_COMMIT VERIFIED_COMMIT_FILE MOCK_SIGNED_ROLE MOCK_SIGNED_COMMIT MOCK_NO_SIGNATURE MOCK_COSIGN_ARGS_LOG
 export IMAGE_SIGNING_IDENTITY="https://github.com/acme/Work-Cloud_Network_Core/.github/workflows/200-build-images.yml@refs/heads/main"
 export SIGSTORE_OIDC_ISSUER="https://token.actions.githubusercontent.com"
 export MOCK_COSIGN_MARKER="${WORK}/cosign-invoked"
@@ -400,6 +403,117 @@ for lookalike in True TRUE yes 1; do
   REQUIRE_SIGNED_IMAGE_ROLE="$lookalike" expect_failure "look-alike role requirement '${lookalike}'" "REQUIRE_SIGNED_IMAGE_ROLE is '${lookalike}'" api "$PINNED_REF"
   if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
     echo "FAIL: cosign ran with an unreadable REQUIRE_SIGNED_IMAGE_ROLE '${lookalike}'" >&2
+    exit 1
+  fi
+done
+unset MOCK_COSIGN_ARGS_LOG
+
+# --- the signed commit annotation (core #361, AWS #238 / AZURE #193) --------
+# Opt-in: REQUIRE_SIGNED_IMAGE_COMMIT=true reads `commit` from the verified
+# payload, binds it to the tag's short commit, verifies once more with
+# `-a commit=<sha>`, and records `<role>=<sha>` in VERIFIED_COMMIT_FILE. Off,
+# nothing about the invocation or the output changes.
+export MOCK_COSIGN_ARGS_LOG="${WORK}/cosign-args"
+COMMIT="$(printf '1234567%033d' 0)"
+OTHER_COMMIT="$(printf '7654321%033d' 0)"
+COMMIT_FILE="${WORK}/verified-commits"
+
+signed_with() {
+  local key="$1"; shift
+  jq -cn --arg d "sha256:${DIGEST}" --arg key "$key" '[$ARGS.positional[] | {critical:{image:{"docker-manifest-digest":$d}}, ($key):{commit:.}}]' --args "$@"
+}
+
+# Matching annotation: passes, both verify calls succeed, the file is written.
+rm -f "$MOCK_COSIGN_ARGS_LOG" "$COMMIT_FILE"
+if ! REQUIRE_SIGNED_IMAGE_COMMIT=true VERIFIED_COMMIT_FILE="$COMMIT_FILE" MOCK_SIGNED_COMMIT="$COMMIT" \
+     MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: a digest signed with the tag's commit was rejected" >&2; cat "$WORK/stderr" >&2; exit 1
+fi
+grep -Fq "signature and provenance verified" "$WORK/stdout"
+grep -Fq "signed core commit ${COMMIT}" "$WORK/stdout"
+[[ "$(cat "$COMMIT_FILE")" == "api=${COMMIT}" ]] || { echo "FAIL: VERIFIED_COMMIT_FILE does not hold api=<commit>" >&2; cat "$COMMIT_FILE" >&2; exit 1; }
+grep -Eq "^verify -a commit=${COMMIT} " "$MOCK_COSIGN_ARGS_LOG" || {
+  echo "FAIL: the commit was not re-verified with -a commit=<sha>" >&2; cat "$MOCK_COSIGN_ARGS_LOG" >&2; exit 1; }
+
+# Both timestamp policies carry the commit annotation, together with the role
+# when that is required too.
+rm -f "$MOCK_COSIGN_ARGS_LOG" "$COMMIT_FILE"
+if ! MOCK_FAIL_SIGNED_TIMESTAMP=1 REQUIRE_SIGNED_IMAGE_ROLE=true MOCK_SIGNED_ROLE=api REQUIRE_SIGNED_IMAGE_COMMIT=true \
+     VERIFIED_COMMIT_FILE="$COMMIT_FILE" MOCK_SIGNED_COMMIT="$COMMIT" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" \
+     "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: the commit requirement was not met on the fallback timestamp path" >&2; cat "$WORK/stderr" >&2; exit 1
+fi
+if [[ "$(grep -Ec "^verify -a role=api -a commit=${COMMIT} " "$MOCK_COSIGN_ARGS_LOG")" -ne 2 ]]; then
+  echo "FAIL: both timestamp policies must verify with -a role=api -a commit=<sha>" >&2; cat "$MOCK_COSIGN_ARGS_LOG" >&2; exit 1
+fi
+
+# The capitalised `Optional` key some cosign versions emit is read too.
+rm -f "$COMMIT_FILE"
+if ! REQUIRE_SIGNED_IMAGE_COMMIT=true VERIFIED_COMMIT_FILE="$COMMIT_FILE" MOCK_SIGNED_COMMIT="$COMMIT" \
+     MOCK_SIGNATURES_JSON="$(signed_with Optional "$COMMIT")" "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr"; then
+  echo "FAIL: an Optional-keyed commit annotation was rejected" >&2; cat "$WORK/stderr" >&2; exit 1
+fi
+[[ "$(cat "$COMMIT_FILE")" == "api=${COMMIT}" ]] || { echo "FAIL: Optional-keyed commit not recorded" >&2; exit 1; }
+
+export REQUIRE_SIGNED_IMAGE_COMMIT=true VERIFIED_COMMIT_FILE="$COMMIT_FILE"
+rm -f "$COMMIT_FILE"
+# Published before core #361: no commit annotation at all.
+MOCK_SIGNATURES_JSON="$(jq -cn --arg d "sha256:${DIGEST}" '[{critical:{image:{"docker-manifest-digest":$d}}}]')" \
+  expect_failure "digest without a commit annotation" "published before core #361" api "$PINNED_REF"
+# Signed as built from a commit the tag does not name.
+MOCK_SIGNED_COMMIT="$OTHER_COMMIT" MOCK_SIGNATURES_JSON="$(signed_with optional "$OTHER_COMMIT")" \
+  expect_failure "tag and signed commit disagree" "tag names 1234567 but the digest was signed as built from ${OTHER_COMMIT}" api "$PINNED_REF"
+# Two signatures naming different commits.
+MOCK_SIGNED_COMMIT="$COMMIT" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT" "$OTHER_COMMIT")" \
+  expect_failure "two different signed commits" "more than one core commit" api "$PINNED_REF"
+# Not a 40-hex commit.
+MOCK_SIGNED_COMMIT=1234567 MOCK_SIGNATURES_JSON="$(signed_with optional 1234567)" \
+  expect_failure "short commit annotation" "not a 40-character lowercase hex" api "$PINNED_REF"
+# The payload names the commit but cosign does not verify the pair.
+MOCK_SIGNED_COMMIT="" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" \
+  expect_failure "commit pair that cosign refuses" "did not verify with the annotation commit=${COMMIT}" api "$PINNED_REF"
+# A tag that does not name a core commit (<role>-sha-<7-40 lowercase hex>) is
+# refused before cosign runs, so the signed commit is never compared to it.
+for bad_tag in api-sha-latest api-sha-123456 api-sha-ABCDEF1; do
+  rm -f "$MOCK_COSIGN_MARKER"
+  MOCK_SIGNED_COMMIT="$COMMIT" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" \
+    expect_failure "tag '${bad_tag}' with the commit requirement on" "tag '${bad_tag}'" api "docker.io/acme/cna:${bad_tag}@sha256:${DIGEST}"
+  grep -Fq "does not name a core commit" "$WORK/stderr" || {
+    echo "FAIL: tag '${bad_tag}' was not refused for its format" >&2; cat "$WORK/stderr" >&2; exit 1; }
+  if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
+    echo "FAIL: cosign ran for the malformed tag '${bad_tag}'" >&2; exit 1
+  fi
+done
+if [[ -e "$COMMIT_FILE" ]]; then
+  echo "FAIL: a refused verification recorded a commit" >&2; cat "$COMMIT_FILE" >&2; exit 1
+fi
+unset REQUIRE_SIGNED_IMAGE_COMMIT VERIFIED_COMMIT_FILE
+
+# Off (unset or false): no `-a commit`, no commit line, no file, even with
+# VERIFIED_COMMIT_FILE set and a commit in the payload.
+for setting in unset false; do
+  rm -f "$MOCK_COSIGN_ARGS_LOG" "$COMMIT_FILE"
+  if [[ "$setting" == "unset" ]]; then
+    VERIFIED_COMMIT_FILE="$COMMIT_FILE" MOCK_SIGNATURES_JSON="$(signed_with optional "$OTHER_COMMIT")" \
+      "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr" || {
+      echo "FAIL: verification with the commit requirement ${setting} was rejected" >&2; cat "$WORK/stderr" >&2; exit 1; }
+  else
+    REQUIRE_SIGNED_IMAGE_COMMIT=false VERIFIED_COMMIT_FILE="$COMMIT_FILE" MOCK_SIGNATURES_JSON="$(signed_with optional "$OTHER_COMMIT")" \
+      "$VERIFIER" api "$PINNED_REF" > "$WORK/stdout" 2> "$WORK/stderr" || {
+      echo "FAIL: verification with the commit requirement ${setting} was rejected" >&2; cat "$WORK/stderr" >&2; exit 1; }
+  fi
+  if grep -Eq '(^| )-a commit=' "$MOCK_COSIGN_ARGS_LOG" || grep -Fq "commit" "$WORK/stdout" || [[ -e "$COMMIT_FILE" ]]; then
+    echo "FAIL: commit requirement ${setting}: the commit was checked or recorded" >&2; exit 1
+  fi
+  expect_role_annotation "commit requirement ${setting}" absent
+done
+
+# Look-alikes of `true` are refused before cosign runs.
+for lookalike in True TRUE yes 1; do
+  rm -f "$MOCK_COSIGN_MARKER"
+  REQUIRE_SIGNED_IMAGE_COMMIT="$lookalike" expect_failure "look-alike commit requirement '${lookalike}'" "REQUIRE_SIGNED_IMAGE_COMMIT is '${lookalike}'" api "$PINNED_REF"
+  if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
+    echo "FAIL: cosign ran with an unreadable REQUIRE_SIGNED_IMAGE_COMMIT '${lookalike}'" >&2
     exit 1
   fi
 done
