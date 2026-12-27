@@ -28,7 +28,7 @@ on:
         default: ""
         type: string
       web_image:
-        description: New cna-web image from before the shared rate-limit migration (otherwise use 210; empty = skip)
+        description: Refused (AZURE #194) - 220 is api-only; replace web with 210. Leave empty.
         required: false
         default: ""
         type: string
@@ -83,6 +83,16 @@ jobs:
           if [ -z "$INPUT_API_IMAGE" ] && \
              [ -z "$INPUT_WEB_IMAGE" ]; then
             echo "::error::At least one image (api_image or web_image) must be specified."
+            exit 1
+          fi
+
+          # 220 is api-only (AZURE #194, AWS #240): from the CORE #341 rollback
+          # floor (44003d0) on, no web image is both above the floor and before
+          # the shared rate-limit migration the web pre-migration guard requires,
+          # so a web swap could only fail later. Refused here, before any
+          # registry or Azure call.
+          if [ -n "$INPUT_WEB_IMAGE" ]; then
+            echo "::error::220 no longer replaces web (AZURE #194): no web image passes both the rollback floor and the pre-migration guard. Leave web_image empty, and replace web with a fresh 210 Deploy, which drains the old web revision and migrates before the apply."
             exit 1
           fi
 

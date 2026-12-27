@@ -9,7 +9,10 @@ Offline: the Core history is a stub, and no workflow runs.
 """
 
 import io
+import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -132,6 +135,36 @@ class MigrationOrderTests(unittest.TestCase):
         gate_at = next(i for i, s in enumerate(steps) if "check_fast_web_redeploy.py" in s.get("run", ""))
         self.assertEqual(steps[gate_at].get("if"), "inputs.web_image != ''")
         self.assertLess(gate_at, names.index("Azure login with OIDC"))
+
+    def test_220_refuses_a_web_image_up_front(self):
+        """AZURE #194 (AWS #240): 220 is api-only from the 44003d0 floor on."""
+        workflow = yaml.safe_load((WORKFLOWS / "220-fast-redeploy.yml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["refresh"]["steps"]
+        self.assertEqual(steps[0]["name"], "Validate — at least one image must be specified")
+        self.assertIn("Refused", workflow[True]["workflow_dispatch"]["inputs"]["web_image"]["description"])
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs a POSIX bash")
+class FastRedeployApiOnlyShellTests(unittest.TestCase):
+    """The 220 validate step's real shell: a web image never gets past it."""
+
+    def run_validate(self, api, web):
+        workflow = yaml.safe_load((WORKFLOWS / "220-fast-redeploy.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["refresh"]["steps"][0]["run"]
+        env = dict(os.environ, INPUT_API_IMAGE=api, INPUT_WEB_IMAGE=web, DOCKERHUB_NAMESPACE="ns")
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+
+    def test_api_only_passes(self):
+        result = self.run_validate("docker.io/ns/cna:api-sha-1234567@sha256:" + "0" * 64, "")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_web_image_is_refused_with_the_210_route(self):
+        for api in ("", "docker.io/ns/cna:api-sha-1234567@sha256:" + "0" * 64):
+            with self.subTest(api=bool(api)):
+                result = self.run_validate(api, WEB % "1234567")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("220 no longer replaces web", result.stdout + result.stderr)
+                self.assertIn("210 Deploy", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
