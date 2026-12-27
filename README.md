@@ -1347,7 +1347,10 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
   before the workload apply (#164). In ACR mode it does that only when the live
   `cna-api` already pulls from the same repository. A release that moves the
   environment to ACR from Docker Hub or from another repository migrates after
-  the workload apply instead, from the same verified ACR reference. Before that
+  the workload apply instead, from the same verified ACR reference. Only a live
+  image that was read and names another registry defers: if the read fails or
+  is ambiguous (no `web_name` output, `az` fails, not exactly one `cna-api`
+  image), the run stops rather than risk migrating after the new images. Before that
   apply the identity's `AcrPull` grant and its propagation wait may not exist
   yet, and the Docker Hub copy is not verified in ACR mode, so neither registry
   can be pulled safely before the apply. On that one release the web tier

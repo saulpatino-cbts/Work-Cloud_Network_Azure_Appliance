@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release that switches an existing environment to an ACR repository migrates
   after the workload apply rather than before it, because before the apply
   neither the identity's pull nor (in ACR mode) a verified Docker Hub copy
-  exists. A
+  exists; a failed or ambiguous read of the live image fails the run instead of
+  deferring. A
   release records `image_repository`; a rollback restores from the registry its
   record names, so pre-#134 releases still come from Docker Hub; `350`/`360`
   pass it to the drift plans, platform and workload. Docker Hub stays the default and the only fallback

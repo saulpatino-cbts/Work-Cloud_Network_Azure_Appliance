@@ -2231,6 +2231,11 @@ jobs:
       # apply instead, on the post-apply path a greenfield environment takes,
       # from the same verified reference. The Docker Hub copy is not pulled here
       # instead: ACR mode never verifies it, and nothing unverified runs.
+      # Only a live image that was read and names another registry defers. A
+      # read that fails (no web_name output, az exits non-zero) or is ambiguous
+      # (not exactly one cna-api image) fails the step: deferring on it would
+      # roll new images onto the old schema in a steady-state ACR environment
+      # (#164). Greenfield (no database in state) is decided before any read.
       - name: Export existing resource IDs for the pre-apply migration
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
@@ -2243,16 +2248,24 @@ jobs:
             && terraform output -raw database_connection_string > /dev/null 2>&1; then
             PRE_APPLY_PULL=true
             if [ -n "${IMAGE_REPOSITORY:-}" ]; then
-              WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
-              LIVE_API_IMAGE=""
-              if [ -n "$WEB_APP" ]; then
-                LIVE_API_IMAGE=$(az containerapp show --name "${WEB_APP/-ca-web/-ca-api}" --resource-group "$RG" \
-                  --query properties.template.containers --output json 2>/dev/null \
-                  | jq -r 'map(select(.name == "cna-api")) | if length == 1 then .[0].image else empty end' 2>/dev/null || true)
+              if ! WEB_APP=$(terraform output -raw web_name 2>/dev/null) || [ -z "$WEB_APP" ]; then
+                echo "::error::The workload state has a database but no web_name output, so the live cna-api image cannot be read. Not deferring the migration on an unread registry (AZURE #134)."
+                exit 1
+              fi
+              API_APP="${WEB_APP/-ca-web/-ca-api}"
+              if ! LIVE_CONTAINERS=$(az containerapp show --name "$API_APP" --resource-group "$RG" \
+                --query properties.template.containers --output json); then
+                echo "::error::az containerapp show failed for ${API_APP} in ${RG}, so the live cna-api image cannot be read. Not deferring the migration on an unread registry; rerun the job (AZURE #134)."
+                exit 1
+              fi
+              if ! LIVE_API_IMAGE=$(jq -er 'map(select(.name == "cna-api")) | if length == 1 then .[0].image else error("\(length) cna-api containers") end' <<< "$LIVE_CONTAINERS") \
+                || [ -z "$LIVE_API_IMAGE" ]; then
+                echo "::error::${API_APP} does not have exactly one cna-api container with an image, so its live registry is ambiguous. Not deferring the migration on an unread registry (AZURE #134)."
+                exit 1
               fi
               if [[ "$LIVE_API_IMAGE" != "${IMAGE_REPOSITORY}:"* ]]; then
                 PRE_APPLY_PULL=false
-                echo "::notice::The live cna-api pulls '${LIVE_API_IMAGE:-unknown}', not from ${IMAGE_REPOSITORY}: this release switches registry, so the workload identity's pull from it is not yet in place. The migration runs after the workload apply, from the same verified ACR reference (AZURE #134)."
+                echo "::notice::The live cna-api pulls '${LIVE_API_IMAGE}', not from ${IMAGE_REPOSITORY}: this release switches registry, so the workload identity's pull from it is not yet in place. The migration runs after the workload apply, from the same verified ACR reference (AZURE #134)."
               fi
             fi
             if [ "$PRE_APPLY_PULL" = "true" ]; then

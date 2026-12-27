@@ -8045,18 +8045,22 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         greenfield = workflow_step("210-deploy.yml", "apply", "Export resource IDs for a greenfield migration")
         self.assertEqual(greenfield["if"], "env.CNA_MIGRATION_DONE != 'true'")
 
-    def pre_apply_export(self, repository, az_body):
+    def pre_apply_export(self, repository, az_body, *, outputs=None):
         calls = self.bin / "az.log"
         calls.unlink(missing_ok=True)
+        if outputs is None:
+            outputs = {
+                "resource_group_name": "rg-cna-dev-weu",
+                "container_app_environment_id": "/subscriptions/x/cae",
+                "database_server_name": "cna-dev-weu-psql",
+                "database_connection_string": "conn",
+                "web_name": "cna-dev-weu-ca-web",
+            }
         self.stub(
             "terraform",
             'case "$3" in\n'
-            "  resource_group_name) echo rg-cna-dev-weu ;;\n"
-            "  container_app_environment_id) echo /subscriptions/x/cae ;;\n"
-            "  database_server_name) echo cna-dev-weu-psql ;;\n"
-            "  database_connection_string) echo conn ;;\n"
-            "  web_name) echo cna-dev-weu-ca-web ;;\n"
-            "  *) exit 1 ;;\n"
+            + "".join(f"  {name}) echo {value} ;;\n" for name, value in outputs.items())
+            + "  *) exit 1 ;;\n"
             "esac\n",
         )
         self.stub("az", f'echo "$*" >> "{calls.as_posix()}"\n' + az_body)
@@ -8070,6 +8074,12 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         log = calls.read_text(encoding="utf-8") if calls.exists() else ""
         return result, github_env.read_text(encoding="utf-8"), log
 
+    @staticmethod
+    def live_containers(*containers):
+        """An az stub printing the containers array; each item is (name, image)."""
+        body = ",".join(f'{{"name":"{name}","image":"{image}"}}' for name, image in containers)
+        return f"cat <<'JSON'\n[{body}]\nJSON\n"
+
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
     def test_210_pre_apply_migration_pulls_only_from_the_live_registry(self):
         """AZURE #134: a pre-apply pull from a registry the environment does not
@@ -8077,27 +8087,66 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         tail = pinned("api", "a").split("/cna:", 1)[1]
 
         def live(image):
-            return f"printf '[{{\"name\":\"cna-api\",\"image\":\"%s\"}},{{\"name\":\"sidecar\",\"image\":\"x\"}}]' '{image}'\n"
+            return self.live_containers(("cna-api", image), ("sidecar", "x"))
 
         cases = (
             ("docker hub mode", "", live("unused"), True, False),
             ("acr to acr", self.ACR, live(f"{self.ACR}:{tail}"), True, True),
             ("docker hub to acr", self.ACR, live(pinned("api", "a")), False, True),
             ("another acr repository", self.ACR, live(f"{self.ACR}-old:{tail}"), False, True),
-            ("live image unreadable", self.ACR, "exit 1\n", False, True),
         )
         for label, repository, az_body, ready, az_called in cases:
             with self.subTest(case=label):
                 result, env, log = self.pre_apply_export(repository, az_body)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("::error::", result.stdout)
                 self.assertEqual("CNA_MIGRATION_READY=true" in env, ready, result.stdout + env)
                 self.assertEqual("MIGRATION_RESOURCE_GROUP_NAME=rg-cna-dev-weu" in env, ready)
                 self.assertEqual(bool(log), az_called)
                 if az_called:
                     self.assertIn("containerapp show --name cna-dev-weu-ca-api --resource-group rg-cna-dev-weu", log)
                 if not ready:
+                    self.assertIn("::notice::The live cna-api pulls", result.stdout)
                     self.assertIn("runs after the workload apply", result.stdout)
 
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_210_pre_apply_migration_fails_closed_on_an_unread_live_image(self):
+        """A failed or ambiguous read is not "another registry": deferring on it
+        would roll the new images onto the old schema (#164)."""
+        tail = pinned("api", "a").split("/cna:", 1)[1]
+        current = f"{self.ACR}:{tail}"
+        no_web_name = {
+            "resource_group_name": "rg-cna-dev-weu",
+            "container_app_environment_id": "/subscriptions/x/cae",
+            "database_server_name": "cna-dev-weu-psql",
+            "database_connection_string": "conn",
+        }
+        cases = (
+            ("az exits non-zero", "echo 'ERROR: (TooManyRequests)' >&2\nexit 1\n", None, "az containerapp show failed", True),
+            ("az fails after printing", self.live_containers(("cna-api", current)) + "exit 1\n", None, "az containerapp show failed", True),
+            ("no cna-api container", self.live_containers(("sidecar", "x")), None, "exactly one cna-api container", True),
+            ("two cna-api containers", self.live_containers(("cna-api", current), ("cna-api", current)), None, "exactly one cna-api container", True),
+            ("cna-api without an image", "echo '[{\"name\":\"cna-api\"}]'\n", None, "exactly one cna-api container", True),
+            ("az prints null", "echo null\n", None, "exactly one cna-api container", True),
+            ("no web_name output", self.live_containers(("cna-api", current)), no_web_name, "no web_name output", False),
+        )
+        for label, az_body, outputs, cause, az_called in cases:
+            with self.subTest(case=label):
+                result, env, log = self.pre_apply_export(self.ACR, az_body, outputs=outputs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("::error::", result.stdout)
+                self.assertIn(cause, result.stdout)
+                self.assertNotIn("::notice::", result.stdout)
+                self.assertNotIn("CNA_MIGRATION_READY", env)
+                self.assertEqual(bool(log), az_called)
+
+    def test_210_pre_apply_greenfield_reads_nothing_and_still_defers(self):
+        """No database in state is greenfield: decided before any read, even in ACR mode."""
+        result, env, log = self.pre_apply_export(self.ACR, "exit 1\n", outputs={})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("(greenfield)", result.stdout)
+        self.assertNotIn("CNA_MIGRATION_READY", env)
+        self.assertEqual(log, "")
     def test_a_new_acr_pull_grant_waits_for_rbac_propagation_again(self):
         identity = (Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "identity" / "main.tf").read_text(encoding="utf-8")
         block = identity[identity.index('resource "time_sleep" "wait_for_rbac_propagation"'):]
