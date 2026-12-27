@@ -209,6 +209,13 @@ class LiveContainerAppSourceTests(unittest.TestCase):
                 info, _ = self.check()
                 self.assertIn("does not leave byo-api", info[0])
 
+    def test_an_app_found_by_one_read_and_not_the_other_fails_closed(self):
+        for kind in ("show", "revisions"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.write(WEB, kind, "", rc=3, err="ERROR: (ResourceNotFound) The resource was not found.")
+                self.assertLiveRefused(f"`{WEB}` is found by one live read and not found by the other")
+
     def test_an_az_error_fails_closed(self):
         for kind in ("show", "revisions"):
             with self.subTest(kind=kind):
@@ -239,13 +246,18 @@ class LiveContainerAppSourceTests(unittest.TestCase):
         self.assertLiveRefused("is missing")
 
     def test_an_unknown_or_secret_mode_fails_closed_without_printing_it(self):
-        for entry in ({"name": "CNA_AI_MODE", "value": CANARY}, {"name": "CNA_AI_MODE", REF_FIELD: "ai-mode-ref"}):
+        cases = (
+            ({"name": "CNA_AI_MODE", "value": CANARY}, "something other than `saas` or `byo-api`"),
+            ({"name": "CNA_AI_MODE", REF_FIELD: "ai-mode-ref"}, "reads CNA_AI_MODE from a secret"),
+            ({"name": "CNA_AI_MODE", "value": "saas", REF_FIELD: "ai-mode-ref"}, "reads CNA_AI_MODE from a secret"),
+        )
+        for entry, fragment in cases:
             with self.subTest(entry=entry):
                 self.setUp()
                 bad = template(None)
                 bad["containers"][0]["env"].append(entry)
                 self.write(WEB, "show", {"properties": {"template": bad}})
-                self.assertLiveRefused("something other than `saas` or `byo-api`")
+                self.assertLiveRefused(fragment)
 
     def test_the_script_reads_the_live_directory_and_never_prints_a_secret(self):
         self.write(WEB, "revisions", [revision(f"{WEB}--old", "byo-api")])
