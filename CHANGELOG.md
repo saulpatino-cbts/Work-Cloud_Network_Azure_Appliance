@@ -48,7 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`220` is api-only** (#194, mirror of AWS #240, owner's decision: do not widen the
   emergency path). The first step refuses a `web_image` before any registry or Azure call:
   from the CORE #341 floor (`44003d0`) no web image passes both the floor and the
-  pre-migration guard, so replace web with a fresh `210`.
+  pre-migration guard, so replace web with a fresh `210` (on a live environment, after the
+  human-scheduled web cutover in #191; `210` does not drain the serving web revision).
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
   session gets the ACR token, `image_registry.sh` verifies the copy (digest,

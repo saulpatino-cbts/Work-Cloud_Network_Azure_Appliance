@@ -92,7 +92,7 @@ jobs:
           # so a web swap could only fail later. Refused here, before any
           # registry or Azure call.
           if [ -n "$INPUT_WEB_IMAGE" ]; then
-            echo "::error::220 no longer replaces web (AZURE #194): no web image passes both the rollback floor and the pre-migration guard. Leave web_image empty, and replace web with a fresh 210 Deploy, which drains the old web revision and migrates before the apply."
+            echo "::error::220 no longer replaces web (AZURE #194): no web image passes both the rollback floor and the pre-migration guard. Leave web_image empty, and replace web with a fresh 210 Deploy; on a live environment, schedule the web cutover in AZURE #191 first, because 210 does not drain the serving web revision itself."
             exit 1
           fi
 

@@ -1221,7 +1221,8 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   first step refuses a `web_image`. From the CORE #341 floor (`44003d0`), no web image both
   passes the floor and predates `e635c3f`, the last Core commit before the shared rate-limit
   migration (Core #339) that `scripts/ci/check_fast_web_redeploy.py` requires (AZURE #164).
-  Replace web with a fresh `210`.
+  Replace web with a fresh `210`; on a live environment the web cutover is a human-scheduled
+  step (AZURE #191), because `210` does not drain the serving web revision.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
