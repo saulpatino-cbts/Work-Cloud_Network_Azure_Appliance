@@ -33,6 +33,7 @@ ALLOWED_LOCALS = {
     "azure_ai_env_vars",
     "image_update_env_vars",
     "credential_keyring_env_vars",
+    "byo_keyring_env_vars",
     "ai_saas",
 }
 

@@ -1164,11 +1164,22 @@ function Wait-GitHubAppInstallation {
 }
 
 function Get-ExistingGitHubSecretNames {
-    param([string]$RepoName)
+    param(
+        [string]$RepoName,
+        # When set, lists the secrets of that GitHub environment instead.
+        [string]$EnvironmentName = ""
+    )
     $names = @{}
-    $json = & gh secret list --repo $RepoName --json name 2>$null
+    if ([string]::IsNullOrWhiteSpace($EnvironmentName)) {
+        $json = & gh secret list --repo $RepoName --json name 2>$null
+    } else {
+        $json = & gh secret list --repo $RepoName --env $EnvironmentName --json name 2>$null
+    }
     if ($LASTEXITCODE -ne 0) {
-        throw "Could not list GitHub secrets for '$RepoName'; refusing to assume GitHub App credentials are absent."
+        if ([string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            throw "Could not list GitHub secrets for '$RepoName'; refusing to assume GitHub App credentials are absent."
+        }
+        throw "Could not list GitHub secrets for '$RepoName' environment '$EnvironmentName'; refusing to assume its secrets are absent."
     }
     if ([string]::IsNullOrWhiteSpace($json)) { return $names }
     foreach ($item in ($json | ConvertFrom-Json)) {
@@ -3563,6 +3574,73 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
         $setSecretCount++
         Write-Ok "Set env secret: AZURE_SUBSCRIPTION_ID (env:$($subscriptionSecret.EnvironmentName))"
     }
+}
+
+# CORE #346 / AZURE #188: the independent BYO provider keyring is scoped to the
+# environment whose jobs consume it (dev, or hub for prod: every prod job of
+# 210 and 360 runs under the `hub` approval gate), never to the repository nor
+# to the ungated `prod` environment, so dev and prod cannot share one and the
+# prod key never sits outside the gate. It is generated separately from the
+# cloud key, and only when the target lacks it: a rerun never replaces an
+# in-use key.
+$byoKeyTargets = @(if ($Environment -eq "prod") { "hub" } else { "dev" })
+$byoKeyTargetSecrets = @($byoKeyTargets | ForEach-Object { Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_ })
+$byoKeyPresent = @($byoKeyTargets | Where-Object {
+    $byoKeyTargetSecrets[[array]::IndexOf($byoKeyTargets, $_)].ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
+})
+# A repository-scoped copy is what every environment job falls back to when its
+# environment lacks the secret, so it may be the key in use by EITHER
+# environment, not only the one this run targets: delete it only once every
+# consuming environment (dev and hub) holds its own copy of that secret, and
+# never generate a fresh key beside it. 210's byo-keyring-scope job refuses
+# while one exists.
+$byoKeyConsumers = @("dev", "hub")
+# Listed only when a repository copy exists. An environment whose secrets
+# cannot be listed (for example, not created yet) counts as lacking the copy.
+$byoKeyConsumerSecrets = @()
+if (@("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" | Where-Object { $existingSecrets.ContainsKey($_) }).Count -gt 0) {
+    $byoKeyConsumerSecrets = @($byoKeyConsumers | ForEach-Object {
+        try { Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_ } catch { @{} }
+    })
+}
+$sharedByoKeyNames = @("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS")
+$sharedByoKeyBlocked = $false
+foreach ($sharedByoKeyName in $sharedByoKeyNames) {
+    if (-not $existingSecrets.ContainsKey($sharedByoKeyName)) {
+        continue
+    }
+    $uncovered = @($byoKeyConsumers | Where-Object {
+        -not $byoKeyConsumerSecrets[[array]::IndexOf($byoKeyConsumers, $_)].ContainsKey($sharedByoKeyName)
+    })
+    if ($uncovered.Count -eq 0) {
+        Remove-GitHubSecretIfExists -Name $sharedByoKeyName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
+    } else {
+        $sharedByoKeyBlocked = $true
+        Write-Warn ("$sharedByoKeyName is set at repository scope and environment(s) $($uncovered -join ',') " +
+            "lack their own copy, so it may be the key in use there. Copy its value by hand only into an " +
+            "environment that ran byo-api with it (its database holds rows under that key); give any other " +
+            "environment a freshly generated key of its own, so dev and hub never share one. Then rerun to " +
+            "delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
+    }
+}
+if ($sharedByoKeyBlocked -and $byoKeyPresent.Count -ne $byoKeyTargets.Count) {
+    Write-Warn "Not generating CNA_BYO_KEY_ENCRYPTION_KEY while a repository-scoped copy may be the key in use."
+} elseif ($byoKeyPresent.Count -eq $byoKeyTargets.Count) {
+    $keptSecretCount++
+    Write-Host "    [KEEP] CNA_BYO_KEY_ENCRYPTION_KEY (env:$($byoKeyTargets -join ','))"
+} elseif ($byoKeyPresent.Count -gt 0) {
+    Write-Warn ("CNA_BYO_KEY_ENCRYPTION_KEY exists on $($byoKeyPresent -join ',') but not on every target " +
+        "environment ($($byoKeyTargets -join ',')). Not generating a new key: copy the existing key to the " +
+        "missing environment by hand (README, BYO provider keyring).")
+} else {
+    $byoKey = New-RandomBase64 -Bytes 32
+    foreach ($byoKeyEnvironment in $byoKeyTargets) {
+        if (Set-GitHubSecret -Name "CNA_BYO_KEY_ENCRYPTION_KEY" -Value $byoKey -RepoName $Repo -EnvironmentName $byoKeyEnvironment) {
+            $setSecretCount++
+            Write-Ok "Set env secret: CNA_BYO_KEY_ENCRYPTION_KEY (env:$byoKeyEnvironment)"
+        }
+    }
+    $byoKey = $null
 }
 
 Write-Step "Writing GitHub Variables"

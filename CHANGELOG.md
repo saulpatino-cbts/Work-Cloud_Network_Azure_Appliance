@@ -45,6 +45,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `220` can no longer swap web. This enforces the release boundary above.
 
 ### Changed
+- **Independent BYO provider keyring; api loses the cloud keyring** (#188,
+  core #346 / core PR #357, AWS counterpart AWS #59). In `byo-api` only, the
+  new optional GitHub Secrets `CNA_BYO_KEY_ENCRYPTION_KEY` and
+  `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` travel `TF_VAR_*` → Key Vault
+  (`cna-byo-key-encryption-key`, `cna-byo-key-encryption-keys-previous`) →
+  Container Apps secret references to both web and api, versioned by
+  `CNA_BYO_KEYRING_VERSION`; api no longer references
+  `CREDENTIAL_ENCRYPTION_KEY` or `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`.
+  Terraform and `validate_client_config.sh` refuse a missing,
+  non-canonical, duplicated or cloud-shared BYO key, and `210` runs the
+  release's web image as `reencrypt-credentials.mjs --check-keyrings`
+  (no network, keys only in the environment) before the migration, failing
+  closed. In byo-api mode `210` and `220` also refuse an api or web image
+  older than Core PR #357 (`check_ai_epoch_floor.py`), and `220` refuses a
+  live byo-api app without the BYO keyring reference. The bootstrap writes
+  the BYO key to `dev` or `hub` only, never `prod`.
+  Mirroring AWS #239 (owner decision on AWS #231), `byo_keyring_gates.py`
+  runs the BYO gates in every AI mode: always in byo-api, and in saas only
+  when the plan changes a keyring secret (skipping with a notice when saas
+  holds no BYO ring, #198). When they run, api and web must be one
+  digest-pinned Core build, and a `--byo` readiness job (DB plus BYO ring
+  only) must pass after the migration and before the apply rolls web.
+  Pre-#357 images fail these gates; they are never skipped.
+  `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
+  only while a pre-#188 api template is deployed. `saas` plans are unchanged
+  (workload `terraform test`). The bootstrap script generates the BYO key.
+  The `--migrate-byo` cutover and `--verify` stay owner runbook steps
+  (README, "BYO provider keyring"). Residual: web and api still share one
+  identity with vault-wide Secrets User, so api's identity can still read the
+  cloud secrets; `byo-api` stays disabled until api has its own identity.
+  Review follow-ups: api's cloud Container Apps secret entries are retired in
+  a later apply (`CNA_API_CLOUD_KEYRING_SECRETS_RETIRED`); the BYO previous
+  key is detached before it is deleted (`CNA_BYO_KEYRING_PREVIOUS_DETACHED`);
+  the plan check refuses a BYO promotion that was not staged and confirmed
+  (`CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION`) and removing any keyring secret
+  the deployed web or api template still references; the BYO live-value
+  check is creation-aware; BYO validations apply only in `byo-api`; the
+  bootstrap script and `bootstrap_preflight.sh` handle the BYO keys per
+  environment. The `--verify` procedure is documented as a trusted one-off
+  job (README). The BYO stage confirmation now also names the latest web and
+  api revisions; a BYO promotion also needs both BYO keys attached and
+  pinned on the deployed apps, kept attached in the plan, and the outgoing
+  key kept retired; a `byo-api` → `saas` switch is refused until
+  `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` names the revisions that lose the
+  BYO keys, before the platform apply as well. The plan check refuses
+  unreadable deployed or planned secrets and templates on an app holding
+  keyring secrets, and the cutover drain is a maintenance barrier outside
+  the resources `210` manages. That rule now covers the two
+  `credential_reencrypt` jobs, which carry web's BYO references. A new
+  first `210` job, `byo-keyring-scope`, runs without an environment and
+  refuses a `byo-api` run while a repository- or organization-scoped BYO
+  secret exists (an environment without its own would fall back to it);
+  `bootstrap_preflight.sh` reports it, and the bootstrap script deletes a
+  repository copy once the target environment holds its own.
+  Further review fixes: the bootstrap script deletes a repository BYO copy
+  only when both `dev` and `hub` hold their own; deleting the retired BYO
+  list needs `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` naming the deployed
+  web and api revisions plus `jobs-drained`; the `byo-api` → `saas`
+  confirmation also covers the re-encrypt jobs (`+jobs-drained`); and the
+  plan check refuses a missing or unknown `CNA_AI_MODE` on a web, api or job
+  holding keyring secrets instead of skipping it.
+  `CNA_BYO_CUTOVER_PENDING=true` skips only the BYO readiness (`--byo`)
+  check, with a warning, for the one cutover deploy over rows still under the
+  cloud key; `--check-keyrings` stays mandatory. The bootstrap warning for a
+  repository-scoped BYO key now says to copy it only into the environment that
+  used it and give the other a fresh key.
 - **SBOM per platform** (AWS #174 parity). `image_registry.sh verify` now requires an SPDX SBOM
   attestation, linked by `vnd.docker.reference.digest`, and a decoded SPDX document for every
   runnable platform in the index, not one anywhere in it. It differs from AWS on purpose: AWS

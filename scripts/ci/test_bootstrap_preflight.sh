@@ -115,7 +115,37 @@ lacks "FOUNDRY_LOCATION"
 has "variable CNA_BYO_AI_PROVIDERS is not visible to environment 'dev' (210 with ai_mode=byo-api"
 has "variable CNA_AI_ENGINE_DEFAULT is not visible to environment 'dev'"
 printf 'CNA_NEXTAUTH_URL\nCNA_BYO_AI_PROVIDERS\nCNA_AI_ENGINE_DEFAULT\n' > "$TMP/variable.dev"
+# CORE #346 / AZURE #188: byo-api also needs the environment-scoped BYO key;
+# a repository-scoped copy does not count, and saas never asks for it.
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'dev' (210 with ai_mode=byo-api"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.repo"
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'dev'"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.dev"
+# ...and a repository copy beside it is still refused: environments fall back to it.
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is set at repository scope"
+grep -v '^CNA_BYO_KEY_ENCRYPTION_KEY$' "$TMP/secret.repo" > "$TMP/secret.trim"; mv "$TMP/secret.trim" "$TMP/secret.repo"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS\n' >> "$TMP/secret.repo"
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS is set at repository scope"
+grep -v '^CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS$' "$TMP/secret.repo" > "$TMP/secret.trim"; mv "$TMP/secret.trim" "$TMP/secret.repo"
 run 0 "$REPO" dev --ai-mode byo-api
+complete
+run 0 "$REPO" dev
+lacks "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment"
+# Every prod job of 210 runs under `hub`: the BYO key there suffices, and a
+# copy only on the ungated `prod` environment does not count.
+complete
+printf 'CNA_BYO_AI_PROVIDERS\nCNA_AI_ENGINE_DEFAULT\n' >> "$TMP/variable.hub"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' > "$TMP/secret.prod"
+run 1 "$REPO" prod --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'hub' (210 with ai_mode=byo-api"
+rm -f "$TMP/secret.prod"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.hub"
+run 0 "$REPO" prod --ai-mode byo-api
+lacks "is not set on environment 'prod'"
 
 # With no configured SKU, SaaS defaults to Standard and needs both model names.
 # A configured SKU is not read by this names-only check; report that limitation.

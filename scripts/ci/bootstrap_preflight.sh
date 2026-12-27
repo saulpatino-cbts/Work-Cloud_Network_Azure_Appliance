@@ -240,6 +240,20 @@ check_github() {
     contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
       gap "variable ${name} is not visible to environment '${deploy_env}' (210 with ai_mode=${ai_mode} for ${environment} needs it)"
   done
+  # CORE #346 / AZURE #188: byo-api deploys refuse to run without the BYO
+  # keyring, which is environment-scoped (never shared between dev and prod).
+  # Every 210 job for prod runs under `hub`, so that is the only place it is read.
+  if [[ "$ai_mode" == byo-api ]]; then
+    contains CNA_BYO_KEY_ENCRYPTION_KEY "${env_secrets[@]}" ||
+      gap "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment '${deploy_env}' (210 with ai_mode=byo-api for ${environment} needs it)"
+    # A repository copy is what an environment without its own falls back to,
+    # so 210's byo-keyring-scope job refuses while one exists.
+    for name in CNA_BYO_KEY_ENCRYPTION_KEY CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS; do
+      if contains "$name" "${repo_secrets[@]}"; then
+        gap "secret ${name} is set at repository scope; the BYO keyring must be environment-scoped only (210 with ai_mode=byo-api refuses; scripts/Initialize-CnaGitHubSecrets.ps1 deletes it once '${deploy_env}' holds its own copy)"
+      fi
+    done
+  fi
   if ! recorded="$(recorded_ai_mode "$environment")"; then
     gap "cannot read the recorded AI mode in .deployment-catalog/${environment}/latest.json (install jq and verify the catalog record is valid)"
   fi

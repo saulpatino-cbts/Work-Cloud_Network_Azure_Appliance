@@ -206,8 +206,39 @@ env:
   AZURE_OPENAI_CHECK_STATUS: ${{ inputs.ai_mode == 'byo-api' && 'not_applicable' || 'out_of_band_optional' }}
 
 jobs:
+  # CORE #346 / AZURE #188: the BYO keyring is environment-scoped (dev, or hub
+  # for prod). Every other job here runs under an environment, where
+  # `secrets.CNA_BYO_KEY_ENCRYPTION_KEY` silently falls back to a repository-
+  # or organization-scoped copy when the environment lacks one, and no token
+  # this workflow holds can list secrets by scope. This job has no
+  # `environment:`, so it sees ONLY those broader scopes: any BYO secret it
+  # can see is a shared copy, and a byo-api run refuses before anything is
+  # planned. Only presence ('true'/'false') reaches the step, never a value.
+  byo-keyring-scope:
+    if: inputs.environment != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a repository- or organization-scoped BYO keyring
+        if: inputs.ai_mode == 'byo-api'
+        env:
+          SHARED_BYO_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY != '' }}
+          SHARED_BYO_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS != '' }}
+        run: |
+          set -euo pipefail
+          shared=()
+          [[ "$SHARED_BYO_KEY" == false ]] || shared+=(CNA_BYO_KEY_ENCRYPTION_KEY)
+          [[ "$SHARED_BYO_KEYS_PREVIOUS" == false ]] || shared+=(CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS)
+          if (( ${#shared[@]} )); then
+            echo "::error::${shared[*]} is set at repository or organization scope. The BYO keyring must live only on the environment that consumes it (dev, or hub for prod); a shared copy would be used whenever that environment lacks its own. Delete it (scripts/Initialize-CnaGitHubSecrets.ps1 does) and rerun. Nothing was planned."
+            exit 1
+          fi
+          echo "No repository- or organization-scoped BYO keyring secret is visible."
+
   policy-gates:
     if: inputs.environment != ''
+    needs: byo-keyring-scope
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -266,6 +297,8 @@ jobs:
           CNA_NEXTAUTH_SECRET: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CNA_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          CNA_BYO_KEY_ENCRYPTION_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           LOCAL_ADMIN_PASSWORD: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           GH_APP_ID: ${{ secrets.GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -663,6 +696,10 @@ jobs:
       # Tag-based ancestry like the schema floor above, with the tag's residual
       # risk: it does not read the signed commit (AZURE #193 binds only the
       # schema floor).
+      # AZURE #188: the same step also requires Core #357 (independent BYO
+      # keyring) in both tiers: the web-only --check-keyrings step cannot
+      # prove an independently selected api, and this deploy removes the
+      # cloud keyring an older api would still need for BYO rows.
       - name: Require epoch-aware images in BYO mode
         if: inputs.ai_mode == 'byo-api'
         working-directory: .
@@ -670,7 +707,10 @@ jobs:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
           CORE_OWNER: ${{ vars.CORE_OWNER }}
           CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
+          python3 scripts/ci/byo_keyring_gates.py same-build "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
 
       - name: Resolve Terraform backend targets
         env:
@@ -1170,7 +1210,11 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          TF_VAR_api_cloud_keyring_secrets_retired: ${{ vars.CNA_API_CLOUD_KEYRING_SECRETS_RETIRED || 'false' }}
+          TF_VAR_byo_keyring_previous_detached: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
@@ -1627,6 +1671,9 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/pre-platform
           CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          TF_VAR_api_cloud_keyring_secrets_retired: ${{ vars.CNA_API_CLOUD_KEYRING_SECRETS_RETIRED || 'false' }}
+          TF_VAR_byo_keyring_previous_detached: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
         run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" --platform-ai-mode "$AI_MODE"
 
       - name: Terraform apply (platform)
@@ -1685,7 +1732,11 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          TF_VAR_api_cloud_keyring_secrets_retired: ${{ vars.CNA_API_CLOUD_KEYRING_SECRETS_RETIRED || 'false' }}
+          TF_VAR_byo_keyring_previous_detached: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
@@ -1777,6 +1828,9 @@ jobs:
         env:
           PLAN_LABEL: ${{ inputs.environment }}/workload
           CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
+          CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
@@ -2103,7 +2157,11 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          TF_VAR_api_cloud_keyring_secrets_retired: ${{ vars.CNA_API_CLOUD_KEYRING_SECRETS_RETIRED || 'false' }}
+          TF_VAR_byo_keyring_previous_detached: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
@@ -2234,9 +2292,67 @@ jobs:
         env:
           PLAN_LABEL: ${{ inputs.environment }}/workload
           CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
+          CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
+
+      # AZURE #188 (mirror of AWS #239, owner decision on AWS #231): the two
+      # BYO keyring gates below -- keyrings valid and disjoint, and every BYO
+      # row readable with the BYO ring alone -- run in EVERY AI mode: in
+      # byo-api on every release, in saas only when this plan changes a cloud
+      # or BYO keyring Key Vault secret. Azure keeps no BYO ring in saas, so a
+      # saas keyring change with no CNA_BYO_KEY_ENCRYPTION_KEY secret has
+      # nothing to compare and skips them with a notice (AZURE #243 mirror).
+      # Whenever they run, the api and web images must be one digest-pinned
+      # Core build, because the web image answers for both tiers. An image
+      # older than CORE #357 is never skipped: it rejects both flags and the
+      # gate fails closed. Reads only resource actions; prints no key.
+      - name: Decide whether the BYO keyring gates run
+        id: byo_gates
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          BYO_KEY_PRESENT: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY != '' }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/byo_keyring_gates.py" decide
+
+      # CORE #346 / AZURE #188: the BYO provider keys are sealed under their
+      # own keyring, which must never share a key with the cloud credential
+      # keyring. Before anything touches the database or the Container Apps,
+      # the release's own web image proves the two proposed rings are valid and
+      # disjoint (`--check-keyrings` connects to no database; it runs here with
+      # no network at all). Fails closed: exit 2 is a refusal, and a web image
+      # older than CORE #357 rejects the flag, which is the release-ordering
+      # guard (the API would otherwise lose its BYO keys). Keys reach the
+      # container only as inherited environment values, never on a command
+      # line, and the tool prints fixed strings only.
+      - name: Check the cloud and BYO keyrings are valid and disjoint
+        if: steps.byo_gates.outputs.run == 'true'
+        env:
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
+          CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          CNA_BYO_KEY_ENCRYPTION_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
+        run: |
+          set -euo pipefail
+          WEB_PULL_IMAGE="$EFFECTIVE_WEB_IMAGE"
+          if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+            "$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh login "$IMAGE_REPOSITORY"
+            WEB_PULL_IMAGE="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh effective-ref "$EFFECTIVE_WEB_IMAGE" "$IMAGE_REPOSITORY")"
+          else
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_NAMESPACE" --password-stdin
+          fi
+          docker pull --quiet "$WEB_PULL_IMAGE" > /dev/null
+          docker run --rm --network none --read-only \
+            -e CREDENTIAL_ENCRYPTION_KEY -e CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS \
+            -e CNA_BYO_KEY_ENCRYPTION_KEY -e CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS \
+            -w /app --entrypoint node "$WEB_PULL_IMAGE" \
+            credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings
 
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator
@@ -2789,6 +2905,140 @@ jobs:
           # One migration per run: the post-apply copy of this step skips.
           echo "CNA_MIGRATION_DONE=true" >> "$GITHUB_ENV"
 
+      # AZURE #188 (mirror of AWS #239): BYO readiness. After the migration
+      # and BEFORE the workload apply rolls web and api, the release's web
+      # image runs `--byo` (a dry run) in a one-off Container Apps job with
+      # the database and the proposed BYO ring only -- no cloud keyring -- so a
+      # BYO row the BYO ring cannot open stops the release before any tier
+      # serves it. Fails closed on any status but Succeeded (exit 1 = rows
+      # that do not open or are stale, exit 2 = refusal, including the
+      # unknown-flag refusal of an image older than CORE #357). On greenfield
+      # and on a registry switch (AZURE #134) the migration runs after the
+      # apply, so this anchor runs there too, after that migration: greenfield
+      # has no rows yet, and a registry switch is the one release where web
+      # rolls before readiness (README, BYO keyring runbook). The keys reach
+      # the job through a 0600 manifest, never argv, as the migration does.
+      # The first byo-api rollout over rows still sealed under the cloud key
+      # cannot pass this check until the owner's quiesced migration has run,
+      # so CNA_BYO_CUTOVER_PENDING=true skips this step alone, loudly, for
+      # that cutover deploy; `--check-keyrings` above stays mandatory. Unset it
+      # once a BYO-only `--verify` passes (README, BYO keyring runbook).
+      - &check-byo-readiness
+        name: Check every BYO row opens with the BYO keyring alone
+        if: steps.byo_gates.outputs.run == 'true' && env.CNA_MIGRATION_DONE == 'true' && env.CNA_BYO_READINESS_DONE != 'true'
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+          RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
+          CONTAINER_APP_ENVIRONMENT_ID: ${{ env.MIGRATION_CONTAINER_APP_ENVIRONMENT_ID }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
+          BYO_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          BYO_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
+          BYO_CUTOVER_PENDING: ${{ vars.CNA_BYO_CUTOVER_PENDING }}
+        run: |
+          set -euo pipefail
+          if [ "${BYO_CUTOVER_PENDING:-}" = "true" ]; then
+            echo "::warning::CNA_BYO_CUTOVER_PENDING=true: BYO readiness skipped for this cutover deploy. Run the quiesced migration and a BYO-only --verify, then unset CNA_BYO_CUTOVER_PENDING (README, BYO keyring runbook)."
+            echo "CNA_BYO_READINESS_DONE=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          DB_URL=$(terraform output -raw database_connection_string)
+          RG="${RESOURCE_GROUP_NAME}"
+          CAE_ID="${CONTAINER_APP_ENVIRONMENT_ID}"
+          WEB_JOB_IMAGE="$EFFECTIVE_WEB_IMAGE"
+          REGISTRY_IDENTITY_ID=""
+          if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+            WEB_JOB_IMAGE="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh effective-ref "$EFFECTIVE_WEB_IMAGE" "$IMAGE_REPOSITORY")"
+            REGISTRY_IDENTITY_ID=$(terraform output -raw managed_identity_id)
+          fi
+          yaml_sq() {
+            printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+          }
+          JOB="job-byoready-${{ github.run_id }}"
+          READY_YAML="$(mktemp)"
+          trap 'rm -f "$READY_YAML"; az containerapp job delete --name "$JOB" --resource-group "$RG" --yes --only-show-errors > /dev/null 2>&1 || true' EXIT
+          {
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              echo "identity:"
+              echo "  type: UserAssigned"
+              echo "  userAssignedIdentities:"
+              echo "    \"${REGISTRY_IDENTITY_ID}\": {}"
+            fi
+            echo "properties:"
+            echo "  environmentId: \"${CAE_ID}\""
+            echo "  configuration:"
+            echo "    triggerType: Manual"
+            echo "    replicaTimeout: 300"
+            echo "    replicaRetryLimit: 0"
+            echo "    manualTriggerConfig:"
+            echo "      replicaCompletionCount: 1"
+            echo "      parallelism: 1"
+            echo "    registries:"
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              echo "    - server: \"${IMAGE_REPOSITORY%%/*}\""
+              echo "      identity: \"${REGISTRY_IDENTITY_ID}\""
+            else
+              echo "    - server: docker.io"
+              echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
+              echo "      passwordSecretRef: dockerhub-password"
+            fi
+            echo "    secrets:"
+            if [ -z "${IMAGE_REPOSITORY:-}" ]; then
+              echo "    - name: dockerhub-password"
+              echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
+            fi
+            echo "    - name: db-url"
+            echo "      value: $(yaml_sq "${DB_URL}")"
+            echo "    - name: byo-key-encryption-key"
+            echo "      value: $(yaml_sq "${BYO_KEY}")"
+            if [ -n "${BYO_KEYS_PREVIOUS:-}" ]; then
+              echo "    - name: byo-key-encryption-keys-previous"
+              echo "      value: $(yaml_sq "${BYO_KEYS_PREVIOUS}")"
+            fi
+            echo "  template:"
+            echo "    containers:"
+            echo "    - image: \"${WEB_JOB_IMAGE}\""
+            echo "      name: \"${JOB}\""
+            echo "      command:"
+            echo "      - node"
+            echo "      args:"
+            echo "      - credential-tools/scripts/reencrypt-credentials.mjs"
+            echo "      - --byo"
+            echo "      env:"
+            echo "      - name: DATABASE_URL"
+            echo "        secretRef: db-url"
+            echo "      - name: CNA_BYO_KEY_ENCRYPTION_KEY"
+            echo "        secretRef: byo-key-encryption-key"
+            if [ -n "${BYO_KEYS_PREVIOUS:-}" ]; then
+              echo "      - name: CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"
+              echo "        secretRef: byo-key-encryption-keys-previous"
+            fi
+            echo "      resources:"
+            echo "        cpu: 0.5"
+            echo "        memory: 1Gi"
+          } > "$READY_YAML"
+          if ! az containerapp job create --name "$JOB" --resource-group "$RG" --yaml "$READY_YAML" --only-show-errors > /dev/null; then
+            echo "::error::Could not create the BYO readiness job $JOB (error above). Nothing is applied."
+            exit 1
+          fi
+          rm -f "$READY_YAML"
+          az containerapp job start --name "$JOB" --resource-group "$RG" --only-show-errors > /dev/null
+          STATUS="Running"
+          for i in $(seq 1 30); do
+            STATUS=$(az containerapp job execution list --name "$JOB" --resource-group "$RG" \
+              --query "[-1].properties.status" -o tsv 2>/dev/null || echo "Running")
+            echo "  [$i/30] BYO readiness: ${STATUS:-Running}"
+            case "$STATUS" in Succeeded|Failed|Stopped|Degraded) break ;; esac
+            [ "$i" -lt 30 ] && sleep 10
+          done
+          if [ "$STATUS" != "Succeeded" ]; then
+            echo "::error::BYO readiness did not succeed (status: ${STATUS:-unknown}). A stored BYO value does not open with the BYO keyring alone, the keyring was refused, or the web image predates CORE #357. Nothing is applied; see the README BYO keyring runbook."
+            exit 1
+          fi
+          echo "CNA_BYO_READINESS_DONE=true" >> "$GITHUB_ENV"
+          echo "Every stored BYO value opens with the BYO keyring alone."
+
       - name: Terraform apply (workload)
         id: tf_apply
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
@@ -2879,6 +3129,8 @@ jobs:
       - *check-release-drained
 
       - *run-database-migrations
+
+      - *check-byo-readiness
 
       - name: Restart Container App revisions to pick up updated secrets
         # Key Vault references auto-refresh within 30 minutes when a new secret

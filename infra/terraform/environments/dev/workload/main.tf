@@ -149,7 +149,7 @@ module "compute" {
     },
     local.azure_ai_env_vars,
     local.ai_mode_env_vars,
-    local.ai_saas ? {} : local.credential_keyring_env_vars,
+    local.byo_keyring_env_vars,
   )
 
   # CNA_API_INTERNAL_URL below is spelled `http://` on purpose. That is the scheme cna-web
@@ -179,6 +179,7 @@ module "compute" {
     local.ai_mode_env_vars,
     local.image_update_env_vars,
     local.credential_keyring_env_vars,
+    local.byo_keyring_env_vars,
   )
 
   # ── Secret-backed env vars (reference Container App secrets by name) ─────────
@@ -192,15 +193,16 @@ module "compute" {
       CNA_API_TOKEN          = "api-token" # bearer token cna-web sends to cna-api
     },
     local.credential_keyring_secret_env_vars,
+    local.byo_keyring_secret_env_vars,
     nonsensitive(var.local_admin_password != null) ? { LOCAL_ADMIN_PASSWORD = "local-admin-password" } : {},
     # Same Container App secret the registry block pulls with (compute module).
     local.use_registry_credentials ? { CNA_IMAGE_REGISTRY_TOKEN = "container-registry-password" } : {},
   )
 
   # cna-api needs DATABASE_URL to read/write discovery jobs and findings. In
-  # byo-api mode it also decrypts the admin-entered AI keys from AppSetting, so
-  # it needs the same credential keyring the web tier uses: the current key and,
-  # when configured, the retired decrypt-only keys (issue #140).
+  # byo-api mode it also decrypts the admin-entered AI keys from AppSetting with
+  # the independent BYO keyring (Core #346, AZURE #188), never the cloud
+  # credential keyring, which it no longer reads.
   api_secret_env_vars = merge(
     {
       DATABASE_URL = "database-url"
@@ -208,7 +210,7 @@ module "compute" {
       # /ready (SEC-001/ARCH-002). cna-web presents the same token.
       CNA_API_TOKEN = "api-token"
     },
-    local.ai_saas ? {} : local.credential_keyring_secret_env_vars,
+    local.byo_keyring_secret_env_vars,
   )
 
   # ── Key Vault secret references ──────────────────────────────────────────────
@@ -226,6 +228,7 @@ module "compute" {
       "api-token"           = "${module.identity.key_vault_uri}secrets/cna-api-token"
     },
     local.credential_keyring_kv_secrets,
+    local.byo_keyring_kv_secrets,
     nonsensitive(var.local_admin_password != null) ? { "local-admin-password" = "${module.identity.key_vault_uri}secrets/cna-local-admin-password" } : {}
   )
   key_vault_reference_identity_id = module.identity.managed_identity_id
@@ -313,9 +316,13 @@ module "runtime" {
   credential_encryption_key     = var.credential_encryption_key
   # Already validated by the variable; passed through, never transformed.
   credential_encryption_keys_previous = var.credential_encryption_keys_previous
-  api_token                           = random_password.api_token.result
-  local_admin_password                = var.local_admin_password
-  secret_expiration_date              = var.secret_expiration_date
+  # Independent BYO keyring (AZURE #188): byo-api only, nothing in saas.
+  byo_keyring_enabled              = !local.ai_saas
+  byo_key_encryption_key           = var.byo_key_encryption_key
+  byo_key_encryption_keys_previous = var.byo_key_encryption_keys_previous
+  api_token                        = random_password.api_token.result
+  local_admin_password             = var.local_admin_password
+  secret_expiration_date           = var.secret_expiration_date
 }
 
 # ─── Container App RBAC ───────────────────────────────────────────────────────
