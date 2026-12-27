@@ -1209,13 +1209,15 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   pair would re-seed or honour a revoked local-admin login, so `sha-9aab3d5` is no longer a
   rollback target either), so
   `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
-  mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
+  mode, and in `220` — whose core commit does not descend from every recorded floor,
   including when GitHub cannot be asked. A pass also requires GitHub's merge base to be the full
   floor commit, not just an `ahead` or `identical` status. Choose a release built at or after the floor instead. Once
   the release the catalog would roll back to is itself below a floor, a rollback with no references
   is refused; name a post-floor release explicitly with `previous_api_image` and
-  `previous_web_image`. The check trusts the commit the image *tag* names, which the signature
-  does not cover, so a hand-spliced tag@digest can defeat it.
+  `previous_web_image`. With `REQUIRE_SIGNED_IMAGE_COMMIT` unset or `false`, the check trusts the
+  commit the image *tag* names, which the signature does not cover, so a hand-spliced tag@digest
+  can defeat it. With it `true` (see [Configuration](#configuration), #193), the floor compares the
+  `commit=<40-hex>` the verified signature carries, and a tag that disagrees is refused.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform, the catalog and the
   migrator; follow with a real `210` release. `220` is **api-only** (AZURE #194, AWS #240): its
   first step refuses a `web_image`. From the CORE #341 floor (`44003d0`), no web image both
