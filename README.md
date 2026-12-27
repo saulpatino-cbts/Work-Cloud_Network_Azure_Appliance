@@ -1163,6 +1163,17 @@ supplied as GitHub Secrets like the cloud keyring, never through a dispatch inpu
 migration, re-encryption and `--verify` steps below are owner runbook steps, not workflow steps;
 `api_cloud_keyring_secrets_retired` and `byo_keyring_previous_detached` default to `false`.
 
+**Where the BYO secrets live.** Only on the environment that consumes them: `dev`, or `hub` for
+prod. Never at repository or organization scope: every `210` job runs under an environment, and a
+secret missing from that environment silently falls back to a shared copy of the same name, which
+no workflow token can tell apart. So `210`'s first job, `byo-keyring-scope`, runs **without** an
+environment, where only the shared scopes are visible, and in `byo-api` refuses before anything is
+planned if either BYO secret exists there (only its presence reaches the step).
+`bootstrap_preflight.sh --ai-mode byo-api` reports the same gap, and
+`Initialize-CnaGitHubSecrets.ps1` deletes a repository copy once the target environment holds its
+own copy of that secret. If the environment lacks it, the repository copy may be the key in use:
+the script then warns, generates nothing, and leaves it for you to copy into the environment first.
+
 **What `210` checks.** Terraform and `210`'s environment-scoped client-config check
 (`validate_client_config.sh`; `100` has no environment and does not read the BYO keys) refuse a missing,
 non-canonical or duplicated BYO key, a previous key equal to the current one, and any key shared

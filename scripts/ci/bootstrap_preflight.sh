@@ -246,6 +246,13 @@ check_github() {
   if [[ "$ai_mode" == byo-api ]]; then
     contains CNA_BYO_KEY_ENCRYPTION_KEY "${env_secrets[@]}" ||
       gap "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment '${deploy_env}' (210 with ai_mode=byo-api for ${environment} needs it)"
+    # A repository copy is what an environment without its own falls back to,
+    # so 210's byo-keyring-scope job refuses while one exists.
+    for name in CNA_BYO_KEY_ENCRYPTION_KEY CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS; do
+      if contains "$name" "${repo_secrets[@]}"; then
+        gap "secret ${name} is set at repository scope; the BYO keyring must be environment-scoped only (210 with ai_mode=byo-api refuses; scripts/Initialize-CnaGitHubSecrets.ps1 deletes it once '${deploy_env}' holds its own copy)"
+      fi
+    done
   fi
   if ! recorded="$(recorded_ai_mode "$environment")"; then
     gap "cannot read the recorded AI mode in .deployment-catalog/${environment}/latest.json (install jq and verify the catalog record is valid)"

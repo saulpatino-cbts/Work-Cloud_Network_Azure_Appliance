@@ -201,8 +201,39 @@ env:
   AZURE_OPENAI_CHECK_STATUS: ${{ inputs.ai_mode == 'byo-api' && 'not_applicable' || 'out_of_band_optional' }}
 
 jobs:
+  # CORE #346 / AZURE #188: the BYO keyring is environment-scoped (dev, or hub
+  # for prod). Every other job here runs under an environment, where
+  # `secrets.CNA_BYO_KEY_ENCRYPTION_KEY` silently falls back to a repository-
+  # or organization-scoped copy when the environment lacks one, and no token
+  # this workflow holds can list secrets by scope. This job has no
+  # `environment:`, so it sees ONLY those broader scopes: any BYO secret it
+  # can see is a shared copy, and a byo-api run refuses before anything is
+  # planned. Only presence ('true'/'false') reaches the step, never a value.
+  byo-keyring-scope:
+    if: inputs.environment != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a repository- or organization-scoped BYO keyring
+        if: inputs.ai_mode == 'byo-api'
+        env:
+          SHARED_BYO_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY != '' }}
+          SHARED_BYO_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS != '' }}
+        run: |
+          set -euo pipefail
+          shared=()
+          [[ "$SHARED_BYO_KEY" == false ]] || shared+=(CNA_BYO_KEY_ENCRYPTION_KEY)
+          [[ "$SHARED_BYO_KEYS_PREVIOUS" == false ]] || shared+=(CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS)
+          if (( ${#shared[@]} )); then
+            echo "::error::${shared[*]} is set at repository or organization scope. The BYO keyring must live only on the environment that consumes it (dev, or hub for prod); a shared copy would be used whenever that environment lacks its own. Delete it (scripts/Initialize-CnaGitHubSecrets.ps1 does) and rerun. Nothing was planned."
+            exit 1
+          fi
+          echo "No repository- or organization-scoped BYO keyring secret is visible."
+
   policy-gates:
     if: inputs.environment != ''
+    needs: byo-keyring-scope
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

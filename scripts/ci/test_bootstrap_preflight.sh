@@ -123,6 +123,14 @@ printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.repo"
 run 1 "$REPO" dev --ai-mode byo-api
 has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'dev'"
 printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.dev"
+# ...and a repository copy beside it is still refused: environments fall back to it.
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is set at repository scope"
+grep -v '^CNA_BYO_KEY_ENCRYPTION_KEY$' "$TMP/secret.repo" > "$TMP/secret.trim"; mv "$TMP/secret.trim" "$TMP/secret.repo"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS\n' >> "$TMP/secret.repo"
+run 1 "$REPO" dev --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS is set at repository scope"
+grep -v '^CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS$' "$TMP/secret.repo" > "$TMP/secret.trim"; mv "$TMP/secret.trim" "$TMP/secret.repo"
 run 0 "$REPO" dev --ai-mode byo-api
 complete
 run 0 "$REPO" dev

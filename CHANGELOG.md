@@ -85,7 +85,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   BYO keys, before the platform apply as well. The plan check refuses
   unreadable deployed or planned secrets and templates on an app holding
   keyring secrets, and the cutover drain is a maintenance barrier outside
-  the resources `210` manages.
+  the resources `210` manages. That rule now covers the two
+  `credential_reencrypt` jobs, which carry web's BYO references. A new
+  first `210` job, `byo-keyring-scope`, runs without an environment and
+  refuses a `byo-api` run while a repository- or organization-scoped BYO
+  secret exists (an environment without its own would fall back to it);
+  `bootstrap_preflight.sh` reports it, and the bootstrap script deletes a
+  repository copy once the target environment holds its own.
 - **SBOM per platform** (AWS #174 parity). `image_registry.sh verify` now requires an SPDX SBOM
   attestation, linked by `vnd.docker.reference.digest`, and a decoded SPDX document for every
   runnable platform in the index, not one anywhere in it. It differs from AWS on purpose: AWS

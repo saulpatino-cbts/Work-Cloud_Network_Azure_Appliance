@@ -3584,10 +3584,33 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
 # cloud key, and only when the target lacks it: a rerun never replaces an
 # in-use key.
 $byoKeyTargets = @(if ($Environment -eq "prod") { "hub" } else { "dev" })
+$byoKeyTargetSecrets = @($byoKeyTargets | ForEach-Object { Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_ })
 $byoKeyPresent = @($byoKeyTargets | Where-Object {
-    (Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_).ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
+    $byoKeyTargetSecrets[[array]::IndexOf($byoKeyTargets, $_)].ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
 })
-if ($byoKeyPresent.Count -eq $byoKeyTargets.Count) {
+# A repository-scoped copy is what every environment job falls back to when its
+# environment lacks the secret, so it may be the key in use: delete it only once
+# every target environment holds its own copy of that secret, and never generate
+# a fresh key beside it. 210's byo-keyring-scope job refuses while one exists.
+$sharedByoKeyNames = @("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS")
+$sharedByoKeyBlocked = $false
+foreach ($sharedByoKeyName in $sharedByoKeyNames) {
+    if (-not $existingSecrets.ContainsKey($sharedByoKeyName)) {
+        continue
+    }
+    $coveredByEnvironment = @($byoKeyTargetSecrets | Where-Object { $_.ContainsKey($sharedByoKeyName) }).Count -eq $byoKeyTargets.Count
+    if ($coveredByEnvironment) {
+        Remove-GitHubSecretIfExists -Name $sharedByoKeyName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
+    } else {
+        $sharedByoKeyBlocked = $true
+        Write-Warn ("$sharedByoKeyName is set at repository scope and environment(s) $($byoKeyTargets -join ',') " +
+            "lack their own copy, so it may be the key in use. Copy its value to the environment by hand, then rerun " +
+            "to delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
+    }
+}
+if ($sharedByoKeyBlocked -and $byoKeyPresent.Count -ne $byoKeyTargets.Count) {
+    Write-Warn "Not generating CNA_BYO_KEY_ENCRYPTION_KEY while a repository-scoped copy may be the key in use."
+} elseif ($byoKeyPresent.Count -eq $byoKeyTargets.Count) {
     $keptSecretCount++
     Write-Host "    [KEEP] CNA_BYO_KEY_ENCRYPTION_KEY (env:$($byoKeyTargets -join ','))"
 } elseif ($byoKeyPresent.Count -gt 0) {

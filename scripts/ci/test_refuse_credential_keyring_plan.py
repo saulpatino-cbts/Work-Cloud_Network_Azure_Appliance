@@ -629,7 +629,8 @@ class ByoKeyringRules(unittest.TestCase):
         if previous is not None:
             p["resource_changes"].append({"address": guard.BYO_PREVIOUS, "change": previous})
         refs = ((guard.BYO_CURRENT_ENV, self.BYO_REF), (guard.BYO_PREVIOUS_ENV, self.BYO_PREVIOUS_REF))
-        for address in (guard.WEB, guard.API):
+        # The re-encrypt jobs carry the web environment and secrets.
+        for address in guard.CONSUMERS:
             change = guard._find(p, address)
             for side in ("before", "after"):
                 env = change[side]["template"][0]["container"][0]["env"]
@@ -661,7 +662,7 @@ class ByoKeyringRules(unittest.TestCase):
         api = guard._find(p, guard.API)
         for side in ("before", "after"):
             api[side]["secret"] = [s for s in api[side]["secret"] if s["name"] in guard.BYO_REF_NAMES]
-        for address in (guard.WEB, guard.API):
+        for address in guard.CONSUMERS:
             after = guard._find(p, address)["after"]
             after["template"][0]["container"][0]["env"] = [{"name": "CNA_AI_MODE", "value": "saas"}]
             after["secret"] = [s for s in after["secret"] if s["name"] not in guard.BYO_REF_NAMES]
@@ -795,6 +796,16 @@ class ByoKeyringRules(unittest.TestCase):
         api = guard._find(p, guard.API)
         api["after"]["secret"] = [s for s in api["after"]["secret"] if s["name"] != self.BYO_REF]
         self.assertIn("still references", guard.check(p, "", "t")[0])
+
+    def test_removing_a_referenced_byo_secret_from_a_reencrypt_job_is_refused(self):
+        for job in guard.CONSUMERS[2:]:
+            with self.subTest(job=job):
+                p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
+                change = guard._find(p, job)
+                change["after"]["secret"] = [s for s in change["after"]["secret"] if s["name"] != self.BYO_REF]
+                errors = guard.check(p, "", "t")
+                self.assertIn("still references", errors[0])
+                self.assertIn(job, errors[0])
 
     def test_removing_an_unreferenced_secret_is_allowed(self):
         # Staged API cloud-secret retirement: the env vars left first.

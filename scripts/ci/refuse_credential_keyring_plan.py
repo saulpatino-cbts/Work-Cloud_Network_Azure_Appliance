@@ -449,8 +449,10 @@ def _check_consumers(
 
 
 def _secret_removal_errors(plan: dict, label: str) -> list[str]:
-    """Rule 4: a keyring secret leaves an app only after its template stops using it."""
-    for address in (WEB, API):
+    """Rule 4: a keyring secret leaves an app or job only after its template stops using it."""
+    # The re-encrypt jobs carry the web environment and the full Key Vault
+    # secret list, so they hold the BYO secrets exactly as web does.
+    for address in CONSUMERS:
         change = _find(plan, address)
         if not change or not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
             continue

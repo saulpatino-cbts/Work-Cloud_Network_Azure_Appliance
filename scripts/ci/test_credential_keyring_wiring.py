@@ -462,6 +462,24 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(f"-e {var} ", block, f"{var} must be inherited by name, never given a value on argv")
             self.assertNotRegex(block, r"-e " + var + r"=")
+
+    def test_byo_keyring_scope_job_refuses_shared_copies_before_policy_gates(self):
+        # Every other 210 job runs under an environment, where a missing
+        # environment secret silently falls back to a repository copy. Only a
+        # job WITHOUT `environment:` sees just the shared scopes.
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  byo-keyring-scope:\n", 1)[1].split("\n  policy-gates:\n", 1)
+        block, gates = job[0], job[1].split("\n    steps:", 1)[0]
+        self.assertNotIn("environment:", block)
+        self.assertIn("permissions: {}", block)
+        self.assertIn("needs: byo-keyring-scope", gates)
+        self.assertIn("if: inputs.ai_mode == 'byo-api'", block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn("exit 1", block)
+        for var in ("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"):
+            self.assertIn("${{ secrets.%s != '' }}" % var, block, f"only the presence of {var} may reach the step")
+            self.assertNotIn("${{ secrets.%s }}" % var, block)
+
     def test_mode_preflight_precedes_platform_apply(self):
         text = read(WORKFLOWS / "210-deploy.yml")
         job = text.split("\n  apply_platform:", 1)[1].split("\n  apply:", 1)[0]
