@@ -11,6 +11,7 @@ Offline: the Core history is a stub, and no workflow runs.
 """
 
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -204,8 +205,11 @@ class FastRedeployAIEpochShellTests(unittest.TestCase):
         return result, called
 
     @staticmethod
-    def env_of(mode):
-        return '[{"name":"CNA_AI_MODE","value":"%s"}]' % mode
+    def env_of(mode, byo_ref="byo-key-encryption-key"):
+        env = [{"name": "CNA_AI_MODE", "value": mode}]
+        if mode == "byo-api" and byo_ref is not None:
+            env.append({"name": "CNA_BYO_KEY_ENCRYPTION_KEY", "secretRef": byo_ref})
+        return json.dumps(env)
 
     def test_saas_skips_the_gate(self):
         result, called = self.run_step({"api": self.env_of("saas")}, api=API % "1234567")
@@ -226,6 +230,14 @@ class FastRedeployAIEpochShellTests(unittest.TestCase):
                 result, called = self.run_step({"api": env}, api=API % "1234567")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Could not read one CNA_AI_MODE", result.stdout)
+                self.assertEqual(called, [])
+
+    def test_a_byo_app_without_the_byo_keyring_refuses(self):
+        for ref in (None, ""):
+            with self.subTest(ref=ref):
+                result, called = self.run_step({"api": self.env_of("byo-api", ref)}, api=API % "1234567")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("without the CNA_BYO_KEY_ENCRYPTION_KEY secret reference", result.stdout)
                 self.assertEqual(called, [])
 
 

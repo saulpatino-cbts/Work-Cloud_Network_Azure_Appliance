@@ -58,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release's web image as `reencrypt-credentials.mjs --check-keyrings`
   (no network, keys only in the environment) before the migration, failing
   closed. In byo-api mode `210` and `220` also refuse an api or web image
-  older than Core PR #357 (`check_ai_epoch_floor.py`). The bootstrap writes
+  older than Core PR #357 (`check_ai_epoch_floor.py`), and `220` refuses a
+  live byo-api app without the BYO keyring reference. The bootstrap writes
   the BYO key to `dev` or `hub` only, never `prod`.
   `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
   only while a pre-#188 api template is deployed. `saas` plans are unchanged

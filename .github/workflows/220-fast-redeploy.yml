@@ -303,6 +303,9 @@ jobs:
       # CNA_AI_CONFIG_EPOCH 210 injects (#160), and Core #357 (AZURE #188),
       # whose BYO keyring is the only one a byo-api api still holds. An
       # unreadable or ambiguous mode fails closed rather than skipping the check.
+      # Those images read BYO keys only from CNA_BYO_KEY_ENCRYPTION_KEY, which
+      # 220 cannot add, so a byo-api app that 210 has not yet given the BYO
+      # keyring (a pre-#188 deployment) is refused here: its cutover is a 210.
       - name: Require epoch-aware images when the live AI mode is byo-api
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
@@ -325,6 +328,15 @@ jobs:
                   | if length == 1 and (.[0].value == "saas" or .[0].value == "byo-api")
                     then .[0].value else error("missing or ambiguous CNA_AI_MODE") end'
           }
+          has_byo_keyring() {
+            az containerapp show --name "$2" --resource-group "$RESOURCE_GROUP" \
+              --query properties.template.containers --output json \
+              | jq -e --arg name "cna-$1" '
+                  map(select(.name == $name))
+                  | length == 1
+                    and ([.[0].env[]? | select(.name == "CNA_BYO_KEY_ENCRYPTION_KEY"
+                                              and ((.secretRef // "") != ""))] | length == 1)' >/dev/null
+          }
           BYO=false
           IMAGES=()
           for role in api web; do
@@ -338,7 +350,13 @@ jobs:
               echo "::error::Could not read one CNA_AI_MODE from the live cna-$role Container App; refusing the redeploy. Use 210 · Deploy."
               exit 1
             fi
-            if [ "$mode" = "byo-api" ]; then BYO=true; fi
+            if [ "$mode" = "byo-api" ]; then
+              BYO=true
+              if ! has_byo_keyring "$role" "$app"; then
+                echo "::error::The live cna-$role Container App runs byo-api without the CNA_BYO_KEY_ENCRYPTION_KEY secret reference (AZURE #188). Images at or after Core #357 cannot read its BYO keys; move it to the BYO keyring with 210 · Deploy first."
+                exit 1
+              fi
+            fi
           done
           if [ "$BYO" = true ]; then
             python3 "$GITHUB_WORKSPACE/scripts/ci/check_ai_epoch_floor.py" "${IMAGES[@]}"

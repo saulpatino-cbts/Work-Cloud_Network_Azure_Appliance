@@ -545,7 +545,9 @@ and `220` refuse any api or web image whose tagged Core commit does not descend 
 (`scripts/ci/check_ai_epoch_floor.py`, #175), or from Core PR #357 (`sha-01f7e72`,
 the independent BYO keyring, #188): the web-only `--check-keyrings` step cannot prove an api
 selected independently of it; `220` reads `CNA_AI_MODE` from the live
-Container Apps and fails closed when it cannot.
+Container Apps and fails closed when it cannot. `220` also refuses a live byo-api app that has
+no `CNA_BYO_KEY_ENCRYPTION_KEY` secret reference (a pre-#188 deployment): it swaps only the
+image, so the first move to the BYO keyring is always a `210`.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
 enforcement in a client deployment remains **unverified**. The required contract is to reject
