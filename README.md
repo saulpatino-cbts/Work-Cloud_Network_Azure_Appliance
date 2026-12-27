@@ -1161,7 +1161,8 @@ supplied as GitHub Secrets like the cloud keyring, never through a dispatch inpu
 migration, re-encryption and `--verify` steps below are owner runbook steps, not workflow steps;
 `api_cloud_keyring_secrets_retired` and `byo_keyring_previous_detached` default to `false`.
 
-**What `210` checks.** Terraform, `100` and `210`'s client-config check refuse a missing,
+**What `210` checks.** Terraform and `210`'s environment-scoped client-config check
+(`validate_client_config.sh`; `100` has no environment and does not read the BYO keys) refuse a missing,
 non-canonical or duplicated BYO key, a previous key equal to the current one, and any key shared
 with the cloud keyring. Then, in `byo-api` only, before the migration and the workload apply,
 `210` runs the release's own web image as
@@ -1175,8 +1176,13 @@ key). Do this once, with the owner's approval, before resuming service on the ne
 
 1. Take a protected recovery point of the database (an on-demand backup or a recorded
    point-in-time restore timestamp, noted on the board issue).
-2. Drain readers and writers: stop traffic to web and api and let in-flight work finish.
-3. Deploy with `210`; its `--check-keyrings` step must pass.
+2. Drain readers and writers behind a maintenance barrier that `210` does not manage, and keep it
+   in force until step 5 succeeds: block client traffic to web and api outside the Terraform
+   resources (for example at the upstream DNS or edge that fronts them), and suspend any
+   scheduler that starts BYO work. Deactivating or scaling down the existing revisions alone is
+   not a drain: `210` reapplies both templates with 100% traffic on the latest revision and
+   restarts both apps, so new BYO readers and writers would start before the migration.
+3. Deploy with `210`; its `--check-keyrings` step must pass. The barrier stays up.
 4. Run `reencrypt-credentials.mjs --migrate-byo` (dry run), then
    `reencrypt-credentials.mjs --migrate-byo --apply --quiesced`, exactly once, from a **trusted
    job**: a one-off manual Container Apps job in the environment's own Container Apps environment,
@@ -1190,7 +1196,7 @@ key). Do this once, with the owner's approval, before resuming service on the ne
    exit 1 means stale rows remain. Read the exit code with `az containerapp job execution list`
    and the logs as for the re-encryption jobs, record the execution name on the board issue, then
    delete both one-off jobs. A gated workflow step for this is a follow-up; it is not automated.
-6. Resume service. Never roll back images alone after the migration: an older image reads BYO
+6. Lift the maintenance barrier and resume service. Never roll back images alone after the migration: an older image reads BYO
    keys with the cloud key and cannot open them. Recover from the recovery point instead.
 
 **Rotating the BYO key** follows the cloud runbook's order:

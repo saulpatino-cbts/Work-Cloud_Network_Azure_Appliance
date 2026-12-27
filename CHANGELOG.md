@@ -81,7 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pinned on the deployed apps, kept attached in the plan, and the outgoing
   key kept retired; a `byo-api` → `saas` switch is refused until
   `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` names the revisions that lose the
-  BYO keys, before the platform apply as well.
+  BYO keys, before the platform apply as well. The plan check refuses
+  unreadable deployed or planned secrets and templates on an app holding
+  keyring secrets, and the cutover drain is a maintenance barrier outside
+  the resources `210` manages.
 - **`220` is api-only** (#194, mirror of AWS #240, owner's decision: do not widen the
   emergency path). The first step refuses a `web_image` before any registry or Azure call:
   from the CORE #341 floor (`44003d0`) no web image passes both the floor and the

@@ -306,10 +306,18 @@ def check_platform_ai_mode(
                 tracked[resource["address"]].append(resource.get("values"))
         pending.extend(children)
     apis = tracked[API]
+    if len(apis) > 1 or not all(isinstance(api, dict) for api in apis):
+        return invalid
+    if len(tracked[WEB]) > 1 or not all(isinstance(web, dict) for web in tracked[WEB]):
+        return invalid
+    if target == "saas":
+        # Before the API-specific early returns: a partial apply can leave a
+        # BYO web without an api, and its secrets go in the same workload apply.
+        apps = {**({API: apis[0]} if apis else {}), **({WEB: tracked[WEB][0]} if tracked[WEB] else {})}
+        if errors := _byo_saas_switch_errors(apps, label, byo_saas_switch_confirmed):
+            return errors
     if not apis:
         return []
-    if len(apis) != 1 or not isinstance(apis[0], dict):
-        return invalid
     api = apis[0]
     transition = {
         "resource_changes": [{
@@ -326,11 +334,6 @@ def check_platform_ai_mode(
         return invalid
     if before_mode != "byo-api" or target != "saas":
         return []
-    if len(tracked[WEB]) > 1 or not all(isinstance(web, dict) for web in tracked[WEB]):
-        return invalid
-    apps = {API: api, **({WEB: tracked[WEB][0]} if tracked[WEB] else {})}
-    if errors := _byo_saas_switch_errors(apps, label, byo_saas_switch_confirmed):
-        return errors
     if errors := _api_mode_change_errors(transition, label):
         return errors
     if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in (before_env or {}):
@@ -451,16 +454,22 @@ def _secret_removal_errors(plan: dict, label: str) -> list[str]:
         change = _find(plan, address)
         if not change or not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
             continue
+        before_secrets = _named_blocks(change["before"].get("secret", []))
+        after_unknown = (change.get("after_unknown") or {}).get("secret") is True
+        after_secrets = None if after_unknown else _named_blocks(change["after"].get("secret", []))
+        if before_secrets is not None and not any(name in before_secrets for name in KEYRING_REF_NAMES):
+            continue
         before_env = _template_env(change, "before")
         after_env = _template_env(change, "after")
-        if before_env is None or after_env is None:
-            continue
+        if before_secrets is None or after_secrets is None or before_env is None or after_env is None:
+            # Fail closed: without both secret lists and both templates the plan
+            # cannot show that a removed keyring secret is no longer referenced.
+            return [
+                f"{label}: the deployed or planned secrets or template of {address} are unreadable while it holds "
+                f"keyring secrets; refusing. Nothing is applied. {BYO_RUNBOOK}"
+            ]
         before_mode = _plain(before_env, "CNA_AI_MODE")
         if before_mode is None or before_mode != _plain(after_env, "CNA_AI_MODE"):
-            continue
-        before_secrets = _named_blocks(change["before"].get("secret")) or {}
-        after_secrets = _named_blocks(change["after"].get("secret"))
-        if after_secrets is None:
             continue
         referenced = {entry.get("secret_name") for entry in before_env.values()}
         removed = sorted(name for name in KEYRING_REF_NAMES if name in before_secrets and name not in after_secrets and name in referenced)
@@ -611,9 +620,23 @@ def _byo_mode_switch_errors(plan: dict, label: str, confirmed: str) -> list[str]
         change = _find(plan, address)
         if not change or not isinstance(change.get("before"), dict):
             continue
-        before_env = _template_env(change, "before") or {}
-        after_env = _template_env(change, "after") or {}
-        if _plain(before_env, "CNA_AI_MODE") == "byo-api" and _plain(after_env, "CNA_AI_MODE") != "byo-api":
+        before_env = _template_env(change, "before")
+        after_env = _template_env(change, "after")
+        before_secrets = _named_blocks(change["before"].get("secret", []))
+        holds_byo = before_secrets is None or any(name in before_secrets for name in BYO_REF_NAMES)
+        if before_env is None:
+            if holds_byo:
+                # _byo_saas_switch_errors refuses an unreadable deployed template.
+                apps[address] = change["before"]
+            continue
+        if _plain(before_env, "CNA_AI_MODE") != "byo-api":
+            continue
+        if after_env is None:
+            return [
+                f"{label}: the planned template of byo-api {address} is unreadable, so a byo-api -> saas switch "
+                f"cannot be ruled out; refusing. Nothing is applied. {BYO_RUNBOOK}"
+            ]
+        if _plain(after_env, "CNA_AI_MODE") != "byo-api":
             apps[address] = change["before"]
     return _byo_saas_switch_errors(apps, label, confirmed) if apps else []
 

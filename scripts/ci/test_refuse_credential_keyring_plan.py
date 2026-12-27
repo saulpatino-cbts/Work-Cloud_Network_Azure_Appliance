@@ -761,6 +761,31 @@ class ByoKeyringRules(unittest.TestCase):
         ), [])
         self.assertEqual(guard.check_platform_ai_mode(state, "byo-api", "t", current_key=KEY_OLD), [])
 
+    def test_byo_web_without_api_is_still_guarded_before_the_platform_apply(self):
+        # A partial apply can leave a BYO web without an api.
+        p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
+        resources = [{"address": guard.WEB, "values": guard._find(p, guard.WEB)["before"]}]
+        state = {"format_version": "1.0", "values": {"root_module": {"resources": resources}}}
+        errors = guard.check_platform_ai_mode(state, "saas", "t", current_key=KEY_OLD)
+        self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", errors[0])
+        self.assertEqual(guard.check_platform_ai_mode(
+            state, "saas", "t", current_key=KEY_OLD, byo_saas_switch_confirmed=WEB_REVISION,
+        ), [])
+
+    def test_unreadable_templates_or_secrets_fail_closed(self):
+        cases = {
+            "unknown planned secrets": lambda c: c.setdefault("after_unknown", {}).update(secret=True),
+            "malformed deployed secrets": lambda c: c["before"].update({"secret": 0}),
+            "unknown planned template": lambda c: c.setdefault("after_unknown", {}).update(template=True),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
+                mutate(guard._find(p, guard.WEB))
+                errors = guard.check(p, "", "t")
+                self.assertTrue(errors)
+                self.assertIn("unreadable", errors[0])
+
     def test_unknown_byo_key_is_refused(self):
         p = self.byo_plan(secret(["update"], self.BYO_KEY_OLD, None, "bcur1", after_unknown=True))
         self.assertIn("unknown", guard.check(p, "", "t")[0])
