@@ -24,6 +24,7 @@ from check_rollback_schema_floor import CONTAINS, DIVERGED, PRECEDES, CannotVeri
 
 WORKFLOWS = HERE.parent.parent / ".github" / "workflows"
 MIGRATE = "Run database migrations"
+DRAIN = "Check older web and migrator releases are drained"
 APPLY = "Terraform apply (workload)"
 WEB = "docker.io/ns/cna:web-sha-%s@sha256:" + "0" * 64
 
@@ -108,6 +109,21 @@ class MigrationOrderTests(unittest.TestCase):
     def test_the_order_guard_catches_an_unguarded_second_run(self):
         steps = [{"name": MIGRATE, "run": "echo CNA_MIGRATION_DONE=true"}, {"name": APPLY}, {"name": MIGRATE}]
         self.assertIn("the two migration copies are not guarded to run at most once", migration_order_findings(steps))
+
+    def test_210_gates_every_migration_on_drained_older_releases(self):
+        """CORE #341: the drain gate runs directly before each migration copy."""
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["apply"]["steps"]
+        migrations = [i for i, step in enumerate(steps) if step.get("name") == MIGRATE]
+        self.assertEqual(len(migrations), 2)
+        for i in migrations:
+            with self.subTest(step=i):
+                gate_step = steps[i - 1]
+                self.assertEqual(gate_step.get("name"), DRAIN)
+                self.assertEqual(gate_step.get("if"), steps[i].get("if"))
+                self.assertNotIn("continue-on-error", gate_step)
+                self.assertIn("scripts/ci/check_release_drained.sh", gate_step.get("run", ""))
+                self.assertNotIn("||", gate_step["run"].split("check_release_drained.sh", 1)[1])
 
     def test_220_gates_a_web_swap_before_azure_login(self):
         workflow = yaml.safe_load((WORKFLOWS / "220-fast-redeploy.yml").read_text(encoding="utf-8"))

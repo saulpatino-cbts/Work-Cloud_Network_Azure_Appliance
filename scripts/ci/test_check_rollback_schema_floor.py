@@ -29,9 +29,12 @@ AFTER = "f56dad0b-5612f955-88767325-2e5d6f04-dcd82923".replace("-", "")
 SIDE = "abcdef01-23456789-abcdef01-23456789-abcdef01".replace("-", "")
 #: The CORE #165 v2 credential-ciphertext reader, the CORE #304 floor.
 READER = "9aab3d53-60d1cd86-6d36676d-3b0a1df4-4b472112".replace("-", "")
+#: The CORE #341 audited break-glass revocation (core pull request #356).
+REVOCATION = "44003d08-3c31d563-993b5d9c-b09f466e-47361444".replace("-", "")
 
 CONSEQUENCE = "all sign-in stops; existing sessions survive; roll forward to restore"
 READER_CONSEQUENCE = "cannot decrypt any stored cloud credential or BYO AI key"
+REVOCATION_CONSEQUENCE = "can accept, a revoked local-admin login"
 
 
 def floor_row(commit):
@@ -83,14 +86,23 @@ class FloorDataTests(unittest.TestCase):
     def test_the_shipped_floor_data_is_usable(self):
         self.assertEqual(floor_check.floor_problems(floor_check.MIGRATION_FLOORS), [])
 
-    def test_the_v2_credential_reader_is_the_newest_floor(self):
+    def test_the_v2_credential_reader_is_a_floor_in_order(self):
         commits = [floor.commit for floor in floor_check.MIGRATION_FLOORS]
-        self.assertEqual(commits[-1], READER, "CORE #304: the #306 reader (9aab3d5) must be the newest floor")
         self.assertLess(commits.index(FLOOR), commits.index(READER), "floors are listed oldest first")
+        self.assertLess(commits.index(READER), commits.index(REVOCATION), "floors are listed oldest first")
         row = floor_row(READER)
         self.assertIn("CORE #304", row.origin)
         self.assertIn("#306", row.origin)
         self.assertIn(READER_CONSEQUENCE, row.consequence)
+
+    def test_the_break_glass_revocation_is_the_newest_floor(self):
+        commits = [floor.commit for floor in floor_check.MIGRATION_FLOORS]
+        self.assertEqual(commits[-1], REVOCATION, "CORE #341: #356 (44003d0) must be the newest floor")
+        row = floor_row(REVOCATION)
+        self.assertIn("CORE #341", row.origin)
+        self.assertIn("#356", row.origin)
+        self.assertEqual(row.committed_at, "2026-12-27T02:30:25Z")
+        self.assertIn(REVOCATION_CONSEQUENCE, row.consequence)
 
     def test_an_empty_or_malformed_floor_list_refuses(self):
         self.assertTrue(floor_check.floor_problems(()))
@@ -193,15 +205,15 @@ class FloorAwareHistory:
 
 
 def real_history():
-    """The real core order: BEFORE < FLOOR (cf4d389) < READER (9aab3d5)."""
+    """The real core order: BEFORE < FLOOR (cf4d389) < READER (9aab3d5) < REVOCATION (44003d0)."""
+    order = (BEFORE, FLOOR, READER, REVOCATION)
     return FloorAwareHistory(
         {
-            (FLOOR, BEFORE): floor_check.PRECEDES,
-            (READER, BEFORE): floor_check.PRECEDES,
-            (FLOOR, FLOOR): floor_check.CONTAINS,
-            (READER, FLOOR): floor_check.PRECEDES,
-            (FLOOR, READER): floor_check.CONTAINS,
-            (READER, READER): floor_check.CONTAINS,
+            (floor, commit): (
+                floor_check.CONTAINS if order.index(commit) >= order.index(floor) else floor_check.PRECEDES
+            )
+            for floor in order[1:]
+            for commit in order
         }
     )
 
@@ -213,7 +225,7 @@ class ReaderFloorTests(unittest.TestCase):
 
     def test_rejects_a_pre_reader_image_that_satisfies_the_old_floor(self):
         # The published sha-cf4d389 release passed the CORE #166 floor alone.
-        refusals, verified = floor_check.check(release(FLOOR), self.floors, real_history())
+        refusals, verified = floor_check.check(release(FLOOR), (floor_row(FLOOR), floor_row(READER)), real_history())
         self.assertEqual(len(refusals), 3, refusals)
         self.assertEqual(verified, [])
         for refusal in refusals:
@@ -222,16 +234,28 @@ class ReaderFloorTests(unittest.TestCase):
             self.assertIn(READER_CONSEQUENCE, refusal)
             self.assertNotIn(CONSEQUENCE, refusal)
 
-    def test_accepts_an_image_built_from_the_reader(self):
+    def test_rejects_a_reader_image_that_predates_the_revocation(self):
+        # CORE #341: a 9aab3d5 web/migrator pair misses the audited revocation.
         refusals, verified = floor_check.check(release(READER), self.floors, real_history())
+        self.assertEqual(len(refusals), 3, refusals)
+        self.assertEqual(verified, [])
+        for refusal in refusals:
+            self.assertIn("predates", refusal)
+            self.assertIn(REVOCATION, refusal)
+            self.assertIn(REVOCATION_CONSEQUENCE, refusal)
+            self.assertNotIn(READER_CONSEQUENCE, refusal)
+
+    def test_accepts_an_image_built_from_the_revocation(self):
+        refusals, verified = floor_check.check(release(REVOCATION), self.floors, real_history())
         self.assertEqual(refusals, [])
         self.assertEqual([role for role, _, _ in verified], ["api", "web", "migrator"])
 
-    def test_an_image_before_both_floors_is_refused_by_each(self):
+    def test_an_image_before_every_floor_is_refused_by_each(self):
         refusals, _ = floor_check.check([reference("web", BEFORE)], self.floors, real_history())
-        self.assertEqual(len(refusals), 2, refusals)
+        self.assertEqual(len(refusals), 3, refusals)
         self.assertIn(CONSEQUENCE, refusals[0])
         self.assertIn(READER_CONSEQUENCE, refusals[1])
+        self.assertIn(REVOCATION_CONSEQUENCE, refusals[2])
 
 
 class Response(io.BytesIO):
@@ -388,6 +412,22 @@ class MainTests(unittest.TestCase):
 
     def test_a_post_floor_target_exits_0(self):
         code, stderr, summary_text = self.run_main(release(AFTER), self.good_env)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Migration floor", summary_text)
+
+    def test_the_real_floor_order_through_the_cli(self):
+        for commit, newest_missing, consequence in (
+            (FLOOR, READER, READER_CONSEQUENCE),
+            (READER, REVOCATION, REVOCATION_CONSEQUENCE),
+        ):
+            with self.subTest(commit=commit[:7]):
+                code, stderr, summary_text = self.run_main(release(commit), self.good_env, fake=real_history())
+                self.assertEqual(code, 1)
+                self.assertIn("::error::Deploy refused", stderr)
+                self.assertIn(newest_missing, stderr)
+                self.assertIn(consequence, stderr)
+                self.assertIn("Deploy refused by the migration floor", summary_text)
+        code, stderr, summary_text = self.run_main(release(REVOCATION), self.good_env, fake=real_history())
         self.assertEqual(code, 0, stderr)
         self.assertIn("Migration floor", summary_text)
 

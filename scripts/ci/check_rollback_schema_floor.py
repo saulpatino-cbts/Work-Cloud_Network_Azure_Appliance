@@ -45,6 +45,11 @@ image is as stranded as one facing a dropped column, so the reader commit is a
 floor row too, and no deploy path -- a rollback above all -- can reach an image
 from before it.
 
+CORE #341 (core pull request #356, core commit 44003d0) is the same kind of
+row: its migrator records an audited, durable break-glass revocation that an
+older web/migrator pair neither honours nor keeps, so no deploy path may go
+back across it.
+
 HOW ORDER IS DECIDED
 --------------------
 By ANCESTRY in the core repository, never by date. A floor is "contained" by an
@@ -157,6 +162,18 @@ MIGRATION_FLOORS = (
             "it cannot decrypt any stored cloud credential or BYO AI key written "
             "in that form: assessments and BYO chat that need one fail; roll "
             "forward to restore"
+        ),
+    ),
+    Floor(
+        commit_grouped="44003d08-3c31d563-993b5d9c-b09f466e-47361444",
+        committed_at="2026-12-27T02:30:25Z",
+        migration="audited break-glass revocation reconciler (no schema migration)",
+        origin="CORE #341 (core pull request #356)",
+        consequence=(
+            "is the first core build whose migrator records a durable, audited "
+            "revocation of the break-glass local admin, and an image built before "
+            "it misses that marker and audit: its migrator can re-seed, and its web "
+            "can accept, a revoked local-admin login; roll forward to restore"
         ),
     ),
 )
