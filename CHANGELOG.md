@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #192 must deploy a release from before #199 first (README, "BYO provider
   keyring"). Tested offline by `tests/api_identity.tftest.hcl` and new
   `image_registry` runs in both workload roots, and by
-  `scripts/ci/test_credential_keyring_wiring.py`; live RBAC propagation is not
+  `scripts/ci/test_api_identity_wiring.py`; live RBAC propagation is not
   tested.
 - **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
   runs the new `scripts/ci/check_release_drained.sh` directly before both

@@ -195,6 +195,11 @@ jobs:
         # and the re-encrypt jobs run the web image with the web environment.
         # The behaviour is exercised by each workload root's terraform test.
         run: python3 scripts/ci/test_credential_keyring_wiring.py
+      - name: Dedicated api identity wiring guard (issue #199)
+        # cna-api runs as its own identity, granted Key Vault Secrets User per
+        # secret it references and never on the vault or the cloud keyring.
+        # The behaviour is exercised by each workload root's terraform test.
+        run: python3 scripts/ci/test_api_identity_wiring.py
       - name: Secrets-on-a-command-line guard (issue #62)
         # Its own step, so a failure names this guard rather than the
         # workflow suite above. It needs the same PyYAML the step before
