@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret exists (an environment without its own would fall back to it);
   `bootstrap_preflight.sh` reports it, and the bootstrap script deletes a
   repository copy once the target environment holds its own.
+  Further review fixes: the bootstrap script deletes a repository BYO copy
+  only when both `dev` and `hub` hold their own; deleting the retired BYO
+  list needs `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` naming the deployed
+  web and api revisions plus `jobs-drained`; the `byo-api` → `saas`
+  confirmation also covers the re-encrypt jobs (`+jobs-drained`); and the
+  plan check refuses a missing or unknown `CNA_AI_MODE` on a web, api or job
+  holding keyring secrets instead of skipping it.
 - **SBOM per platform** (AWS #174 parity). `image_registry.sh verify` now requires an SPDX SBOM
   attestation, linked by `vnd.docker.reference.digest`, and a decoded SPDX document for every
   runnable platform in the index, not one anywhere in it. It differs from AWS on purpose: AWS

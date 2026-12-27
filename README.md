@@ -1230,15 +1230,24 @@ key). Do this once, with the owner's approval, before resuming service on the ne
 4. Detach: set `CNA_BYO_KEYRING_PREVIOUS_DETACHED=true` and run `210`. This drops the
    `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` variable from web and api but keeps the secret, so old
    revisions can drain.
-5. Delete: after older revisions are deactivated, clear `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`
-   and run `210`. Then unset `CNA_BYO_KEYRING_PREVIOUS_DETACHED` and
+5. Delete: deactivate older web and api revisions and wait until no re-encrypt job execution is
+   running, then set the environment variable `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` to
+   `<latest web revision name>+<latest api revision name>+jobs-drained`, clear
+   `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` and run `210`. Then unset
+   `CNA_BYO_KEYRING_PREVIOUS_DETACHED`, `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` and
    `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION`. The plan check refuses removing a secret that the
-   deployed template still references, so skipping step 4 fails closed.
+   deployed template still references, so skipping step 4 fails closed, and refuses deleting the
+   retired BYO list without a drained confirmation naming the deployed revisions, so a stale one
+   from an earlier rotation fails too.
 
 The first `byo-api` deploy of an environment, and a return to `byo-api` after its BYO secrets
 were removed, must leave `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` unset: the live-value check that
 compares it with the vault needs the current BYO secret to exist already, and Terraform refuses
-the run with this runbook's message otherwise. Set it again in the next run. Write the secrets from files on that environment
+the run with this runbook's message otherwise. Set it again in the next run. When returning to
+`byo-api`, reuse the key the BYO data was last encrypted with (or put it in
+`CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` in the next run): a create of the current BYO secret fails
+if an active secret of that name exists, but a soft-deleted one is recovered and the new value
+becomes its latest version. Write the secrets from files on that environment
 (`gh secret set CNA_BYO_KEY_ENCRYPTION_KEY --env dev < byo-key.txt`; `--env hub` for prod), never as
 arguments.
 
@@ -1256,8 +1265,11 @@ arguments.
   rows become unreadable. That switch is a human decision, and the plan check refuses it, both
   before the platform apply and on the workload plan, until the environment variable
   `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` equals the `+`-joined latest revision names of the
-  deployed web and api that reference the BYO keys (web first). Set it only after exporting or
-  re-encrypting the BYO data and accepting that those revisions fail, then unset it.
+  deployed web and api that reference the BYO keys (web first), followed by `+jobs-drained` when
+  the re-encrypt jobs reference them too (they do whenever web does). Set it only after exporting
+  or re-encrypting the BYO data, confirming no re-encrypt job execution is running, and accepting
+  that those revisions fail, then unset it. A deployed web, api or job that holds a BYO secret
+  with a missing or unknown `CNA_AI_MODE` is refused.
 - The tests prove the wiring offline only; the `--check-keyrings` step, the cutover and the
   rotation have not run against a live environment.
 
@@ -1460,7 +1472,8 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms the staged `CNA_CREDENTIAL_KEYRING_VERSION` and latest web revision name, plus the latest API revision name while a pre-#188 `byo-api` API revision is deployed, after older revisions drain (#140) |
 | Variable | `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED` | Optional, environment-scoped, `byo-api` only: removes the cloud keyring Container Apps secret entries from api, in an apply after the one that removed its environment variables and after older api revisions are deactivated (#188). Ignored in `saas` |
 | Variable | `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped, `byo-api` only: confirms the staged `CNA_BYO_KEYRING_VERSION` and the latest web and api revision names before a BYO key promotion (#188). See "BYO provider keyring" |
-| Variable | `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` | Optional, environment-scoped: the latest web and api revision names that still reference the BYO keys, confirming a `byo-api` → `saas` switch (#188). See "BYO provider keyring" |
+| Variable | `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` | Optional, environment-scoped: the latest web and api revision names that still reference the BYO keys, plus `+jobs-drained` when the re-encrypt jobs do, confirming a `byo-api` → `saas` switch (#188). See "BYO provider keyring" |
+| Variable | `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` | Optional, environment-scoped, `byo-api` only: `<latest web revision>+<latest api revision>+jobs-drained`, confirming older revisions and re-encrypt job executions are drained before the retired BYO keys are deleted (#188) |
 | Variable | `CNA_BYO_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped, `byo-api` only: drops `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` from web and api while keeping the secret, before it is deleted (#188) |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: detaches consumers while retaining the final previous-key secret. Do not set while final-key retirement is on hold |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms drainage before final-key deletion as `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`. Do not set while final-key retirement is on hold |

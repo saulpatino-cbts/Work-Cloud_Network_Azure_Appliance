@@ -3589,23 +3589,36 @@ $byoKeyPresent = @($byoKeyTargets | Where-Object {
     $byoKeyTargetSecrets[[array]::IndexOf($byoKeyTargets, $_)].ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
 })
 # A repository-scoped copy is what every environment job falls back to when its
-# environment lacks the secret, so it may be the key in use: delete it only once
-# every target environment holds its own copy of that secret, and never generate
-# a fresh key beside it. 210's byo-keyring-scope job refuses while one exists.
+# environment lacks the secret, so it may be the key in use by EITHER
+# environment, not only the one this run targets: delete it only once every
+# consuming environment (dev and hub) holds its own copy of that secret, and
+# never generate a fresh key beside it. 210's byo-keyring-scope job refuses
+# while one exists.
+$byoKeyConsumers = @("dev", "hub")
+# Listed only when a repository copy exists. An environment whose secrets
+# cannot be listed (for example, not created yet) counts as lacking the copy.
+$byoKeyConsumerSecrets = @()
+if (@("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" | Where-Object { $existingSecrets.ContainsKey($_) }).Count -gt 0) {
+    $byoKeyConsumerSecrets = @($byoKeyConsumers | ForEach-Object {
+        try { Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_ } catch { @{} }
+    })
+}
 $sharedByoKeyNames = @("CNA_BYO_KEY_ENCRYPTION_KEY", "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS")
 $sharedByoKeyBlocked = $false
 foreach ($sharedByoKeyName in $sharedByoKeyNames) {
     if (-not $existingSecrets.ContainsKey($sharedByoKeyName)) {
         continue
     }
-    $coveredByEnvironment = @($byoKeyTargetSecrets | Where-Object { $_.ContainsKey($sharedByoKeyName) }).Count -eq $byoKeyTargets.Count
-    if ($coveredByEnvironment) {
+    $uncovered = @($byoKeyConsumers | Where-Object {
+        -not $byoKeyConsumerSecrets[[array]::IndexOf($byoKeyConsumers, $_)].ContainsKey($sharedByoKeyName)
+    })
+    if ($uncovered.Count -eq 0) {
         Remove-GitHubSecretIfExists -Name $sharedByoKeyName -RepoName $Repo -ExistingSecrets $existingSecrets | Out-Null
     } else {
         $sharedByoKeyBlocked = $true
-        Write-Warn ("$sharedByoKeyName is set at repository scope and environment(s) $($byoKeyTargets -join ',') " +
-            "lack their own copy, so it may be the key in use. Copy its value to the environment by hand, then rerun " +
-            "to delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
+        Write-Warn ("$sharedByoKeyName is set at repository scope and environment(s) $($uncovered -join ',') " +
+            "lack their own copy, so it may be the key in use there. Copy its value to each of them by hand, then " +
+            "rerun to delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
     }
 }
 if ($sharedByoKeyBlocked -and $byoKeyPresent.Count -ne $byoKeyTargets.Count) {

@@ -743,8 +743,57 @@ class ByoKeyringRules(unittest.TestCase):
         self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", stale[0])
 
     def test_confirmed_byo_to_saas_switch_is_allowed(self):
-        confirmed = f" {WEB_REVISION}+{API_REVISION}\n"
+        confirmed = f" {WEB_REVISION}+{API_REVISION}+jobs-drained\n"
         self.assertEqual(guard.check(self.switch_to_saas(), "", "t", byo_saas_switch_confirmed=confirmed), [])
+        # The re-encrypt jobs hold BYO secrets too; their drainage is part of the confirmation.
+        apps_only = f"{WEB_REVISION}+{API_REVISION}"
+        self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", guard.check(
+            self.switch_to_saas(), "", "t", byo_saas_switch_confirmed=apps_only)[0])
+
+    def test_byo_switch_with_an_unknown_deployed_mode_is_refused(self):
+        for address in (guard.API, guard.CONSUMERS[2]):
+            with self.subTest(address=address):
+                p = self.switch_to_saas()
+                env = guard._find(p, address)["before"]["template"][0]["container"][0]["env"]
+                env[:] = [e for e in env if e["name"] != "CNA_AI_MODE"]
+                errors = guard.check(
+                    p, "", "t", byo_saas_switch_confirmed=f"{WEB_REVISION}+{API_REVISION}+jobs-drained")
+                self.assertTrue(errors)
+                self.assertIn("CNA_AI_MODE", errors[0])
+
+    def test_removing_a_keyring_secret_with_an_unreadable_mode_is_refused(self):
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
+                web = guard._find(p, guard.WEB)
+                env = web[side]["template"][0]["container"][0]["env"]
+                env[:] = [e for e in env if e["name"] != "CNA_AI_MODE"]
+                errors = guard.check(p, "", "t")
+                self.assertTrue(errors)
+                self.assertIn("CNA_AI_MODE", errors[0])
+
+    def detach_byo_previous(self, *, delete_secret=True):
+        p = self.byo_plan(
+            steady(self.BYO_KEY_OLD, "bcur1"),
+            secret(["delete"], self.BYO_KEY_NEW, None, "bprev1") if delete_secret
+            else steady(self.BYO_KEY_NEW, "bprev1"),
+            attached=False,
+        )
+        for address in guard.CONSUMERS:
+            after = guard._find(p, address)["after"]
+            after["secret"] = [s for s in after["secret"] if s["name"] != self.BYO_PREVIOUS_REF]
+        return p
+
+    def test_deleting_the_retired_byo_keys_requires_a_drained_confirmation(self):
+        drained = f"{WEB_REVISION}+{API_REVISION}+jobs-drained"
+        for delete_secret in (True, False):
+            with self.subTest(delete_secret=delete_secret):
+                for stale in ("", f"web--older+{API_REVISION}+jobs-drained", f"{WEB_REVISION}+{API_REVISION}"):
+                    errors = guard.check(self.detach_byo_previous(delete_secret=delete_secret), "", "t",
+                                         byo_previous_drained=stale)
+                    self.assertIn("CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED", errors[0])
+                self.assertEqual(guard.check(self.detach_byo_previous(delete_secret=delete_secret), "", "t",
+                                             byo_previous_drained=f" {drained}\n"), [])
 
     def test_unprepared_byo_to_saas_switch_is_refused_before_the_platform_apply(self):
         p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
