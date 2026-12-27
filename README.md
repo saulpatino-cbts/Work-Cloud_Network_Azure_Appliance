@@ -1149,11 +1149,17 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   execution from an earlier attempt of the same run blocks too. It polls (30 × 10 s by default)
   so a normal drain is waited for; any `az` or JSON read failure stops the run with `::error::`
   and is never skipped. A resource group with no web app and no migrator job (greenfield)
-  passes. **Once revocation is relied on, never roll back to a web/migrator pair older than the
+  passes. **The gate does not drain the live web revision.** Because the migrator runs before
+  the apply, on the first release that carries #356 the live revision is still a pre-#356 image
+  while the reconciler runs, and it stays live if the apply then fails. Rolling out #356
+  therefore needs a human-scheduled cutover that drains that revision first (AZURE #191).
+  **Once revocation is relied on, never roll back to a web/migrator pair older than the
   Core PR #356 merge**, by `210` rollback or a `220` web swap: an older migrator would re-seed the
-  revoked login and an older web image would honour it. That floor is not yet enforced; it will
-  be raised through the byte-shared `scripts/ci/check_rollback_schema_floor.py`, which comes from
-  the AWS appliance, after #356 merges. Until then, choose rollback targets by hand.
+  revoked login and an older web image would honour it. `220` accepts only web images at or
+  below `e635c3f`, which are all pre-#356, so **no `220` web swap is safe** after that point.
+  Nothing enforces this yet. The floor will be raised through the byte-shared
+  `scripts/ci/check_rollback_schema_floor.py`, which comes from the AWS appliance (AZURE #191).
+  Until then, choose `210` rollback targets by hand and use `210`, not `220`, for web images.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release

@@ -16,14 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs the new `scripts/ci/check_release_drained.sh` directly before both
   copies of `Run database migrations` (pre-apply and post-apply). It fails
   closed unless no older `cna-web` revision still has traffic or replicas and
-  no `job-migrate-*` execution is still running; every read failure stops the
-  run. Offline cases: `scripts/ci/test_check_release_drained.sh`, run by
+  no `job-migrate-*` execution is still running; every read failure, including
+  an empty or multi-document `az` answer, stops the run. It does not drain the
+  live web revision, which before the apply is still the previous release, so
+  the #356 rollout needs a human-scheduled cutover (AZURE #191). Offline cases: `scripts/ci/test_check_release_drained.sh`, run by
   `300-validate`; `scripts/ci/test_fast_web_redeploy.py` pins the gate's place.
   README → Everything else records the release boundary: once break-glass
-  revocation is relied on, no `210` rollback or `220` web swap to a web/migrator
-  pair older than the #356 merge. The floor itself is not raised here; it will
-  come through the byte-shared `scripts/ci/check_rollback_schema_floor.py` from
-  the AWS appliance.
+  revocation is relied on, no `210` rollback and no `220` web swap (all `220`
+  web images are pre-#356) to a web/migrator pair older than the #356 merge.
+  Nothing enforces it yet; the floor will come through the byte-shared
+  `scripts/ci/check_rollback_schema_floor.py` from the AWS appliance
+  (AZURE #191).
 
 ### Changed
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).

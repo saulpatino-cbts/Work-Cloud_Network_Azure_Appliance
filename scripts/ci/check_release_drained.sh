@@ -41,6 +41,13 @@ fi
 
 BLOCKERS=()
 
+# True only for exactly one JSON document that is an array. An empty or
+# whitespace-only answer from a successful `az` would otherwise reach jq as
+# no input at all, which jq accepts without evaluating a filter.
+is_one_array() {
+  jq -se 'length == 1 and (.[0] | type) == "array"' > /dev/null 2>&1 <<< "$1"
+}
+
 # One pass. Returns 0 when drained, 1 when something blocks (listed in
 # BLOCKERS), 2 when a read failed.
 check_once() {
@@ -51,7 +58,7 @@ check_once() {
     echo "::error::az containerapp list failed for ${RG}; the live cna-web revisions cannot be read (CORE #341)."
     return 2
   fi
-  if ! webs=$(jq -r --arg want "$WEB_APP_NAME" \
+  if ! is_one_array "$apps" || ! webs=$(jq -r --arg want "$WEB_APP_NAME" \
     'if type != "array" then error("not an array") else . end
      | [.[].name | select(endswith("-ca-web") or . == $want)] | unique | .[]' <<< "$apps"); then
     echo "::error::The container app list for ${RG} is not the JSON array az returns (CORE #341)."
@@ -64,6 +71,10 @@ check_once() {
       echo "::error::az containerapp show failed for ${app}; its live cna-web image cannot be read (CORE #341)."
       return 2
     fi
+    if ! is_one_array "$containers"; then
+      echo "::error::The container list of ${app} is not the JSON array az returns (CORE #341)."
+      return 2
+    fi
     if ! live=$(jq -er --arg c "$WEB_CONTAINER" \
       'map(select(.name == $c)) | if length == 1 and (.[0].image | type) == "string" and .[0].image != "" then .[0].image else error("not exactly one \($c) image") end' \
       <<< "$containers"); then
@@ -74,7 +85,7 @@ check_once() {
       echo "::error::az containerapp revision list failed for ${app}; older web revisions cannot be ruled out (CORE #341)."
       return 2
     fi
-    if ! bad=$(jq -r --arg c "$WEB_CONTAINER" --arg live "$live" '
+    if ! is_one_array "$revisions" || ! bad=$(jq -r --arg c "$WEB_CONTAINER" --arg live "$live" '
         if type != "array" then error("not an array") else . end
         | map(
             . as $r
@@ -101,7 +112,7 @@ check_once() {
     echo "::error::az containerapp job list failed for ${RG}; older migrator jobs cannot be ruled out (CORE #341)."
     return 2
   fi
-  if ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
+  if ! is_one_array "$jobs" || ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
     echo "::error::The job list for ${RG} is not the JSON array az returns (CORE #341)."
     return 2
   fi
@@ -110,7 +121,7 @@ check_once() {
       echo "::error::az containerapp job execution list failed for ${job}; it may still be running (CORE #341)."
       return 2
     fi
-    if ! running=$(jq -r '
+    if ! is_one_array "$executions" || ! running=$(jq -r '
         if type != "array" then error("not an array") else . end
         | map(select((.properties.status // "") | IN("Succeeded", "Failed", "Stopped") | not))
         | .[] | "\(.name // "<unnamed>") (status=\(.properties.status // "unknown"))"' <<< "$executions"); then

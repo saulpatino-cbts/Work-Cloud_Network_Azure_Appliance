@@ -120,6 +120,13 @@ for key in apps "revisions-$WEB" jobs executions-job-migrate-100; do
   fail "not the JSON array" "$RG" "$WEB"
 done
 
+for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
+  for answer in "" "   " "[] []"; do
+    CASE="blank or multi-document answer '$answer': $key"; reset; printf '%s\n' "$answer" > "$TMP/$key"
+    fail "not the JSON array" "$RG" "$WEB"
+  done
+done
+
 CASE="no resource group"; reset; fail "no resource group" ""
 
 echo "check_release_drained.sh: all cases passed."
