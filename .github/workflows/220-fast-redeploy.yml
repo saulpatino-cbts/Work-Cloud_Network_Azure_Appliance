@@ -56,6 +56,11 @@ env:
   # annotation role=<role>. Leave it unset until the oldest rollback-reachable
   # digest carries it -- see scripts/ci/verify_image_signature.sh.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
+  # Opt-in (AZURE #193, core #361): `true` also requires the signed cosign
+  # annotation commit=<40-hex core sha> and binds the schema floor check to
+  # that signed commit instead of the tag. Leave it unset until the oldest
+  # rollback-reachable digest carries it -- see verify_image_signature.sh.
+  REQUIRE_SIGNED_IMAGE_COMMIT: ${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}
   COSIGN_VERSION: v3.1.6
 
 permissions:
@@ -188,6 +193,9 @@ jobs:
           INPUT_WEB_IMAGE: ${{ inputs.web_image }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          # With REQUIRE_SIGNED_IMAGE_COMMIT=true each verification appends
+          # <role>=<signed 40-hex commit>; the schema floor reads it (#193).
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           if [[ -z "$DOCKERHUB_NAMESPACE" || -z "$DOCKERHUB_TOKEN" ]]; then
@@ -209,11 +217,14 @@ jobs:
       # current one). Same three steps as 210's policy
       # gates: the shared core-source guard, a core-scoped contents:read
       # token, and scripts/ci/check_rollback_schema_floor.py, which refuses
-      # (fail closed) unless the core commit each supplied image's tag names
-      # descends from every recorded floor (the tag is not signed; see the
-      # residual-risk note in 210). Runs for every redeploy, because the first step above
-      # already refuses a run that names no image. 220 takes no migrator and,
-      # from 44003d0, no web image (AZURE #194), so in practice only api is checked.
+      # (fail closed) unless each supplied image's core commit descends from
+      # every recorded floor. The guard, the token and Python are set up here,
+      # before the Azure login, because the web-image guard below needs them
+      # too; the floor check itself runs later, after "Verify the ACR copies
+      # and resolve the pull references" (AZURE #193) -- see the note there.
+      # Runs for every redeploy, because the first step above already refuses
+      # a run that names no image. 220 takes no migrator and, from 44003d0, no
+      # web image (AZURE #194), so in practice only api is checked.
       - name: Validate upstream source (schema floor)
         env:
           CORE_OWNER: ${{ vars.CORE_OWNER }}
@@ -238,20 +249,6 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
-
-      - name: Refuse an image below a schema floor
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-          INPUT_API_IMAGE: ${{ inputs.api_image }}
-          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
-        run: |
-          set -euo pipefail
-          ARGS=()
-          [ -n "$INPUT_API_IMAGE" ] && ARGS+=("$INPUT_API_IMAGE")
-          [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=("$INPUT_WEB_IMAGE")
-          python3 scripts/ci/check_rollback_schema_floor.py "${ARGS[@]}"
 
       # 220 runs no migrator (AZURE #164, CORE #314): a web image newer than
       # Core's last pre-migration commit would fail closed on every
@@ -378,6 +375,7 @@ jobs:
           API_APP: ${{ steps.names.outputs.api_app }}
           WEB_APP: ${{ steps.names.outputs.web_app }}
           RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
@@ -403,6 +401,29 @@ jobs:
           }
           resolve api "$INPUT_API_IMAGE" "$API_APP"
           resolve web "$INPUT_WEB_IMAGE" "$WEB_APP"
+
+      # Schema floor check (AZURE #127; order AZURE #193, core #361). It runs
+      # AFTER both verification steps -- the Docker Hub one above and the ACR
+      # one just before -- so with REQUIRE_SIGNED_IMAGE_COMMIT=true it reads
+      # the <role>=<signed 40-hex commit> lines they wrote to
+      # $RUNNER_TEMP/verified-commits (SIGNED_COMMITS_FILE) and judges the
+      # commit the signature covers, not the tag. With the variable unset the
+      # commit still comes from the tag (see the residual-risk note in 210).
+      # Still before any Container App is updated.
+      - name: Refuse an image below a schema floor
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          SIGNED_COMMITS_FILE: ${{ runner.temp }}/verified-commits
+        run: |
+          set -euo pipefail
+          ARGS=()
+          [ -n "$INPUT_API_IMAGE" ] && ARGS+=("$INPUT_API_IMAGE")
+          [ -n "$INPUT_WEB_IMAGE" ] && ARGS+=("$INPUT_WEB_IMAGE")
+          python3 scripts/ci/check_rollback_schema_floor.py "${ARGS[@]}"
 
       - name: Update cna-api image
         if: inputs.api_image != ''

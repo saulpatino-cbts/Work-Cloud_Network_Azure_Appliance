@@ -1344,13 +1344,15 @@ arguments.
   pair would re-seed or honour a revoked local-admin login, so `sha-9aab3d5` is no longer a
   rollback target either), so
   `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
-  mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
+  mode, and in `220` — whose core commit does not descend from every recorded floor,
   including when GitHub cannot be asked. A pass also requires GitHub's merge base to be the full
   floor commit, not just an `ahead` or `identical` status. Choose a release built at or after the floor instead. Once
   the release the catalog would roll back to is itself below a floor, a rollback with no references
   is refused; name a post-floor release explicitly with `previous_api_image` and
-  `previous_web_image`. The check trusts the commit the image *tag* names, which the signature
-  does not cover, so a hand-spliced tag@digest can defeat it.
+  `previous_web_image`. With `REQUIRE_SIGNED_IMAGE_COMMIT` unset or `false`, the check trusts the
+  commit the image *tag* names, which the signature does not cover, so a hand-spliced tag@digest
+  can defeat it. With it `true` (see [Configuration](#configuration), #193), the floor compares the
+  `commit=<40-hex>` the verified signature carries, and a tag that disagrees is refused.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform, the catalog and the
   migrator; follow with a real `210` release. `220` is **api-only** (AZURE #194, AWS #240): its
   first step refuses a `web_image`. From the CORE #341 floor (`44003d0`), no web image both
@@ -1431,6 +1433,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual upstream producer owner and core repository name; independent of the client appliance owner |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The core's signing identity, `https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` refuse any image whose signature and provenance do not verify against it (`100` checks it is set) |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |
+| Variable | `REQUIRE_SIGNED_IMAGE_COMMIT` | Optional, unset by default. `true` makes `210` and `220` also require the signed cosign annotation `commit=<40-hex core sha>` the core adds since core #363, check that it starts with the tag's short sha, and make the schema floor check judge that signed commit instead of the tag; any value other than `true`/`false` is refused. **Do not set it** until the first core `200` publish after core #363 exists and the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#193](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/193)) |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `VENDOR_ACR_REPOSITORY` | Optional. The vendor Azure Container Registry repository the core mirrors every digest into (catalog v2 `registries.acr`, core #355, AZURE #134), `<name>.azurecr.io/<repository>` or, for a registry with a domain name label, `<name>-<hash>.azurecr.io/<repository>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `IMAGE_REGISTRY_FALLBACK` | Optional, standing. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ACR_REPOSITORY` is set. Unset is off; any other value fails the run. Prefer the per-run `registry_fallback` input, which wins when it is `dockerhub` |

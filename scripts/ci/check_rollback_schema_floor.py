@@ -12,6 +12,15 @@ Environment:
                          sent only in an Authorization header.
   GITHUB_STEP_SUMMARY    (optional) appended to, so a refusal reaches the
                          operator in the run summary and not only in the log.
+  REQUIRE_SIGNED_IMAGE_COMMIT
+                         (optional) `true` takes each image's core commit from
+                         its verified signature instead of its tag; empty or
+                         `false` leaves it off; anything else is a refusal.
+                         Read exactly as verify_image_signature.sh reads it.
+  SIGNED_COMMITS_FILE    (required when the above is `true`) the file
+                         verify_image_signature.sh appended `<role>=<40-hex>`
+                         to (its VERIFIED_COMMIT_FILE) after verifying each
+                         digest with `-a commit=<sha>` in this same job.
 
 Exits 0 only when EVERY reference was positively shown to be built from a core
 commit that contains EVERY floor below. Anything else exits 1 with one
@@ -63,7 +72,9 @@ every image `<role>-sha-<7>` (the CLI `sha-<7>`) from the commit it was built
 from, and every deploy path requires that tagged, digest-pinned form. The
 release catalog does not record a core commit at all -- its `commit_sha` is the
 appliance's own -- so it cannot answer this. The tag's short commit is
-compared with the floor through the GitHub REST API:
+compared with the floor through the GitHub REST API (with
+REQUIRE_SIGNED_IMAGE_COMMIT on, the signed full commit the tag's short commit
+must prefix -- see below):
 
   GET /repos/{owner}/{repo}/compare/{floor}...{short}   -> status, merge base
 
@@ -78,14 +89,23 @@ order CANNOT BE VERIFIED -- and "cannot verify" is a refusal, not a pass.
 
 WHAT THIS DOES NOT PROVE
 ------------------------
-The tag is registry metadata, not something the core signs; the signature and
-provenance checks bind the DIGEST, not the tag. A reference whose tag names a
-post-floor commit while its digest is a pre-floor image would pass here. Every
-legitimate source of a reference (the core's manifest, the update-available
-issue, the release catalog) writes the tag the core applied, so this catches
-every honest mistake; it is not proof against a deliberately mislabelled
-reference. Binding the commit to the digest needs the core to name the commit
-in the material it signs.
+With REQUIRE_SIGNED_IMAGE_COMMIT on, the commit compared is not the tag's: since
+core #361 the core signs every digest with `-a commit=<40-hex core commit>`,
+verify_image_signature.sh verifies the digest with that annotation and records
+`<role>=<commit>`, and this script orders THAT commit -- refusing when the
+role has no recorded commit or the tag's short commit does not prefix it. A
+digest mislabelled with a later tag is then refused, and the full commit also
+removes any short-commit ambiguity. What remains trusted is the core's signing
+identity, and that the verifier and this step ran in the same job.
+
+With it off, the commit is still read from the TAG, which is registry
+metadata; the signature and provenance checks bind the DIGEST, not the tag. A
+reference whose tag names a post-floor commit while its digest is a pre-floor
+image would pass. Every legitimate source of a reference (the core's manifest,
+the update-available issue, the release catalog) writes the tag the core
+applied, so this catches every honest mistake; it is not proof against a
+deliberately mislabelled reference. Digests published before core #361 carry
+no commit annotation, so they cannot pass with the requirement on.
 
 There is deliberately no override flag and no dev/prod split, for the reason
 the rollback resolver gives: an exception is how a control comes back off by
@@ -192,6 +212,8 @@ COMPARE_STATUS = {
 }
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+#: One line scripts/ci/verify_image_signature.sh appends to VERIFIED_COMMIT_FILE.
+SIGNED_COMMIT_LINE = re.compile(r"^(cli|api|web|migrator)=([0-9a-f]{40})$")
 #: The tag the core applies: `<role>-sha-<hex>` for a role image, `sha-<hex>`
 #: for the CLI. Seven is what is published; up to forty is accepted.
 TAG = re.compile(r"^(?:(?P<role>[a-z][a-z0-9]*)-)?sha-(?P<commit>[0-9a-f]{7,40})$")
@@ -342,12 +364,70 @@ class GitHubCoreHistory:
         return relation
 
 
-def check(references, floors, history):
+def signed_commits(environ):
+    """`{role: 40-hex commit}` from the verifier, or None when not required.
+
+    REQUIRE_SIGNED_IMAGE_COMMIT is read exactly as
+    scripts/ci/verify_image_signature.sh reads it: `true` is on, empty or
+    `false` is off, and anything else is refused rather than read as off.
+    SIGNED_COMMITS_FILE holds the `<role>=<sha>` lines that script appended
+    after each successful verification.
+    """
+    setting = environ.get("REQUIRE_SIGNED_IMAGE_COMMIT", "")
+    if setting in ("", "false"):
+        return None
+    if setting != "true":
+        raise CannotVerify(
+            "REQUIRE_SIGNED_IMAGE_COMMIT is %r; it must be 'true' to require the signed "
+            "core commit, or 'false' or unset to leave it off" % setting
+        )
+    path = environ.get("SIGNED_COMMITS_FILE", "")
+    if not path:
+        raise CannotVerify("REQUIRE_SIGNED_IMAGE_COMMIT is true but SIGNED_COMMITS_FILE is not set")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, ValueError) as error:
+        raise CannotVerify(
+            "could not read the verified signed commits (%s): %s" % (type(error).__name__, error)
+        ) from None
+    signed = {}
+    for number, line in enumerate(lines, 1):
+        match = SIGNED_COMMIT_LINE.match(line)
+        if not match:
+            raise CannotVerify(
+                "line %d of the verified signed commits is not <role>=<40-hex commit>: %r" % (number, line)
+            )
+        role, commit = match.groups()
+        if signed.setdefault(role, commit) != commit:
+            raise CannotVerify(
+                "the verified signed commits name two core commits for the %s image: %s and %s"
+                % (role, signed[role], commit)
+            )
+    return signed
+
+
+def signed_commit_of(role, short, signed):
+    """The verified signed commit for `role`, which the tag's `short` must prefix."""
+    commit = signed.get(role)
+    if not isinstance(commit, str) or not FULL_SHA.match(commit):
+        raise CannotVerify(
+            "no verified signed commit for role %s: its signature was not verified with a "
+            "core commit annotation in this job" % role
+        )
+    if not commit.startswith(short):
+        raise CannotVerify("tag names %s, signature names %s" % (short, commit))
+    return commit
+
+
+def check(references, floors, history, signed=None):
     """`(refusals, verified)` for every reference against every floor.
 
     `history` answers `relation(floor, commit)` and raises
     CannotVerify when it cannot. Nothing here returns a pass by default: a
     reference reaches `verified` only after every floor said CONTAINS.
+    `signed`, when not None, is the `{role: commit}` map from signed_commits()
+    and replaces the tag's short commit with the signed full one.
     """
     refusals = list(floor_problems(floors))
     verified = []
@@ -367,6 +447,8 @@ def check(references, floors, history):
             continue
         try:
             role, full = core_commit_of(reference)
+            if signed is not None:
+                full = signed_commit_of(role, full, signed)
         except CannotVerify as reason:
             for floor in floors:
                 refusals.append(cannot_verify_message(reference, floor, reason))
@@ -447,12 +529,13 @@ def main(argv=None, environ=None, history_factory=GitHubCoreHistory, floors=MIGR
                 environ.get("CORE_REPO", ""),
                 environ.get("GH_TOKEN", ""),
             )
+            signed = signed_commits(environ)
         except CannotVerify as reason:
             refusals = [cannot_verify_message(reference, floor, reason) for reference in argv for floor in floors]
             refusals = refusals or ["cannot verify any image: %s" % reason]
             verified = []
         else:
-            refusals, verified = check(list(argv), floors, history)
+            refusals, verified = check(list(argv), floors, history, signed)
     except Exception as error:
         # A traceback must never be the only signal: anything unanticipated
         # becomes the same annotated, summarised refusal as a known failure.
