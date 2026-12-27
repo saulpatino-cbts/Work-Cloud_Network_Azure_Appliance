@@ -1217,11 +1217,12 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   `previous_web_image`. The check trusts the commit the image *tag* names, which the signature
   does not cover, so a hand-spliced tag@digest can defeat it.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform, the catalog and the
-  migrator; follow with a real `210` release. API swaps work as before. A web swap is refused
-  unless its tagged Core commit is `e635c3f` (Core main before the shared rate-limit migration,
-  Core #339) or an ancestor (`scripts/ci/check_fast_web_redeploy.py`, AZURE #164); use `210` for
-  any newer web image. Every such image predates the `44003d0` floor, so `220` can no longer
-  swap web at all; it remains for API swaps.
+  migrator; follow with a real `210` release. `220` is **api-only** (AZURE #194, AWS #240): its
+  first step refuses a `web_image`. From the CORE #341 floor (`44003d0`), no web image both
+  passes the floor and predates `e635c3f`, the last Core commit before the shared rate-limit
+  migration (Core #339) that `scripts/ci/check_fast_web_redeploy.py` requires (AZURE #164).
+  Replace web with a fresh `210`; on a live environment the web cutover is a human-scheduled
+  step (AZURE #191), because `210` does not drain the serving web revision.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
