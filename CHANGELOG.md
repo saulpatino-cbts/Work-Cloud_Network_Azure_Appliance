@@ -56,6 +56,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the CORE #341 floor (`44003d0`) no web image passes both the floor and the
   pre-migration guard, so replace web with a fresh `210` (on a live environment, after the
   human-scheduled web cutover in #191; `210` does not drain the serving web revision).
+- **The rollback schema floor runs after image verification and can read the
+  signed build commit** (#193; Core saulpatino-cbts/Work-Cloud_Network_Core#361,
+  mirror of AWS saulpatino-cbts/Work-Cloud_Network_AWS_Appliance#238). In `210`
+  (`policy-gates`) the core-source guard, the core token, "Refuse an image below
+  a schema floor" and the BYO epoch check now run after both verification steps
+  (Docker Hub and ACR); in `220` (`refresh`) the floor check moved after "Verify
+  the ACR copies and resolve the pull references". Both workflows pass the new
+  owner variable `REQUIRE_SIGNED_IMAGE_COMMIT`, give every verification step
+  `VERIFIED_COMMIT_FILE` and the floor step `SIGNED_COMMITS_FILE`
+  (`$RUNNER_TEMP/verified-commits`), so with the variable `true` the floor
+  judges the commit the signature covers (`commit=<40-hex>`, Core #363), not the
+  tag. The shared-file half (`verify_image_signature.sh`,
+  `check_rollback_schema_floor.py` and their tests) is copied byte for byte from
+  AWS #242.
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
   session gets the ACR token, `image_registry.sh` verifies the copy (digest,
