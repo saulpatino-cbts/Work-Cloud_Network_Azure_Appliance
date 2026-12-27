@@ -225,6 +225,19 @@ printf '[%s,%s]' "$(revision "$WEB--live" false 0 0 "$NEW" Deprovisioned)" "$(re
 pass "$RG" "$WEB"
 grep -qF "fully drained" "$TMP/output"
 
+CASE="all-inactive revisions with a missing, empty or duplicated cna-web image do not pass"; reset
+printf '[{"name":"%s","properties":{"active":false,"trafficWeight":0,"replicas":0,"template":{"containers":[]}}}]' "$WEB--live" > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+printf '[%s]' "$(revision "$WEB--live" false 0 0 "")" > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+printf '[{"name":"%s","properties":{"active":false,"trafficWeight":0,"replicas":0,"template":{"containers":[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]}}}]' "$WEB--live" "$NEW" "$NEW" > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+
+CASE="an empty revision list for an existing app is not fully drained"; reset
+printf '[]' > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+if grep -qF "fully drained" "$TMP/output"; then echo "FAIL: $CASE" >&2; exit 1; fi
+
 CASE="no active revision but replicas or unknown counts remain"; reset
 printf '[%s,%s]' "$(revision "$WEB--live" false 0 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
 fail "Older releases are not drained" "$RG" "$WEB"

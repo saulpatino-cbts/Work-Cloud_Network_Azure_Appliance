@@ -141,9 +141,14 @@ check_web_drained() {
     # Fully drained: every revision explicitly inactive with zero traffic and
     # zero replicas, so nothing of this app can serve or be reached by a
     # label. This is the state a drain-first cutover (AZURE #191) leaves, and
-    # it must not need an active revision that only the apply can create.
-    if jq -e 'all(.[]; .properties.active == false
-        and .properties.trafficWeight == 0 and .properties.replicas == 0)' > /dev/null 2>&1 <<< "$revisions"; then
+    # it must not need an active revision that only the apply can create. An
+    # empty list, or a revision without exactly one non-empty cna-web image,
+    # is not proof of a drain and falls through to the full checks.
+    if jq -e --arg c "$WEB_CONTAINER" 'length > 0 and all(.[];
+        .properties.active == false
+        and .properties.trafficWeight == 0 and .properties.replicas == 0
+        and ([.properties.template.containers[]? | select(.name == $c) | .image]
+             | length == 1 and (.[0] | type) == "string" and .[0] != ""))' > /dev/null 2>&1 <<< "$revisions"; then
       echo "web ${app}: fully drained (no active revision, no traffic, no replicas)."
       continue
     fi
