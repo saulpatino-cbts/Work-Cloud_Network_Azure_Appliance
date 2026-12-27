@@ -3617,8 +3617,10 @@ foreach ($sharedByoKeyName in $sharedByoKeyNames) {
     } else {
         $sharedByoKeyBlocked = $true
         Write-Warn ("$sharedByoKeyName is set at repository scope and environment(s) $($uncovered -join ',') " +
-            "lack their own copy, so it may be the key in use there. Copy its value to each of them by hand, then " +
-            "rerun to delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
+            "lack their own copy, so it may be the key in use there. Copy its value by hand only into an " +
+            "environment that ran byo-api with it (its database holds rows under that key); give any other " +
+            "environment a freshly generated key of its own, so dev and hub never share one. Then rerun to " +
+            "delete the repository copy (README, BYO provider keyring). 210 refuses byo-api until then.")
     }
 }
 if ($sharedByoKeyBlocked -and $byoKeyPresent.Count -ne $byoKeyTargets.Count) {

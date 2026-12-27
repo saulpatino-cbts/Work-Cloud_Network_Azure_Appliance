@@ -2918,6 +2918,11 @@ jobs:
       # has no rows yet, and a registry switch is the one release where web
       # rolls before readiness (README, BYO keyring runbook). The keys reach
       # the job through a 0600 manifest, never argv, as the migration does.
+      # The first byo-api rollout over rows still sealed under the cloud key
+      # cannot pass this check until the owner's quiesced migration has run,
+      # so CNA_BYO_CUTOVER_PENDING=true skips this step alone, loudly, for
+      # that cutover deploy; `--check-keyrings` above stays mandatory. Unset it
+      # once a BYO-only `--verify` passes (README, BYO keyring runbook).
       - &check-byo-readiness
         name: Check every BYO row opens with the BYO keyring alone
         if: steps.byo_gates.outputs.run == 'true' && env.CNA_MIGRATION_DONE == 'true' && env.CNA_BYO_READINESS_DONE != 'true'
@@ -2930,8 +2935,14 @@ jobs:
           IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
           BYO_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
           BYO_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
+          BYO_CUTOVER_PENDING: ${{ vars.CNA_BYO_CUTOVER_PENDING }}
         run: |
           set -euo pipefail
+          if [ "${BYO_CUTOVER_PENDING:-}" = "true" ]; then
+            echo "::warning::CNA_BYO_CUTOVER_PENDING=true: BYO readiness skipped for this cutover deploy. Run the quiesced migration and a BYO-only --verify, then unset CNA_BYO_CUTOVER_PENDING (README, BYO keyring runbook)."
+            echo "CNA_BYO_READINESS_DONE=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
           DB_URL=$(terraform output -raw database_connection_string)
           RG="${RESOURCE_GROUP_NAME}"
           CAE_ID="${CONTAINER_APP_ENVIRONMENT_ID}"

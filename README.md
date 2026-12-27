@@ -1170,9 +1170,11 @@ no workflow token can tell apart. So `210`'s first job, `byo-keyring-scope`, run
 environment, where only the shared scopes are visible, and in `byo-api` refuses before anything is
 planned if either BYO secret exists there (only its presence reaches the step).
 `bootstrap_preflight.sh --ai-mode byo-api` reports the same gap, and
-`Initialize-CnaGitHubSecrets.ps1` deletes a repository copy once the target environment holds its
-own copy of that secret. If the environment lacks it, the repository copy may be the key in use:
-the script then warns, generates nothing, and leaves it for you to copy into the environment first.
+`Initialize-CnaGitHubSecrets.ps1` deletes a repository copy once both `dev` and `hub` hold their
+own copy of that secret. Until then the repository copy may be the key in use: the script warns,
+generates nothing, and leaves the split to you. Copy the repository value only into an environment
+that ran `byo-api` with it (its database holds rows under that key); give the other environment a
+freshly generated key of its own, so `dev` and `hub` never share one; then rerun the script.
 
 **What `210` checks.** Terraform and `210`'s environment-scoped client-config check
 (`validate_client_config.sh`; `100` has no environment and does not read the BYO keys) refuse a missing,
@@ -1212,7 +1214,10 @@ key). Do this once, with the owner's approval, before resuming service on the ne
    scheduler that starts BYO work. Deactivating or scaling down the existing revisions alone is
    not a drain: `210` reapplies both templates with 100% traffic on the latest revision and
    restarts both apps, so new BYO readers and writers would start before the migration.
-3. Deploy with `210`; its `--check-keyrings` step must pass. The barrier stays up.
+3. Set the environment variable `CNA_BYO_CUTOVER_PENDING=true` (`dev`, or `hub` for prod) and
+   deploy with `210`; its `--check-keyrings` step must pass. The BYO readiness check (`--byo`)
+   would refuse rows still sealed under the cloud key, so for this deploy only it is skipped with
+   a warning; nothing else is. The barrier stays up.
 4. Run `reencrypt-credentials.mjs --migrate-byo` (dry run), then
    `reencrypt-credentials.mjs --migrate-byo --apply --quiesced`, exactly once, from a **trusted
    job**: a one-off manual Container Apps job in the environment's own Container Apps environment,
@@ -1226,7 +1231,8 @@ key). Do this once, with the owner's approval, before resuming service on the ne
    exit 1 means stale rows remain. Read the exit code with `az containerapp job execution list`
    and the logs as for the re-encryption jobs, record the execution name on the board issue, then
    delete both one-off jobs. A gated workflow step for this is a follow-up; it is not automated.
-6. Lift the maintenance barrier and resume service. Never roll back images alone after the migration: an older image reads BYO
+6. Unset `CNA_BYO_CUTOVER_PENDING`, so the next release runs the readiness check again, then lift
+   the maintenance barrier and resume service. Never roll back images alone after the migration: an older image reads BYO
    keys with the cloud key and cannot open them. Recover from the recovery point instead.
 
 **Rotating the BYO key** follows the cloud runbook's order:

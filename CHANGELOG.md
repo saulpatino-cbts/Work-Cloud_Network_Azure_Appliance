@@ -106,6 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation also covers the re-encrypt jobs (`+jobs-drained`); and the
   plan check refuses a missing or unknown `CNA_AI_MODE` on a web, api or job
   holding keyring secrets instead of skipping it.
+  `CNA_BYO_CUTOVER_PENDING=true` skips only the BYO readiness (`--byo`)
+  check, with a warning, for the one cutover deploy over rows still under the
+  cloud key; `--check-keyrings` stays mandatory. The bootstrap warning for a
+  repository-scoped BYO key now says to copy it only into the environment that
+  used it and give the other a fresh key.
 - **SBOM per platform** (AWS #174 parity). `image_registry.sh verify` now requires an SPDX SBOM
   attestation, linked by `vnd.docker.reference.digest`, and a decoded SPDX document for every
   runnable platform in the index, not one anywhere in it. It differs from AWS on purpose: AWS

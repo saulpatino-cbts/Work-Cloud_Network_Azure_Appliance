@@ -118,6 +118,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import dataclass
 
 CURRENT = "module.runtime.azurerm_key_vault_secret.credential_encryption_key"
 PREVIOUS = "module.runtime.azurerm_key_vault_secret.credential_encryption_keys_previous[0]"
@@ -294,69 +295,78 @@ def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
     return []
 
 
-def check_platform_ai_mode(
-    state: dict, target: str, label: str, *, current_key: str, detach_requested: bool = False,
-    byo_saas_switch_confirmed: str = "",
-) -> list[str]:
-    """Check committed workload state before platform egress can change."""
-    invalid = [f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"]
-    if not isinstance(state, dict) or not isinstance(state.get("format_version"), str):
-        return invalid
-    if "values" not in state:
-        # `terraform show -json` on a new backend emits only format_version.
-        return [] if set(state) <= {"format_version", "terraform_version"} else invalid
-    values = state["values"]
-    if not isinstance(values, dict) or not isinstance(values.get("root_module"), dict):
-        return invalid
-    pending = [values["root_module"]]
+def _invalid_state(label: str) -> str:
+    return f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"
+
+
+def _collect_tracked(root: dict) -> dict | None:
+    pending = [root]
     tracked = {API: [], WEB: [], CURRENT: [], ROLLOUT: [], **{job: [] for job in JOBS}}
     while pending:
         module = pending.pop()
-        if not isinstance(module, dict):
-            return invalid
-        resources = module.get("resources", [])
-        children = module.get("child_modules", [])
+        resources = module.get("resources", []) if isinstance(module, dict) else None
+        children = module.get("child_modules", []) if isinstance(module, dict) else None
         if not isinstance(resources, list) or not isinstance(children, list):
-            return invalid
+            return None
         for resource in resources:
             if not isinstance(resource, dict) or not isinstance(resource.get("address"), str):
-                return invalid
-            if resource["address"] in tracked:
-                tracked[resource["address"]].append(resource.get("values"))
+                return None
+            tracked.get(resource["address"], []).append(resource.get("values"))
         pending.extend(children)
-    apis = tracked[API]
-    if len(apis) > 1 or not all(isinstance(api, dict) for api in apis):
-        return invalid
-    for address in (WEB, *JOBS):
-        if len(tracked[address]) > 1 or not all(isinstance(item, dict) for item in tracked[address]):
-            return invalid
-    if target == "saas":
-        # Before the API-specific early returns: a partial apply can leave a
-        # BYO web without an api, and its secrets go in the same workload apply.
-        apps = {address: tracked[address][0] for address in CONSUMERS if tracked[address]}
-        if errors := _byo_saas_switch_errors(apps, label, byo_saas_switch_confirmed):
-            return errors
-    if not apis:
+    return tracked
+
+
+def _state_resources(state: object) -> dict | None:
+    """The tracked resources of committed workload state; None when it cannot be read."""
+    if not isinstance(state, dict) or not isinstance(state.get("format_version"), str):
+        return None
+    if "values" not in state:
+        # `terraform show -json` on a new backend emits only format_version.
+        return _collect_tracked({}) if set(state) <= {"format_version", "terraform_version"} else None
+    values = state["values"]
+    root = values.get("root_module") if isinstance(values, dict) else None
+    tracked = _collect_tracked(root) if isinstance(root, dict) else None
+    if tracked is None or any(
+        len(tracked[address]) > 1 or not all(isinstance(item, dict) for item in tracked[address])
+        for address in (API, WEB, *JOBS)
+    ):
+        return None
+    return tracked
+
+
+def check_platform_ai_mode(
+    state: dict, target: str, label: str, *, current_key: str, detach_requested: bool = False,
+) -> list[str]:
+    """Check committed workload state before platform egress can change."""
+    tracked = _state_resources(state)
+    if tracked is None:
+        return [_invalid_state(label)]
+    if not tracked[API]:
         return []
-    api = apis[0]
+    before_env = _template_env({"before": tracked[API][0]}, "before")
+    before_mode = _plain(before_env or {}, "CNA_AI_MODE")
+    if before_mode not in ("byo-api", "saas"):
+        return [_invalid_state(label)]
+    if before_mode != "byo-api" or target != "saas":
+        return []
+    return _api_saas_switch_errors(tracked, before_env, label, current_key, detach_requested)
+
+
+def _api_saas_switch_errors(
+    tracked: dict, before_env: dict, label: str, current_key: str, detach_requested: bool,
+) -> list[str]:
     transition = {
         "resource_changes": [{
             "address": API,
             "change": {
-                "before": api,
-                "after": {"template": [{"container": [{"env": [{"name": "CNA_AI_MODE", "value": target}]}]}]},
+                "before": tracked[API][0],
+                "after": {"template": [{"container": [{"env": [{"name": "CNA_AI_MODE", "value": "saas"}]}]}]},
             },
         }],
     }
-    before_env = _template_env(transition["resource_changes"][0]["change"], "before")
-    before_mode = _plain(before_env or {}, "CNA_AI_MODE")
-    if before_mode not in ("byo-api", "saas"):
-        return invalid
-    if before_mode != "byo-api" or target != "saas":
-        return []
     if errors := _api_mode_change_errors(transition, label):
         return errors
-    if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in (before_env or {}):
+    if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in before_env:
         return [
             f"{label}: finish the detached keyring rollout reset in a separate BYO deployment "
             f"before switching to saas. Nothing is applied. {RUNBOOK}"
@@ -368,6 +378,19 @@ def check_platform_ai_mode(
             f"Resolve key alignment before switching to saas. Nothing is applied. {RUNBOOK}"
         ]
     return []
+
+
+def check_platform_byo(state: dict, target: str, label: str, confirmed: str) -> list[str]:
+    """Rule 6 before the platform apply; run it before check_platform_ai_mode."""
+    if target != "saas":
+        return []
+    tracked = _state_resources(state)
+    if tracked is None:
+        return [_invalid_state(label)]
+    # A partial apply can leave a BYO web without an api, and its secrets go in
+    # the same workload apply.
+    apps = {address: tracked[address][0] for address in CONSUMERS if tracked[address]}
+    return _byo_saas_switch_errors(apps, label, confirmed)
 
 
 def _pinned_before(change: dict, version: str, *, cleanup: bool = False) -> bool:
@@ -419,6 +442,16 @@ def _consumer_state(
     return ROLLOUT_ENV not in env
 
 
+def _planned_secrets_match(address: str, change: dict, phase: str, keeps_previous: bool) -> bool:
+    planned = _named_blocks((change.get("after") or {}).get("secret"))
+    if planned is None:
+        return False
+    # In byo-api the API may still hold the cloud secrets (unreferenced)
+    # until api_cloud_keyring_secrets_retired; it never may once deleted.
+    api_may_hold = address == API and phase not in ("deletion", "reset") and PREVIOUS_REF_NAME in planned
+    return api_may_hold or (PREVIOUS_REF_NAME in planned) == keeps_previous
+
+
 def _check_consumers(
     plan: dict, label: str, phase: str, version: str, rollout_id: str | None = None,
 ) -> list[str]:
@@ -452,12 +485,7 @@ def _check_consumers(
                 ]
             if uses_keys and not _pinned_before(change, version, cleanup=phase == "deletion"):
                 return [f"{label}: {address} does not pin the expected prior Key Vault versions for {phase}. Nothing is applied. {RUNBOOK}"]
-        planned_secrets = _named_blocks((change.get("after") or {}).get("secret"))
-        has_previous_secret = after_uses_keys and phase not in ("deletion", "reset")
-        # In byo-api the API may still hold the cloud secrets (unreferenced)
-        # until api_cloud_keyring_secrets_retired; it never may once deleted.
-        api_may_hold = address == API and phase not in ("deletion", "reset") and (planned_secrets or {}).get(PREVIOUS_REF_NAME)
-        if planned_secrets is None or ((PREVIOUS_REF_NAME in planned_secrets) != has_previous_secret and not api_may_hold):
+        if not _planned_secrets_match(address, change, phase, after_uses_keys and phase not in ("deletion", "reset")):
             return [f"{label}: planned secrets for {address} do not match {phase}. Nothing is applied. {RUNBOOK}"]
         if not _consumer_state(
             change, "after", after_uses_keys, phase in ("promotion", "reattachment"),
@@ -473,43 +501,51 @@ def _secret_removal_errors(plan: dict, label: str) -> list[str]:
     # The re-encrypt jobs carry the web environment and the full Key Vault
     # secret list, so they hold the BYO secrets exactly as web does.
     for address in CONSUMERS:
-        change = _find(plan, address)
-        if not change or not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
-            continue
-        before_secrets = _named_blocks(change["before"].get("secret", []))
-        after_unknown = (change.get("after_unknown") or {}).get("secret") is True
-        after_secrets = None if after_unknown else _named_blocks(change["after"].get("secret", []))
-        if before_secrets is not None and not any(name in before_secrets for name in KEYRING_REF_NAMES):
-            continue
-        before_env = _template_env(change, "before")
-        after_env = _template_env(change, "after")
-        if before_secrets is None or after_secrets is None or before_env is None or after_env is None:
-            # Fail closed: without both secret lists and both templates the plan
-            # cannot show that a removed keyring secret is no longer referenced.
-            return [
-                f"{label}: the deployed or planned secrets or template of {address} are unreadable while it holds "
-                f"keyring secrets; refusing. Nothing is applied. {BYO_RUNBOOK}"
-            ]
-        before_mode = _plain(before_env, "CNA_AI_MODE")
-        after_mode = _plain(after_env, "CNA_AI_MODE")
-        if before_mode is None or after_mode is None:
-            return [
-                f"{label}: the deployed or planned CNA_AI_MODE of {address} is unreadable while it holds keyring "
-                f"secrets, so a removed secret cannot be shown unused; refusing. Nothing is applied. {BYO_RUNBOOK}"
-            ]
-        if before_mode != after_mode:
-            # A mode switch: rule 6 owns byo-api -> saas.
-            continue
-        referenced = {entry.get("secret_name") for entry in before_env.values()}
-        removed = sorted(name for name in KEYRING_REF_NAMES if name in before_secrets and name not in after_secrets and name in referenced)
-        if removed:
-            return [
-                f"{label}: this plan removes the keyring secret(s) {', '.join(removed)} from {address} while its "
-                "deployed template still references them. Remove the environment variable in one apply (detach, or "
-                "leave CNA_API_CLOUD_KEYRING_SECRETS_RETIRED unset) and the secret in a later one. "
-                f"Nothing is applied. {BYO_RUNBOOK}"
-            ]
+        if errors := _secret_removal_errors_for(address, _find(plan, address), label):
+            return errors
     return []
+
+
+def _holds_keyring_secrets(change: dict | None) -> bool:
+    if not change or not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
+        return False
+    before_secrets = _named_blocks(change["before"].get("secret", []))
+    return before_secrets is None or any(name in before_secrets for name in KEYRING_REF_NAMES)
+
+
+def _secret_removal_errors_for(address: str, change: dict | None, label: str) -> list[str]:
+    if not _holds_keyring_secrets(change):
+        return []
+    before_secrets = _named_blocks(change["before"].get("secret", []))
+    after_unknown = (change.get("after_unknown") or {}).get("secret") is True
+    after_secrets = None if after_unknown else _named_blocks(change["after"].get("secret", []))
+    before_env = _template_env(change, "before")
+    after_env = _template_env(change, "after")
+    if any(part is None for part in (before_secrets, after_secrets, before_env, after_env)):
+        # Fail closed: without both secret lists and both templates the plan
+        # cannot show that a removed keyring secret is no longer referenced.
+        return [
+            f"{label}: the deployed or planned secrets or template of {address} are unreadable while it holds "
+            f"keyring secrets; refusing. Nothing is applied. {BYO_RUNBOOK}"
+        ]
+    before_mode = _plain(before_env, "CNA_AI_MODE")
+    after_mode = _plain(after_env, "CNA_AI_MODE")
+    if before_mode is None or after_mode is None:
+        return [
+            f"{label}: the deployed or planned CNA_AI_MODE of {address} is unreadable while it holds keyring "
+            f"secrets, so a removed secret cannot be shown unused; refusing. Nothing is applied. {BYO_RUNBOOK}"
+        ]
+    if before_mode != after_mode:
+        # A mode switch: rule 6 owns byo-api -> saas.
+        return []
+    referenced = {entry.get("secret_name") for entry in before_env.values()}
+    removed = sorted(name for name in KEYRING_REF_NAMES if name in before_secrets and name not in after_secrets and name in referenced)
+    return [
+        f"{label}: this plan removes the keyring secret(s) {', '.join(removed)} from {address} while its "
+        "deployed template still references them. Remove the environment variable in one apply (detach, or "
+        "leave CNA_API_CLOUD_KEYRING_SECRETS_RETIRED unset) and the secret in a later one. "
+        f"Nothing is applied. {BYO_RUNBOOK}"
+    ] if removed else []
 
 
 def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[str]:
@@ -518,6 +554,20 @@ def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[s
     if current is None:
         return []
     previous = _find(plan, BYO_PREVIOUS)
+    errors = _byo_key_errors(current, previous, label)
+    if errors is not None:
+        return errors
+    version = _version(current, previous)
+    if version is None:
+        return [f"{label}: the staged BYO Key Vault versions are missing; cannot verify promotion. Nothing is applied. {BYO_RUNBOOK}"]
+    return _first(
+        lambda: _byo_rollout_errors(plan, label, version),
+        lambda: _byo_stage_errors(plan, label, version, staged_version),
+    )
+
+
+def _byo_key_errors(current: dict, previous: dict | None, label: str) -> list[str] | None:
+    """The BYO key errors of a promotion: [] when nothing is promoted, None when the keys allow it."""
     if _malformed(current.get("before")) or (previous is not None and _malformed(previous.get("before"))):
         return [f"{label}: the BYO keyring in Key Vault is recorded without a readable value. Nothing is applied. {BYO_RUNBOOK}"]
     before = _value(current.get("before"))
@@ -528,8 +578,10 @@ def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[s
     if _unknown(current, "value") or _malformed(current.get("after")):
         return [f"{label}: the BYO key this apply writes is unknown. Nothing is applied. {BYO_RUNBOOK}"]
     after = _value(current.get("after"))
-    if after == before:
-        return []
+    return [] if after == before else _byo_staging_errors(before, after, previous, label)
+
+
+def _byo_staging_errors(before: str, after: str | None, previous: dict | None, label: str) -> list[str] | None:
     if after not in _keys(_value((previous or {}).get("before"))):
         return [
             f"{label}: this plan promotes a BYO key that is not in the deployed CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS. "
@@ -543,9 +595,10 @@ def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[s
             f"CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS, so existing rows would become unreadable. "
             f"Nothing is applied. {BYO_RUNBOOK}"
         ]
-    version = _version(current, previous)
-    if version is None:
-        return [f"{label}: the staged BYO Key Vault versions are missing; cannot verify promotion. Nothing is applied. {BYO_RUNBOOK}"]
+    return None
+
+
+def _byo_rollout_errors(plan: dict, label: str, version: str) -> list[str]:
     for address in (WEB, API):
         change = _find(plan, address) or {}
         env = _template_env(change, "before") or {}
@@ -561,14 +614,18 @@ def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[s
                 f"(CNA_BYO_KEYRING_PREVIOUS_DETACHED unset) until the re-encryption is verified. "
                 f"Nothing is applied. {BYO_RUNBOOK}"
             ]
-    expected = _byo_stage_confirmation(plan, version)
-    if expected is None or staged_version.strip() != expected:
-        return [
-            f"{label}: BYO promotion requires CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION to match the staged BYO keyring "
-            f"and the latest web and api revision names, after verifying both apps run it and older revisions are "
-            f"drained. Nothing is applied. {BYO_RUNBOOK}"
-        ]
     return []
+
+
+def _byo_stage_errors(plan: dict, label: str, version: str, staged_version: str) -> list[str]:
+    expected = _byo_stage_confirmation(plan, version)
+    if expected is not None and staged_version.strip() == expected:
+        return []
+    return [
+        f"{label}: BYO promotion requires CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION to match the staged BYO keyring "
+        f"and the latest web and api revision names, after verifying both apps run it and older revisions are "
+        f"drained. Nothing is applied. {BYO_RUNBOOK}"
+    ]
 
 
 def _byo_attached(change: dict, side: str) -> bool:
@@ -656,33 +713,36 @@ def _byo_mode_switch_errors(plan: dict, label: str, confirmed: str) -> list[str]
         change = _find(plan, address)
         if not change or not isinstance(change.get("before"), dict):
             continue
-        before_env = _template_env(change, "before")
-        after_env = _template_env(change, "after")
-        before_secrets = _named_blocks(change["before"].get("secret", []))
-        holds_byo = before_secrets is None or any(name in before_secrets for name in BYO_REF_NAMES)
-        if before_env is None:
-            if holds_byo:
-                # _byo_saas_switch_errors refuses an unreadable deployed template.
-                apps[address] = change["before"]
-            continue
-        before_mode = _plain(before_env, "CNA_AI_MODE")
-        if before_mode not in ("byo-api", "saas"):
-            if holds_byo:
-                return [
-                    f"{label}: the deployed {address} holds BYO keyring secrets but its CNA_AI_MODE is missing or "
-                    f"unknown, so a byo-api -> saas switch cannot be ruled out; refusing. Nothing is applied. {BYO_RUNBOOK}"
-                ]
-            continue
-        if before_mode != "byo-api":
-            continue
-        if after_env is None:
-            return [
-                f"{label}: the planned template of byo-api {address} is unreadable, so a byo-api -> saas switch "
-                f"cannot be ruled out; refusing. Nothing is applied. {BYO_RUNBOOK}"
-            ]
-        if _plain(after_env, "CNA_AI_MODE") != "byo-api":
+        switching = _byo_switching(address, change, label)
+        if isinstance(switching, list):
+            return switching
+        if switching:
             apps[address] = change["before"]
     return _byo_saas_switch_errors(apps, label, confirmed) if apps else []
+
+
+def _byo_switching(address: str, change: dict, label: str) -> bool | list[str]:
+    """Whether a deployed consumer takes part in a byo-api -> saas switch, or why that cannot be ruled out."""
+    before_env = _template_env(change, "before")
+    before_secrets = _named_blocks(change["before"].get("secret", []))
+    holds_byo = before_secrets is None or any(name in before_secrets for name in BYO_REF_NAMES)
+    if before_env is None:
+        # _byo_saas_switch_errors refuses an unreadable deployed template.
+        return holds_byo
+    before_mode = _plain(before_env, "CNA_AI_MODE")
+    if before_mode != "byo-api":
+        unknown_mode = before_mode != "saas"
+        return [
+            f"{label}: the deployed {address} holds BYO keyring secrets but its CNA_AI_MODE is missing or "
+            f"unknown, so a byo-api -> saas switch cannot be ruled out; refusing. Nothing is applied. {BYO_RUNBOOK}"
+        ] if unknown_mode and holds_byo else False
+    after_env = _template_env(change, "after")
+    if after_env is None:
+        return [
+            f"{label}: the planned template of byo-api {address} is unreadable, so a byo-api -> saas switch "
+            f"cannot be ruled out; refusing. Nothing is applied. {BYO_RUNBOOK}"
+        ]
+    return _plain(after_env, "CNA_AI_MODE") != "byo-api"
 
 
 def _byo_previous_deletion_errors(plan: dict, label: str, confirmed: str) -> list[str]:
@@ -837,16 +897,37 @@ def _rule_two(label: str, version: str | None, confirmed_version: str) -> list[s
     ]
 
 
+def _first(*checks) -> list[str]:
+    """The errors of the first check that reports any, evaluated lazily in order."""
+    for run in checks:
+        if errors := run():
+            return errors
+    return []
+
+
 def check(
     plan: dict, confirmed_version: str, label: str, drained_version: str = "", staged_version: str = "",
-    byo_staged_version: str = "", byo_saas_switch_confirmed: str = "", byo_previous_drained: str = "",
 ) -> list[str]:
+    """Rules 1 to 4: the cloud keyring, and keyring secrets leaving an app or job."""
     return (
         _cloud_keyring_errors(plan, confirmed_version, label, drained_version, staged_version)
         or _secret_removal_errors(plan, label)
-        or _byo_mode_switch_errors(plan, label, byo_saas_switch_confirmed)
-        or _byo_promotion_errors(plan, label, byo_staged_version)
-        or _byo_previous_deletion_errors(plan, label, byo_previous_drained)
+    )
+
+
+@dataclass(frozen=True)
+class ByoConfirmations:
+    staged_version: str = ""
+    saas_switch_confirmed: str = ""
+    previous_drained: str = ""
+
+
+def check_byo(plan: dict, label: str, confirmations: ByoConfirmations) -> list[str]:
+    """Rules 5 to 7: the BYO keyring; run it after check."""
+    return _first(
+        lambda: _byo_mode_switch_errors(plan, label, confirmations.saas_switch_confirmed),
+        lambda: _byo_promotion_errors(plan, label, confirmations.staged_version),
+        lambda: _byo_previous_deletion_errors(plan, label, confirmations.previous_drained),
     )
 
 
@@ -855,57 +936,61 @@ def _cloud_keyring_errors(
 ) -> list[str]:
     current = _find(plan, CURRENT)
     previous = _find(plan, PREVIOUS)
-
     if current is None:
         # The workload configuration always declares the current key; a plan
         # without it is not a plan this check understands.
         return [f"{label}: the plan has no {CURRENT}; refusing rather than guessing."]
-
+    if errors := _cloud_value_errors(current, previous, label):
+        return errors
     current_before = _value(current.get("before"))
     current_after = _after_value(current)
-    current_after_unknown = _unknown(current, "value")
-
     # The previous-keys list as it is now and as the apply leaves it.
     previous_before = _keys(_value((previous or {}).get("before")))
     previous_after = _keys(_after_value(previous))
-    previous_after_unknown = _unknown(previous, "value")
+    version = _version(current, previous)
+    dropped = previous_before - previous_after - ({current_after} if current_after else set())
+    return _first(
+        lambda: _rule_one(label, current_before, current_after, previous_before, previous_after),
+        lambda: _rule_two(label, version, confirmed_version) if dropped else [],
+        lambda: _api_mode_change_errors(plan, label),
+        lambda: _retirement_rollout_errors(plan, current, previous, confirmed_version, drained_version, label),
+        lambda: _cloud_promotion_errors(plan, label, current, version, staged_version),
+    )
 
+
+def _cloud_value_errors(current: dict, previous: dict | None, label: str) -> list[str]:
+    current_after_unknown = _unknown(current, "value")
+    previous_after_unknown = _unknown(previous, "value")
     unreadable = _unreadable(current, previous, current_after_unknown, previous_after_unknown)
     if unreadable:
         return [
             f"{label}: the plan records " + " and ".join(unreadable) + " without a readable value, so it cannot be "
             f"checked for a lost key. Refusing rather than treating the key as absent. Nothing is applied. {RUNBOOK}"
         ]
-
     if current_after_unknown or previous_after_unknown:
         return [
             f"{label}: a credential key value is unknown at plan time, so the plan cannot be checked "
             f"for a lost key. Credential keys come only from GitHub secrets and are always known. {RUNBOOK}"
         ]
-
-    errors = _rule_one(label, current_before, current_after, previous_before, previous_after)
-    if errors:
-        return errors
-    version = _version(current, previous)
-    dropped = previous_before - previous_after - ({current_after} if current_after else set())
-    if dropped and (errors := _rule_two(label, version, confirmed_version)):
-        return errors
-    if errors := _api_mode_change_errors(plan, label):
-        return errors
-    if errors := _retirement_rollout_errors(plan, current, previous, confirmed_version, drained_version, label):
-        return errors
-    if current_before is not None and current_after != current_before:
-        if version is None:
-            return [f"{label}: the staged Key Vault versions are missing; cannot verify promotion. Nothing is applied. {RUNBOOK}"]
-        expected = _stage_confirmation(plan, version)
-        if expected is None or staged_version.strip() != expected:
-            return [
-                f"{label}: promotion requires CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION to match the staged "
-                "keyring and latest required app revisions, after verifying they are active and draining older revisions. "
-                f"Nothing is applied. {RUNBOOK}"
-            ]
-        return _check_consumers(plan, label, "promotion", version)
     return []
+
+
+def _cloud_promotion_errors(
+    plan: dict, label: str, current: dict, version: str | None, staged_version: str,
+) -> list[str]:
+    current_before = _value(current.get("before"))
+    if current_before is None or _after_value(current) == current_before:
+        return []
+    if version is None:
+        return [f"{label}: the staged Key Vault versions are missing; cannot verify promotion. Nothing is applied. {RUNBOOK}"]
+    expected = _stage_confirmation(plan, version)
+    if expected is None or staged_version.strip() != expected:
+        return [
+            f"{label}: promotion requires CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION to match the staged "
+            "keyring and latest required app revisions, after verifying they are active and draining older revisions. "
+            f"Nothing is applied. {RUNBOOK}"
+        ]
+    return _check_consumers(plan, label, "promotion", version)
 
 
 def main() -> int:
@@ -927,15 +1012,16 @@ def main() -> int:
     else:
         plan = json.load(sys.stdin)
 
-    errors = (
-        check_platform_ai_mode(
+    if args.platform_ai_mode:
+        errors = check_platform_byo(plan, args.platform_ai_mode, label, byo_switch) or check_platform_ai_mode(
             plan, args.platform_ai_mode, label,
             current_key=os.environ.get(CURRENT_ENV, ""),
             detach_requested=os.environ.get("TF_VAR_credential_keyring_previous_detached", "false") != "false",
-            byo_saas_switch_confirmed=byo_switch,
         )
-        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged, byo_staged, byo_switch, byo_drained)
-    )
+    else:
+        errors = check(plan, confirmed, label, drained, staged) or check_byo(
+            plan, label, ByoConfirmations(byo_staged, byo_switch, byo_drained),
+        )
     if errors:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)

@@ -510,6 +510,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("CREDENTIAL_ENCRYPTION_KEY", block)
         self.assertNotIn("credential-encryption-key", block)
 
+    def test_cutover_pending_skips_only_the_readiness_gate_loudly(self):
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  apply:", 1)[1].split("\n  verify:", 1)[0]
+        self.assertEqual(text.count("CNA_BYO_CUTOVER_PENDING }}"), 1)
+        ready = job[job.index("- &check-byo-readiness"):job.index("- name: Terraform apply (workload)")]
+        self.assertIn("BYO_CUTOVER_PENDING: ${{ vars.CNA_BYO_CUTOVER_PENDING }}", ready)
+        skip = ready.split("set -euo pipefail\n", 1)[1].split("fi\n", 1)[0]
+        self.assertIn('if [ "${BYO_CUTOVER_PENDING:-}" = "true" ]; then', skip)
+        self.assertIn('echo "::warning::CNA_BYO_CUTOVER_PENDING=true', skip)
+        self.assertIn("exit 0", skip)
+        self.assertNotIn("terraform output", skip, "the skip must run before the database is read")
+        check = job.split("- name: Check the cloud and BYO keyrings are valid and disjoint", 1)[1].split("- name:", 1)[0]
+        self.assertNotIn("CUTOVER_PENDING", check, "--check-keyrings stays mandatory during a cutover")
+
     def test_byo_keyring_scope_job_refuses_shared_copies_before_policy_gates(self):
         # Every other 210 job runs under an environment, where a missing
         # environment secret silently falls back to a repository copy. Only a

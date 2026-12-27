@@ -1167,6 +1167,7 @@ run "runtime_byo_rotation_keeps_the_outgoing_key_as_retired" {
     nextauth_secret                  = var.fixture_value
     entra_client_secret              = var.fixture_value
     api_token                        = var.fixture_value
+    byo_key_encryption_key           = var.fixture_byo_current
     byo_keyring_enabled              = true
     byo_key_encryption_keys_previous = var.fixture_byo_retired
   }
@@ -1207,6 +1208,7 @@ run "runtime_byo_refuses_dropping_an_unretained_live_key" {
     nextauth_secret                  = var.fixture_value
     entra_client_secret              = var.fixture_value
     api_token                        = var.fixture_value
+    byo_key_encryption_key           = var.fixture_byo_current
     byo_keyring_enabled              = true
     byo_key_encryption_keys_previous = var.fixture_byo_retired
   }
