@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unreadable deployed or planned secrets and templates on an app holding
   keyring secrets, and the cutover drain is a maintenance barrier outside
   the resources `210` manages.
+- **SBOM per platform** (AWS #174 parity). `image_registry.sh verify` now requires an SPDX SBOM
+  attestation, linked by `vnd.docker.reference.digest`, and a decoded SPDX document for every
+  runnable platform in the index, not one anywhere in it. It differs from AWS on purpose: AWS
+  exempts catalog-v1 rollback targets in Docker Hub mode, while Azure requires the SBOM for every
+  image. Core has built with `--sbom true` since 3c4ad7c (2026-07-23), before every schema floor,
+  so no image that passes the floor lacks one.
 - **`220` is api-only** (#194, mirror of AWS #240, owner's decision: do not widen the
   emergency path). The first step refuses a `web_image` before any registry or Azure call:
   from the CORE #341 floor (`44003d0`) no web image passes both the floor and the
