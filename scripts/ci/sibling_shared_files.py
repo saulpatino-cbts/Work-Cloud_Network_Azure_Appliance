@@ -172,7 +172,7 @@ SHARED_WITH_SIBLING = {
     # Added once AWS #193 (`fdaf52f`) and AZURE #151 (`3797127`) had both merged
     # with the same bytes: the rollback schema-floor guard and its test.
     "scripts/ci/check_rollback_schema_floor.py": (
-        "182b-8e1d-9d27-efe7-06b4-7b65-18e1-9a86-10f8-7c46-53d0-8da7-bc45-fb53-02a9-7d73",
+        "5f43-9a9e-73e4-cd65-dd33-0c0c-6c03-ae58-e052-db23-e56a-c07d-f8ee-2798-6c35-f180",
         "Rollback schema-floor guard: AWS #187/#193 and AZURE #151 hold the same bytes.",
     ),
     "scripts/ci/evaluate_deployment_evidence.py": (
@@ -188,7 +188,7 @@ SHARED_WITH_SIBLING = {
         "Its own closing line: keep byte-identical across both (AWS #159).",
     ),
     "scripts/ci/test_check_rollback_schema_floor.py": (
-        "e479-2eaf-51c3-17bc-fc9f-2bbd-eb4a-3d51-aa56-12b4-a68e-3a2d-9e23-f1d3-dd77-8332",
+        "d530-b0c4-36fb-21bc-1fad-9888-3238-56f8-060f-30b3-1229-a32e-237e-d673-a37a-a625",
         "The test of the shared rollback schema-floor guard above.",
     ),
     "scripts/ci/test_validate_documentation_model.py": (
@@ -196,7 +196,7 @@ SHARED_WITH_SIBLING = {
         "The test of the shared documentation-model guard below.",
     ),
     "scripts/ci/test_verify_image_signature.sh": (
-        "ad24-a3d4-430c-8d57-18fb-1a92-c5c8-8a20-a12e-e5ae-9615-76d1-19ce-8e70-4248-f75f",
+        "36fa-4089-5ac4-9078-cc73-1f77-8449-cd7e-45af-4da0-8888-1721-e43e-3d24-fa74-320b",
         "CHANGELOG (T-114): the verifier and its test script are byte-identical.",
     ),
     "scripts/ci/update_apply_evidence.py": (
@@ -208,7 +208,7 @@ SHARED_WITH_SIBLING = {
         "230-image-update calls it 'one shared guard'; three workflows inherit it.",
     ),
     "scripts/ci/verify_image_signature.sh": (
-        "1e60-5963-4027-afd5-9880-a5a8-c3e4-d8ba-0e87-f0c8-8d6c-4a98-6194-14ce-4c99-f04c",
+        "a6f4-f78f-5e75-3de3-e1b1-4f7c-55ba-764a-4a15-a5dc-2b5f-a707-dd47-a5fe-6811-69ce",
         "Its own header: shared across both appliances -- keep byte-identical.",
     ),
     "scripts/validate_documentation_model.py": (

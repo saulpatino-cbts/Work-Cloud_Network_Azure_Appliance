@@ -188,6 +188,11 @@ env:
   # annotation role=<role>. Leave it unset until the oldest rollback-reachable
   # digest carries it -- see scripts/ci/verify_image_signature.sh.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
+  # Opt-in (AZURE #193, core #361): `true` also requires the signed cosign
+  # annotation commit=<40-hex core sha> and binds the schema floor check to
+  # that signed commit instead of the tag. Leave it unset until the oldest
+  # rollback-reachable digest carries it -- see verify_image_signature.sh.
+  REQUIRE_SIGNED_IMAGE_COMMIT: ${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}
   COSIGN_VERSION: v3.1.6
   # Bind untrusted/dispatch-supplied inputs to env once, workflow-wide, so no
   # run: block interpolates ${{ inputs.* }} into shell text (DEVOPS-001). Steps
@@ -454,91 +459,6 @@ jobs:
           echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
           echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}" >> "$GITHUB_STEP_SUMMARY"
 
-      # Schema floor (AZURE #127, CORE #166). A deploy swaps the images and
-      # leaves the database alone, and some core migrations cannot be run
-      # backwards: 20261213000017 dropped three Account columns, so every image
-      # built before core cf4d389 fails every sign-in. Core 9aab3d5 (CORE #304)
-      # is a second floor: the v2 credential-ciphertext reader, without which an
-      # image cannot decrypt credentials the core writes after #304. Core 44003d0
-      # (CORE #341, core pull request #356) is the third: its migrator keeps a
-      # revoked break-glass login revoked, and an older web/migrator pair would
-      # re-seed or honour it. Nothing above can see
-      # that -- the catalog, the tag and the signature are all valid for an old
-      # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
-      # history whether each image's tagged commit descends from every recorded
-      # floor, and refuses (fail closed) when it cannot get an answer.
-      #
-      # It runs in EVERY deploy mode, on the EFFECTIVE_* references the step
-      # above settled: a rollback (catalog-resolved or explicit previous_*)
-      # and a release alike. A release normally carries the newest build, but
-      # its inputs are free text, and a hand-typed pre-floor reference in a
-      # release breaks sign-in exactly as a rollback to it would.
-      #
-      # Residual risk: the commit comes from the image TAG, which the
-      # signature does not cover (the limit verify_image_signature.sh documents
-      # for the role). References from 230 and the catalog carry a tag and
-      # digest that belong together; a hand-spliced tag@digest could name a
-      # post-floor commit on a pre-floor image and pass. Binding the commit to
-      # the signature (cosign --certificate-github-workflow-sha with the full
-      # sha) is a follow-up.
-      #
-      # Checked once, here, before any plan. The plan job does not repeat it:
-      # it re-resolves from the same inputs and the same committed catalog at
-      # the same github.sha (the conditions are asserted equal by
-      # test_workflow_regressions.py), so it cannot arrive at different
-      # references, and this job failing stops the run before the plan job
-      # starts. The apply jobs deploy the plan job's outputs, nothing else.
-      #
-      # The guard and the token below follow 230's pattern: validate the core
-      # variables with the one shared guard, then mint a token scoped to the
-      # core repository with contents:read and nothing more.
-      - name: Validate upstream source (schema floor)
-        working-directory: .
-        env:
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-          IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
-        # One shared guard -- scripts/ci/validate_core_source.sh -- so that no
-        # two workflows can hold patterns that drift apart (board AWS ARCH-17).
-        run: bash scripts/ci/validate_core_source.sh
-
-      # Reads the core's commit history (the compare API) and nothing else.
-      - name: Generate GitHub App token (core repository, read)
-        id: core-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
-        with:
-          client-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ vars.CORE_OWNER }}
-          repositories: ${{ vars.CORE_REPO }}
-          permission-contents: read
-
-      - name: Refuse an image below a schema floor
-        working-directory: .
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: |
-          python3 scripts/ci/check_rollback_schema_floor.py \
-            "$EFFECTIVE_API_IMAGE" \
-            "$EFFECTIVE_WEB_IMAGE" \
-            "$EFFECTIVE_MIGRATOR_IMAGE"
-
-      # AI configuration epoch floor (AZURE #175, mirror of AWS #210). In
-      # byo-api mode the data-egress acknowledgement is bound to the
-      # CNA_AI_CONFIG_EPOCH this deploy injects (#160); an api or web image
-      # older than Core #332 ignores it and keeps a stale acknowledgement.
-      # Same tag-based ancestry as the schema floor above, same residual risk.
-      - name: Require epoch-aware images in BYO mode
-        if: inputs.ai_mode == 'byo-api'
-        working-directory: .
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
-
       - name: Set up Terraform
         # The Terraform CLI version is pinned once, in the composite action.
         uses: ./.github/actions/setup-terraform
@@ -627,6 +547,10 @@ jobs:
       # serves is compared and the SPDX SBOM is required before the signature.
       - name: Verify image signatures and provenance
         if: steps.image_registry.outputs.repository == ''
+        env:
+          # With REQUIRE_SIGNED_IMAGE_COMMIT=true each verification appends
+          # <role>=<signed 40-hex commit>; the schema floor reads it (#193).
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
@@ -648,6 +572,7 @@ jobs:
         if: steps.image_registry.outputs.repository != ''
         env:
           IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
@@ -655,6 +580,97 @@ jobs:
           "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" "$IMAGE_REPOSITORY"
+
+      # Schema floor (AZURE #127, CORE #166). A deploy swaps the images and
+      # leaves the database alone, and some core migrations cannot be run
+      # backwards: 20261213000017 dropped three Account columns, so every image
+      # built before core cf4d389 fails every sign-in. Core 9aab3d5 (CORE #304)
+      # is a second floor: the v2 credential-ciphertext reader, without which an
+      # image cannot decrypt credentials the core writes after #304. Core 44003d0
+      # (CORE #341, core pull request #356) is the third: its migrator keeps a
+      # revoked break-glass login revoked, and an older web/migrator pair would
+      # re-seed or honour it. Nothing above can see
+      # that -- the catalog, the tag and the signature are all valid for an old
+      # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
+      # history whether each image's commit descends from every recorded
+      # floor, and refuses (fail closed) when it cannot get an answer.
+      #
+      # It runs in EVERY deploy mode, on the EFFECTIVE_* references the
+      # resolver steps above settled: a rollback (catalog-resolved or explicit previous_*)
+      # and a release alike. A release normally carries the newest build, but
+      # its inputs are free text, and a hand-typed pre-floor reference in a
+      # release breaks sign-in exactly as a rollback to it would.
+      #
+      # Which commit (AZURE #193, core #361): the check runs AFTER both
+      # verification steps above, on whichever registry path ran. With
+      # REQUIRE_SIGNED_IMAGE_COMMIT=true each verification proved the signed
+      # annotation commit=<40-hex> against the tag's short sha and wrote
+      # <role>=<sha> to $RUNNER_TEMP/verified-commits; the check reads that
+      # file (SIGNED_COMMITS_FILE), so the commit it judges is the one the
+      # signature covers, not the tag. With the variable unset the commit
+      # still comes from the image TAG, which the signature does not cover:
+      # a hand-spliced tag@digest could name a post-floor commit on a
+      # pre-floor image and pass.
+      #
+      # Checked once, here, before any plan. The plan job does not repeat it:
+      # it re-resolves from the same inputs and the same committed catalog at
+      # the same github.sha (the conditions are asserted equal by
+      # test_workflow_regressions.py), so it cannot arrive at different
+      # references, and this job failing stops the run before the plan job
+      # starts. The apply jobs deploy the plan job's outputs, nothing else.
+      #
+      # The guard and the token below follow 230's pattern: validate the core
+      # variables with the one shared guard, then mint a token scoped to the
+      # core repository with contents:read and nothing more.
+      - name: Validate upstream source (schema floor)
+        working-directory: .
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+        # One shared guard -- scripts/ci/validate_core_source.sh -- so that no
+        # two workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads the core's commit history (the compare API) and nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse an image below a schema floor
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          SIGNED_COMMITS_FILE: ${{ runner.temp }}/verified-commits
+        run: |
+          python3 scripts/ci/check_rollback_schema_floor.py \
+            "$EFFECTIVE_API_IMAGE" \
+            "$EFFECTIVE_WEB_IMAGE" \
+            "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      # AI configuration epoch floor (AZURE #175, mirror of AWS #210). In
+      # byo-api mode the data-egress acknowledgement is bound to the
+      # CNA_AI_CONFIG_EPOCH this deploy injects (#160); an api or web image
+      # older than Core #332 ignores it and keeps a stale acknowledgement.
+      # Tag-based ancestry like the schema floor above, with the tag's residual
+      # risk: it does not read the signed commit (AZURE #193 binds only the
+      # schema floor).
+      - name: Require epoch-aware images in BYO mode
+        if: inputs.ai_mode == 'byo-api'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
 
       - name: Resolve Terraform backend targets
         env:

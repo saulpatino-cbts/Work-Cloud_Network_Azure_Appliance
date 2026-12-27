@@ -24,6 +24,16 @@
 #                           by the tag. Any other value is refused rather than
 #                           read as off. See "Signed role" below before
 #                           setting it.
+#   REQUIRE_SIGNED_IMAGE_COMMIT (optional) parsed exactly like
+#                           REQUIRE_SIGNED_IMAGE_ROLE. When `true`, the
+#                           signature must also carry the cosign annotation
+#                           commit=<40-hex core commit> (core #361), and that
+#                           commit must begin with the short commit the tag
+#                           names. See "Signed commit" below.
+#   VERIFIED_COMMIT_FILE    (optional) a path. When it is set and the commit is
+#                           required, one line `<role>=<40-hex commit>` is
+#                           appended after a successful verification, for
+#                           check_rollback_schema_floor.py (SIGNED_COMMITS_FILE).
 #
 # Three checks, each fatal:
 #   1. cosign verify             — a keyless signature on the digest whose
@@ -146,6 +156,32 @@ case "${REQUIRE_SIGNED_IMAGE_ROLE:-}" in
     ;;
 esac
 
+# Signed commit (core #361, AWS #238 / AZURE #193).
+#
+# The tag names the core commit an image was built from, but the tag is
+# registry metadata. From core #363 on the core also signs `-a commit=<40-hex>`,
+# the commit the `*-sha-<7>` tag and the catalog `commit` name. With
+# REQUIRE_SIGNED_IMAGE_COMMIT=true the signed commit is read from the verified
+# payload, must begin with the tag's short commit, and is verified a second
+# time with `-a commit=<sha>` so that cosign itself refuses a payload that does
+# not carry exactly that pair. The verified commit is what the rollback schema
+# floor then orders, instead of the tag. Digests published before core #361
+# carry no commit annotation, so turning this on makes them undeployable,
+# rollback included.
+case "${REQUIRE_SIGNED_IMAGE_COMMIT:-}" in
+  true)     REQUIRE_COMMIT=1 ;;
+  ""|false) REQUIRE_COMMIT=0 ;;
+  *)
+    echo "::error::REQUIRE_SIGNED_IMAGE_COMMIT is '${REQUIRE_SIGNED_IMAGE_COMMIT}': expected 'true', 'false' or unset. Refusing rather than guessing whether the signed commit is required." >&2
+    exit 1
+    ;;
+esac
+TAG_COMMIT="${REF_TAG#"$EXPECTED_TAG_PREFIX"}"
+if [ "$REQUIRE_COMMIT" = 1 ] && ! [[ "$TAG_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+  echo "::error::${ROLE}: tag '${REF_TAG}' of ${REF} does not name a core commit (${EXPECTED_TAG_PREFIX}<7-40 hex>), so the signed commit cannot be checked against it." >&2
+  exit 1
+fi
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -211,6 +247,45 @@ if ! jq -e --arg d "sha256:${EXPECTED_DIGEST}" \
      'all(.[]; .critical.image["docker-manifest-digest"] == $d)' "$WORK/signatures.json" > /dev/null; then
   echo "::error::${ROLE}: the verified signature is on a different digest than ${REF}." >&2
   exit 1
+fi
+
+SIGNED_COMMIT=""
+if [ "$REQUIRE_COMMIT" = 1 ]; then
+  # Both key casings: cosign's simple-signing payload writes `optional`, and
+  # some versions have emitted `Optional`.
+  if ! SIGNED_COMMITS="$(jq -r '[.[] | (.optional // .Optional // {}) | .commit // empty] | unique | .[]' "$WORK/signatures.json")"; then
+    echo "::error::${ROLE}: cosign returned malformed signature JSON for ${REF}." >&2
+    exit 1
+  fi
+  if [ -z "$SIGNED_COMMITS" ]; then
+    echo "::error::${ROLE}: ${REF} is signed by ${IDENTITY} but its signature names no core commit: the digest was published before core #361, which first signed commit=<sha>. Deploy an image published after it." >&2
+    exit 1
+  fi
+  if [ "$(printf '%s\n' "$SIGNED_COMMITS" | wc -l)" -ne 1 ]; then
+    echo "::error::${ROLE}: the signatures on ${REF} name more than one core commit ($(printf '%s' "$SIGNED_COMMITS" | tr '\n' ' ')), so the commit it was built from is ambiguous." >&2
+    exit 1
+  fi
+  if ! [[ "$SIGNED_COMMITS" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::${ROLE}: the commit annotation on ${REF} is not a 40-character lowercase hex core commit." >&2
+    exit 1
+  fi
+  if [[ "$SIGNED_COMMITS" != "$TAG_COMMIT"* ]]; then
+    echo "::error::${ROLE}: tag names ${TAG_COMMIT} but the digest was signed as built from ${SIGNED_COMMITS}. The reference is mislabelled; get the reference from the core's manifest or the release catalog." >&2
+    exit 1
+  fi
+  SIGNED_COMMIT="$SIGNED_COMMITS"
+  # Verify the pair itself, so the refusal does not rest on how this script
+  # reads the JSON: cosign fails closed unless a payload carries exactly it.
+  echo "${ROLE}: verifying the signature carries the annotation commit=${SIGNED_COMMIT}"
+  if ! cosign_verify_with_either_timestamp "$WORK/commit-signatures.json" verify \
+    ${ROLE_ANNOTATION_ARGS[@]+"${ROLE_ANNOTATION_ARGS[@]}"} \
+    -a "commit=${SIGNED_COMMIT}" \
+    --certificate-identity "$IDENTITY" \
+    --certificate-oidc-issuer "$ISSUER" \
+    --output json "$REF"; then
+    echo "::error::${ROLE}: ${REF} did not verify with the annotation commit=${SIGNED_COMMIT}." >&2
+    exit 1
+  fi
 fi
 
 echo "${ROLE}: verifying SLSA provenance attestation"
@@ -289,3 +364,9 @@ if [ "$VERDICT" = "none" ]; then
   exit 1
 fi
 echo "${ROLE}: signature and provenance verified — identity ${IDENTITY}, builder ${VERDICT#ok }"
+if [ -n "$SIGNED_COMMIT" ]; then
+  echo "${ROLE}: signed core commit ${SIGNED_COMMIT}"
+  if [ -n "${VERIFIED_COMMIT_FILE:-}" ]; then
+    printf '%s=%s\n' "$ROLE" "$SIGNED_COMMIT" >> "$VERIFIED_COMMIT_FILE"
+  fi
+fi

@@ -7702,6 +7702,70 @@ class RollbackSchemaFloorWiringTests(unittest.TestCase):
             self.assertIn(f'ARGS+=("$INPUT_{role.upper()}_IMAGE")', check["run"])
 
 
+# ---------------------------------------------------------------------------
+# Signed build commit (AZURE #193, core #361 / #363, AWS #238). With
+# REQUIRE_SIGNED_IMAGE_COMMIT=true every verification writes the signed
+# <role>=<40-hex commit> to $RUNNER_TEMP/verified-commits and the schema floor
+# check reads it instead of trusting the tag. That only binds anything if the
+# floor runs after EVERY verification step on both registry paths, in the
+# same job, and the variable and both file paths are wired.
+# ---------------------------------------------------------------------------
+VERIFIED_COMMITS_PATH = "${{ runner.temp }}/verified-commits"
+SIGNED_COMMIT_ROUTES = {
+    "210-deploy.yml": (
+        "policy-gates",
+        ("Verify image signatures and provenance", "Verify the ACR copies, SBOMs, signatures and provenance"),
+    ),
+    "220-fast-redeploy.yml": (
+        "refresh",
+        ("Verify image signatures and provenance", "Verify the ACR copies and resolve the pull references"),
+    ),
+}
+
+
+class SignedCommitFloorWiringTests(unittest.TestCase):
+    FLOOR_STEP = "Refuse an image below a schema floor"
+
+    def test_the_commit_requirement_comes_from_the_repository_variable(self):
+        for name in SIGNED_COMMIT_ROUTES:
+            with self.subTest(workflow=name):
+                document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+                self.assertEqual(
+                    (document.get("env") or {}).get("REQUIRE_SIGNED_IMAGE_COMMIT"),
+                    "${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}",
+                )
+
+    def test_every_verification_step_records_the_signed_commit(self):
+        for name, (job, verify_steps) in SIGNED_COMMIT_ROUTES.items():
+            for step_name in verify_steps:
+                with self.subTest(workflow=name, step=step_name):
+                    step = workflow_step(name, job, step_name)
+                    self.assertIn("image_registry.sh", step["run"])
+                    self.assertEqual(step["env"]["VERIFIED_COMMIT_FILE"], VERIFIED_COMMITS_PATH)
+
+    def test_every_verifying_step_in_the_job_is_covered(self):
+        """A new verification step must not slip in without the file."""
+        for name, (job, verify_steps) in SIGNED_COMMIT_ROUTES.items():
+            with self.subTest(workflow=name):
+                steps = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+                verifying = {
+                    s.get("name") for s in steps
+                    if re.search(r'(image_registry\.sh|"\$REGISTRY")"?\s+verify\b|verify_image_signature\.sh', str(s.get("run", "")))
+                }
+                self.assertEqual(verifying, set(verify_steps))
+
+    def test_the_floor_reads_the_file_after_both_verification_steps(self):
+        for name, (job, verify_steps) in SIGNED_COMMIT_ROUTES.items():
+            with self.subTest(workflow=name):
+                names = job_step_names(name, job)
+                floor = names.index(self.FLOOR_STEP)
+                for step_name in verify_steps:
+                    self.assertLess(names.index(step_name), floor, f"{step_name} must run before the floor check")
+                step = workflow_step(name, job, self.FLOOR_STEP)
+                self.assertIn(SCHEMA_FLOOR_SCRIPT, step["run"])
+                self.assertEqual(step["env"]["SIGNED_COMMITS_FILE"], VERIFIED_COMMITS_PATH)
+
+
 
 # ---------------------------------------------------------------------------
 # Target subscription is verified, never skipped (AZURE #29, AWS #52). Every
