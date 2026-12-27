@@ -57,11 +57,15 @@ def plan(current=None, previous=None):
 
 
 def add_consumers(p, *, version, before_attached=True, after_attached=True,
-                  before_rollout=None, after_rollout=None, ai_mode="byo-api", delete_secret=False):
-    def template(address, attached, rollout):
+                  before_rollout=None, after_rollout=None, ai_mode="byo-api", delete_secret=False,
+                  legacy_api=True):
+    # CORE #346 / AZURE #188: a planned (after) API template never reads the
+    # cloud keyring. legacy_api models a deployed pre-#346 byo-api API template,
+    # which still does; legacy_api=False models one already on the BYO keyring.
+    def template(address, attached, rollout, side):
         env = [{"name": "CNA_AI_MODE", "value": ai_mode}]
         secrets = []
-        if address != guard.API or ai_mode == "byo-api":
+        if address != guard.API or (ai_mode == "byo-api" and side == "before" and legacy_api):
             env.extend([
                 {"name": guard.VERSION_ENV, "value": version},
                 {"name": guard.CURRENT_ENV, "secret_name": guard.CURRENT_REF_NAME},
@@ -80,13 +84,13 @@ def add_consumers(p, *, version, before_attached=True, after_attached=True,
         return {"template": [{"container": [{"env": env}]}], "secret": secrets}
 
     for address in guard.CONSUMERS:
-        before = template(address, before_attached, before_rollout)
+        before = template(address, before_attached, before_rollout, "before")
         if address in (guard.WEB, guard.API):
             before["latest_revision_name"] = WEB_REVISION if address == guard.WEB else API_REVISION
-        after = template(address, after_attached, after_rollout)
+        after = template(address, after_attached, after_rollout, "after")
         if delete_secret:
             after["secret"] = [s for s in after["secret"] if s["name"] != guard.PREVIOUS_REF_NAME]
-        if after_rollout == "" and (address != guard.API or ai_mode == "byo-api"):
+        if after_rollout == "" and address != guard.API:
             env = after["template"][0]["container"][0]["env"]
             mask = {"template": [{"container": [{"env": [{}] * (len(env) - 1) + [{"value": True}]}]}]}
         else:
@@ -122,7 +126,7 @@ def promotion(ai_mode="byo-api", **changes):
     return add_consumers(p, version=STAGED_VERSION, ai_mode=ai_mode, **changes)
 
 
-def retirement(action, ai_mode="byo-api", rollout_id=ROLLOUT_ID):
+def retirement(action, ai_mode="byo-api", rollout_id=ROLLOUT_ID, legacy_api=True):
     deleting = action == "delete"
     p = plan(
         steady(KEY_NEW, "cur2"),
@@ -132,7 +136,7 @@ def retirement(action, ai_mode="byo-api", rollout_id=ROLLOUT_ID):
         add_rollout(p, "no-op" if deleting else action, rollout_id), version="cur2+prev2", ai_mode=ai_mode,
         before_attached=action == "create", after_attached=False,
         before_rollout=None if action == "create" else rollout_id,
-        after_rollout="" if action == "create" else rollout_id, delete_secret=deleting,
+        after_rollout="" if action == "create" else rollout_id, delete_secret=deleting, legacy_api=legacy_api,
     )
 
 
@@ -154,7 +158,7 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
                 p = add_consumers(plan(steady(), previous), version=STAGED_VERSION, before_attached=attached)
                 api = guard._find(p, guard.API)
                 api["after"]["template"][0]["container"][0]["env"] = [{"name": "CNA_AI_MODE", "value": "saas"}]
-                api["after"]["secret"].pop()
+                api["after"]["secret"] = []
                 if still_configured:
                     self.assertIn("cannot switch to saas", guard.check(p, "", "t")[0])
                 else:
@@ -223,10 +227,37 @@ class RuleOneCurrentKeyKept(unittest.TestCase):
 
     def test_promotion_refuses_if_a_planned_consumer_loses_outgoing_key(self):
         for address in guard.CONSUMERS:
+            if address == guard.API:
+                continue
             with self.subTest(address=address):
                 p = promotion()
                 guard._find(p, address)["after"]["template"][0]["container"][0]["env"].pop()
                 self.assertIn("planned template", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
+
+    def test_planned_api_carrying_the_cloud_keyring_is_refused(self):
+        # CORE #346 / AZURE #188: the planned API reads only the BYO keyring.
+        for entry in (
+            {"name": guard.CURRENT_ENV, "secret_name": guard.CURRENT_REF_NAME},
+            {"name": guard.VERSION_ENV, "value": STAGED_VERSION},
+        ):
+            with self.subTest(entry=entry["name"]):
+                p = promotion()
+                guard._find(p, guard.API)["after"]["template"][0]["container"][0]["env"].append(entry)
+                self.assertIn("planned template", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
+        p = promotion()
+        guard._find(p, guard.API)["after"]["secret"].append({"name": guard.PREVIOUS_REF_NAME})
+        self.assertIn("planned secrets", guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF)[0])
+
+    def test_byo_keyring_api_is_not_a_cloud_keyring_consumer(self):
+        # A deployed API already on the BYO keyring is not staged, pinned or
+        # named in the stage confirmation, exactly like a saas API.
+        p = promotion(legacy_api=False)
+        self.assertEqual(guard.check(p, "", "t", staged_version=SAAS_STAGE_PROOF), [])
+        self.assertTrue(guard.check(p, "", "t", staged_version=BYO_STAGE_PROOF))
+        for action in ("create", "delete"):
+            with self.subTest(action=action):
+                p = retirement(action, legacy_api=False)
+                self.assertEqual(guard.check(p, "cur2+prev2", "t", f"cur2+prev2+{ROLLOUT_ID}"), [])
 
     def test_promotion_refuses_unknown_template_blocks(self):
         p = promotion()
@@ -409,7 +440,9 @@ class DeletionRetry(unittest.TestCase):
     @staticmethod
     def cleaned(side, *, keep_marker=True):
         env = side["template"][0]["container"][0]["env"]
-        next(e for e in env if e["name"] == guard.VERSION_ENV)["value"] = "cur2+none"
+        for entry in env:
+            if entry["name"] == guard.VERSION_ENV:
+                entry["value"] = "cur2+none"
         if not keep_marker:
             env[:] = [e for e in env if e["name"] != guard.ROLLOUT_ENV]
         side["secret"] = [s for s in side["secret"] if s["name"] != guard.PREVIOUS_REF_NAME]

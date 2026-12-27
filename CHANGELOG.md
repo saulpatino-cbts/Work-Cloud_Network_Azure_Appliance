@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Independent BYO provider keyring; api loses the cloud keyring** (#188,
+  core #346 / core PR #357, AWS counterpart AWS #59). In `byo-api` only, the
+  new optional GitHub Secrets `CNA_BYO_KEY_ENCRYPTION_KEY` and
+  `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` travel `TF_VAR_*` → Key Vault
+  (`cna-byo-key-encryption-key`, `cna-byo-key-encryption-keys-previous`) →
+  Container Apps secret references to both web and api, versioned by
+  `CNA_BYO_KEYRING_VERSION`; api no longer references
+  `CREDENTIAL_ENCRYPTION_KEY` or `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`.
+  Terraform, `100` and `validate_client_config.sh` refuse a missing,
+  non-canonical, duplicated or cloud-shared BYO key, and `210` runs the
+  release's web image as `reencrypt-credentials.mjs --check-keyrings`
+  (no network, keys only in the environment) before the migration, failing
+  closed. `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
+  only while a pre-#188 api template is deployed. `saas` plans are unchanged
+  (workload `terraform test`). The bootstrap script generates the BYO key.
+  The `--migrate-byo` cutover and `--verify` stay owner runbook steps
+  (README, "BYO provider keyring"). Residual: web and api still share one
+  identity with vault-wide Secrets User, so api's identity can still read the
+  cloud secrets.
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
   session gets the ACR token, `image_registry.sh` verifies the copy (digest,

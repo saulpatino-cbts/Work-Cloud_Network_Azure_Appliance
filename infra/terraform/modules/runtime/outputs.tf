@@ -47,6 +47,28 @@ output "credential_encryption_keys_previous_secret_version" {
   value       = one([for secret in data.azurerm_key_vault_secret.credential_encryption_keys_previous_written : basename(secret.id)])
 }
 
+# BYO keyring (AZURE #188): versioned IDs, pinned exactly like the credential
+# keyring above; null when the BYO keyring is not enabled (saas).
+output "byo_key_encryption_key_secret_id" {
+  description = "Versioned Key Vault secret ID of the current BYO provider key, or null when the BYO keyring is not enabled"
+  value       = one(data.azurerm_key_vault_secret.byo_key_encryption_key_written[*].id)
+}
+
+output "byo_key_encryption_key_secret_version" {
+  description = "Key Vault version of the current BYO provider key (an identifier, not the value), or null when not enabled"
+  value       = one([for secret in data.azurerm_key_vault_secret.byo_key_encryption_key_written : basename(secret.id)])
+}
+
+output "byo_key_encryption_keys_previous_secret_id" {
+  description = "Versioned Key Vault secret ID of the retired BYO provider keys, or null when none are configured"
+  value       = one(data.azurerm_key_vault_secret.byo_key_encryption_keys_previous_written[*].id)
+}
+
+output "byo_key_encryption_keys_previous_secret_version" {
+  description = "Key Vault version of the retired BYO provider keys (an identifier, not the value), or null when none are configured"
+  value       = one([for secret in data.azurerm_key_vault_secret.byo_key_encryption_keys_previous_written : basename(secret.id)])
+}
+
 output "local_admin_password_secret_name" {
   description = "Key Vault secret name for the break-glass local admin password hash, or null if not configured for this environment"
   value       = one(azurerm_key_vault_secret.local_admin_password[*].name)

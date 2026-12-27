@@ -19,10 +19,12 @@ Rule 1 - a current key is never dropped. When the plan changes or deletes the
   (no fingerprint recorded yet) with a GitHub secret out of sync with the vault,
   and a single deploy that empties the previous-keys list and changes the
   current key. Also require the incoming key to be staged in the deployed
-  web and (in BYO mode) API templates and the planned consumers to keep the
-  outgoing key. Require an environment-scoped confirmation of the staged
-  versions and the latest web and (in BYO mode) API revision names after
-  older, unstaged revisions have been drained.
+  web template (and in a deployed pre-CORE #346 byo-api API template, the
+  only kind of API template that still reads the cloud keyring) and the
+  planned consumers to keep the outgoing key. Require an environment-scoped
+  confirmation of the staged versions and the latest revision names of those
+  templates after older, unstaged revisions have been drained. A planned API
+  template never carries the cloud keyring (AZURE #188).
   A first deploy, where the secret is created, is allowed.
 
 Rule 2 - a retired key is only dropped or detached after re-encryption. When
@@ -193,11 +195,23 @@ def _version(current: dict, previous: dict | None) -> str | None:
     return f"{current_version}+{previous_version}" if current_version and previous_version else None
 
 
+def _api_reads_cloud_keys(change: dict) -> bool:
+    """True when the deployed (before) API template is a cloud keyring consumer.
+
+    Before CORE #346 the API read the cloud keyring in byo-api mode. Since then it
+    reads only the independent BYO keyring (AZURE #188), so it is a consumer only
+    while a template from before that change is still deployed; a planned (after)
+    API template is never one.
+    """
+    env = _template_env(change, "before") or {}
+    return _plain(env, "CNA_AI_MODE") == "byo-api" and CURRENT_ENV in env
+
+
 def _stage_confirmation(plan: dict, version: str) -> str | None:
     parts = [version]
     for address in (WEB, API):
         change = _find(plan, address) or {}
-        if address == API and _plain(_template_env(change, "before") or {}, "CNA_AI_MODE") == "saas":
+        if address == API and not _api_reads_cloud_keys(change):
             continue
         revision = (change.get("before") or {}).get("latest_revision_name")
         if not isinstance(revision, str) or not revision or "+" in revision:
@@ -344,13 +358,16 @@ def _check_consumers(
     versions = (version, f"{version.split('+', 1)[0]}+none") if phase == "deletion" else (version,)
     for address in CONSUMERS:
         change = _find(plan, address) or {}
-        uses_keys = True
+        uses_keys = after_uses_keys = True
         if address == API:
             before_mode = _plain(_template_env(change, "before") or {}, "CNA_AI_MODE")
             after_mode = _plain(_template_env(change, "after") or {}, "CNA_AI_MODE")
             if before_mode not in ("byo-api", "saas") or before_mode != after_mode:
                 return [f"{label}: the API mode is missing, unknown or changing during {phase}. Nothing is applied. {RUNBOOK}"]
-            uses_keys = before_mode == "byo-api"
+            # CORE #346: the planned API never reads the cloud keyring; a
+            # deployed pre-#346 byo-api template still must prove its keys.
+            uses_keys = _api_reads_cloud_keys(change)
+            after_uses_keys = False
         if phase != "reattachment" and not (phase == "promotion" and address not in (WEB, API)):
             before_attached = phase in ("promotion", "detachment")
             if not _consumer_state(
@@ -369,11 +386,11 @@ def _check_consumers(
             if uses_keys and not _pinned_before(change, version, cleanup=phase == "deletion"):
                 return [f"{label}: {address} does not pin the expected prior Key Vault versions for {phase}. Nothing is applied. {RUNBOOK}"]
         planned_secrets = _named_blocks((change.get("after") or {}).get("secret"))
-        has_previous_secret = uses_keys and phase not in ("deletion", "reset")
+        has_previous_secret = after_uses_keys and phase not in ("deletion", "reset")
         if planned_secrets is None or (PREVIOUS_REF_NAME in planned_secrets) != has_previous_secret:
             return [f"{label}: planned secrets for {address} do not match {phase}. Nothing is applied. {RUNBOOK}"]
         if not _consumer_state(
-            change, "after", uses_keys, phase in ("promotion", "reattachment"),
+            change, "after", after_uses_keys, phase in ("promotion", "reattachment"),
             rollout_id=rollout_id if phase in ("detached deployment", "deletion") else None,
             starting_detach=phase == "detachment",
         ):

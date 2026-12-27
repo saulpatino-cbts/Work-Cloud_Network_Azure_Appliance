@@ -261,6 +261,8 @@ jobs:
           CNA_NEXTAUTH_SECRET: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CNA_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          CNA_BYO_KEY_ENCRYPTION_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           LOCAL_ADMIN_PASSWORD: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
           GH_APP_ID: ${{ secrets.GH_APP_ID }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -1151,6 +1153,8 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
@@ -1666,6 +1670,8 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
@@ -2084,6 +2090,8 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
@@ -2218,6 +2226,42 @@ jobs:
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
+
+      # CORE #346 / AZURE #188: in byo-api the BYO provider keys are sealed
+      # under their own keyring, which must never share a key with the cloud
+      # credential keyring. Before anything touches the database or the
+      # Container Apps, the release's own web image proves the two proposed
+      # rings are valid and disjoint (`--check-keyrings` connects to no
+      # database; it runs here with no network at all). Fails closed: exit 2 is
+      # a refusal, and a web image older than CORE #357 rejects the flag, which
+      # is the release-ordering guard (the API would otherwise lose its BYO
+      # keys). Keys reach the container only as inherited environment values,
+      # never on a command line, and the tool prints fixed strings only.
+      - name: Check the cloud and BYO keyrings are valid and disjoint
+        if: inputs.ai_mode == 'byo-api'
+        env:
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
+          CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          CNA_BYO_KEY_ENCRYPTION_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
+        run: |
+          set -euo pipefail
+          WEB_PULL_IMAGE="$EFFECTIVE_WEB_IMAGE"
+          if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+            "$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh login "$IMAGE_REPOSITORY"
+            WEB_PULL_IMAGE="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh effective-ref "$EFFECTIVE_WEB_IMAGE" "$IMAGE_REPOSITORY")"
+          else
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_NAMESPACE" --password-stdin
+          fi
+          docker pull --quiet "$WEB_PULL_IMAGE" > /dev/null
+          docker run --rm --network none --read-only \
+            -e CREDENTIAL_ENCRYPTION_KEY -e CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS \
+            -e CNA_BYO_KEY_ENCRYPTION_KEY -e CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS \
+            -w /app --entrypoint node "$WEB_PULL_IMAGE" \
+            credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings
 
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator

@@ -288,6 +288,8 @@ jobs:
           TF_VAR_container_registry_password: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
           TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}

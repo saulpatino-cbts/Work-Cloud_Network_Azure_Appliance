@@ -20,6 +20,9 @@ export CNA_POSTGRES_ADMIN_PASSWORD=Pg1-synthetic-test-only CNA_ENTRA_CLIENT_SECR
 export CNA_NEXTAUTH_SECRET=synthetic-test-only-synthetic-test-only
 export CNA_CREDENTIAL_ENCRYPTION_KEY
 CNA_CREDENTIAL_ENCRYPTION_KEY="$(printf '%032d' 0 | base64 | tr -d '\r\n')"
+# CORE #346: the independent BYO keyring byo-api requires; saas ignores it.
+export CNA_BYO_KEY_ENCRYPTION_KEY
+CNA_BYO_KEY_ENCRYPTION_KEY="$(printf '%032d' 7 | base64 | tr -d '\r\n')"
 export GH_APP_ID=123 GH_APP_PRIVATE_KEY=synthetic-test-only AI_MODE=saas FOUNDRY_LOCATION=westeurope
 export FOUNDRY_CHAT_MODEL_NAME=gpt-5.1 FOUNDRY_CHAT_MODEL_VERSION=2025-11-13
 unset AZURE_FIREWALL_SKU_TIER FOUNDRY_ALLOW_CROSS_REGION FOUNDRY_CHAT_DEPLOYMENT_SKU
@@ -168,6 +171,29 @@ env AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO
 AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' GITHUB_ENV="$ENV_FILE" bash "$GUARD" deploy --export
 grep -Fxq 'TF_VAR_byo_ai_providers=["openai"]' "$ENV_FILE"
 grep -Fxq 'TF_VAR_enable_byo_api=true' "$ENV_FILE"
+# CORE #346 / AZURE #188: byo-api needs its own BYO keyring, disjoint from the
+# cloud credential keyring; saas never asks for it.
+byo=(AI_MODE=byo-api CNA_ENABLE_BYO_API=true CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]')
+byo_previous_key="$(printf '%032d' 8 | base64 | tr -d '\r\n')"
+env -u CNA_BYO_KEY_ENCRYPTION_KEY bash "$GUARD" deploy
+env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$byo_previous_key" bash "$GUARD" deploy
+expect_failure "BYO without its keyring" env -u CNA_BYO_KEY_ENCRYPTION_KEY "${byo[@]}" bash "$GUARD" deploy
+expect_failure "BYO with an empty keyring" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEY= bash "$GUARD" deploy
+expect_failure "malformed BYO key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEY=invalid bash "$GUARD" deploy
+expect_failure "BYO key with a trailing newline" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEY="$CNA_BYO_KEY_ENCRYPTION_KEY"$'\n' bash "$GUARD" deploy
+expect_failure "BYO key equals the cloud key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEY="$CNA_CREDENTIAL_ENCRYPTION_KEY" bash "$GUARD" deploy
+expect_failure "BYO key is a retired cloud key" env "${byo[@]}" CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" CNA_BYO_KEY_ENCRYPTION_KEY="$previous_key_a" bash "$GUARD" deploy
+expect_failure "BYO previous key is the cloud key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$CNA_CREDENTIAL_ENCRYPTION_KEY" bash "$GUARD" deploy
+expect_failure "BYO previous key is a retired cloud key" env "${byo[@]}" CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$previous_key_a" bash "$GUARD" deploy
+expect_failure "BYO previous keys hold the current BYO key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$CNA_BYO_KEY_ENCRYPTION_KEY" bash "$GUARD" deploy
+expect_failure "duplicate BYO previous key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$byo_previous_key,$byo_previous_key" bash "$GUARD" deploy
+expect_failure "malformed BYO previous key" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS=invalid bash "$GUARD" deploy
+expect_failure "trailing BYO previous separator" env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS="$byo_previous_key," bash "$GUARD" deploy
+message="$(env "${byo[@]}" CNA_BYO_KEY_ENCRYPTION_KEY="$CNA_CREDENTIAL_ENCRYPTION_KEY" bash "$GUARD" deploy 2>&1 || true)"
+if [[ "$message" != *"disjoint"* || "$message" == *"$CNA_CREDENTIAL_ENCRYPTION_KEY"* ]]; then
+  echo "FAIL: the BYO keyring rejection must name the rule and never echo a key" >&2
+  exit 1
+fi
 # R-021 deploy gate (AZURE #32, core #179): byo-api needs the owner's explicit flag.
 expect_failure "BYO without the R-021 flag" env AI_MODE=byo-api CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy
 expect_failure "BYO with the R-021 flag off" env AI_MODE=byo-api CNA_ENABLE_BYO_API=false CNA_AI_ENGINE_DEFAULT=openai CNA_BYO_AI_PROVIDERS='["openai"]' bash "$GUARD" deploy

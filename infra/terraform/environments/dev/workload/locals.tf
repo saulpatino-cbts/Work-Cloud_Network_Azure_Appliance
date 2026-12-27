@@ -25,7 +25,8 @@ locals {
   # ── Credential keyring (issue #140) ─────────────────────────────────────────
   # The current key and the retired, decrypt-only keys travel together: every
   # container that gets CREDENTIAL_ENCRYPTION_KEY gets
-  # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS too (web always, api in byo-api), and
+  # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS too (cna-web and its re-encryption jobs
+  # only; cna-api reads only the BYO keyring below, Core #346), and
   # the retired list only while it is non-empty, so with none configured the
   # app sees it unset. Key Vault cannot hold an empty secret, which is why
   # module.runtime creates it only then.
@@ -51,11 +52,35 @@ locals {
     { "credential-encryption-key" = module.runtime.credential_encryption_key_secret_id },
     local.credential_keys_previous_configured ? { "credential-encryption-keys-previous" = module.runtime.credential_encryption_keys_previous_secret_id } : {},
   )
-  # Container App secrets are attached per app, not just mapped to env vars: in
-  # saas mode cna-api gets no keyring env var, so it must not carry the retired
-  # keys' Key Vault reference either. The current key's reference stays on api
-  # in every mode, as it did before #140 (unused there in saas).
-  api_excluded_kv_secret_names = local.ai_saas && local.credential_keys_previous_configured ? ["credential-encryption-keys-previous"] : []
+  # Container App secrets are attached per app, not just mapped to env vars:
+  # cna-api never gets a cloud keyring env var (Core #346 removed its cloud-key
+  # fallback), so it must not carry their Key Vault references either. In saas
+  # the current key's reference stays on api, unused, exactly as before #140, so
+  # a saas plan is unchanged; in byo-api api carries neither.
+  api_excluded_kv_secret_names = local.ai_saas ? (local.credential_keys_previous_configured ? ["credential-encryption-keys-previous"] : []) : keys(local.credential_keyring_kv_secrets)
+
+  # ── Independent BYO provider keyring (CORE #346, AZURE #188) ────────────────
+  # byo-api only; every map is empty in saas, so a saas plan is unchanged.
+  # cna-web and cna-api both get it. cna-api gets ONLY this ring: since Core
+  # #346 it has no cloud-key fallback, so in byo-api it carries neither cloud
+  # keyring env var nor their Key Vault references (api_excluded_kv_secret_names
+  # above). Its user-assigned identity is shared with cna-web and holds Key Vault
+  # Secrets User on the whole vault, so this removes the references, not the
+  # identity's ability to read the cloud secrets (README, residual risk).
+  byo_keys_previous_configured = !local.ai_saas && nonsensitive(var.byo_key_encryption_keys_previous != "")
+  byo_keyring_secret_env_vars = local.ai_saas ? {} : merge(
+    { CNA_BYO_KEY_ENCRYPTION_KEY = "byo-key-encryption-key" },
+    local.byo_keys_previous_configured ? { CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = "byo-key-encryption-keys-previous" } : {},
+  )
+  # Same purpose as credential_keyring_version: a BYO keyring change is a
+  # template change, so both tiers restart onto it in the same apply.
+  byo_keyring_env_vars = local.ai_saas ? {} : {
+    CNA_BYO_KEYRING_VERSION = "${module.runtime.byo_key_encryption_key_secret_version}+${coalesce(module.runtime.byo_key_encryption_keys_previous_secret_version, "none")}"
+  }
+  byo_keyring_kv_secrets = local.ai_saas ? {} : merge(
+    { "byo-key-encryption-key" = module.runtime.byo_key_encryption_key_secret_id },
+    local.byo_keys_previous_configured ? { "byo-key-encryption-keys-previous" = module.runtime.byo_key_encryption_keys_previous_secret_id } : {},
+  )
 
   # ── AI mode ─────────────────────────────────────────────────────────────────
   ai_saas               = var.ai_mode == "saas"

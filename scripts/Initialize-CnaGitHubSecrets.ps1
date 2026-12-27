@@ -3363,6 +3363,12 @@ $secretValues["CNA_ENTRA_CLIENT_SECRET"] = $entraClientSecret
 $secretValues["CNA_POSTGRES_ADMIN_PASSWORD"] = Read-SecretValue -Name "CNA_POSTGRES_ADMIN_PASSWORD" -Description "PostgreSQL admin password" -Exists $existingSecrets.ContainsKey("CNA_POSTGRES_ADMIN_PASSWORD") -GenerateBytes 18 -Required
 $secretValues["CNA_NEXTAUTH_SECRET"] = Read-SecretValue -Name "CNA_NEXTAUTH_SECRET" -Description "Auth.js signing secret" -Exists $existingSecrets.ContainsKey("CNA_NEXTAUTH_SECRET") -GenerateBytes 32 -Required
 $secretValues["CNA_CREDENTIAL_ENCRYPTION_KEY"] = Read-SecretValue -Name "CNA_CREDENTIAL_ENCRYPTION_KEY" -Description "base64 32-byte AES key for stored cloud credentials" -Exists $existingSecrets.ContainsKey("CNA_CREDENTIAL_ENCRYPTION_KEY") -GenerateBytes 32 -Required
+# CORE #346 / AZURE #188: the independent BYO provider keyring. Generated
+# separately from the cloud key above (so the two are disjoint) and harmless in
+# saas, which never reads it; byo-api deploys refuse to run without it. Its
+# optional retired list, CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS, is set by hand
+# only during a BYO rotation (README, BYO keyring).
+$secretValues["CNA_BYO_KEY_ENCRYPTION_KEY"] = Read-SecretValue -Name "CNA_BYO_KEY_ENCRYPTION_KEY" -Description "base64 32-byte AES key for stored BYO AI provider keys" -Exists $existingSecrets.ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY") -GenerateBytes 32
 
 # Break-glass local admin: unlike the other generated secrets above, GitHub
 # never stores the plaintext password — only its PBKDF2 hash. The plaintext

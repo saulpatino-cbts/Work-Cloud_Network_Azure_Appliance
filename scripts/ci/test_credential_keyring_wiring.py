@@ -121,29 +121,50 @@ class WorkloadRootTests(unittest.TestCase):
                     "the staged previous-key detachment switch must exist in both roots",
                 )
 
-    def test_web_gets_keyring_always_and_api_unless_saas(self):
+    def test_web_gets_both_keyrings_and_api_only_the_byo_ring(self):
+        # CORE #346 / AZURE #188: cna-api has no cloud-key fallback, so it never
+        # maps the cloud keyring; web maps the cloud ring always and both tiers
+        # map the independent BYO ring (empty in saas).
         for root in workload_roots():
             with self.subTest(root=str(root)):
                 compute = squash(module_block(root_code(root), "compute"))
                 self.assertRegex(
                     compute,
-                    r"web_secret_env_vars = merge\([^)]*local\.credential_keyring_secret_env_vars,",
-                    "web must always receive the credential keyring",
-                )
-                self.assertRegex(
-                    compute,
-                    r"api_secret_env_vars = merge\([^)]*local\.ai_saas \? \{\} : "
-                    r"local\.credential_keyring_secret_env_vars,",
-                    "api must receive the keyring in every mode except saas",
+                    r"web_secret_env_vars = merge\([^)]*local\.credential_keyring_secret_env_vars, "
+                    r"local\.byo_keyring_secret_env_vars,",
+                    "web must always receive the credential keyring, and the BYO ring beside it",
                 )
                 self.assertRegex(
                     compute,
                     r"web_env_vars = merge\([^)]*local\.credential_keyring_env_vars,",
                 )
+                self.assertRegex(compute, r"web_env_vars = merge\([^)]*local\.byo_keyring_env_vars,")
                 self.assertRegex(
                     compute,
-                    r"api_env_vars = merge\([^)]*local\.ai_saas \? \{\} : local\.credential_keyring_env_vars,",
+                    r"api_secret_env_vars = merge\([^)]*local\.byo_keyring_secret_env_vars, \)",
+                    "api must receive the BYO keyring",
                 )
+                self.assertRegex(compute, r"api_env_vars = merge\([^)]*local\.byo_keyring_env_vars, \)")
+                for name in ("api_secret_env_vars", "api_env_vars"):
+                    argument = compute.split(name + " = merge(", 1)[1].split(")", 1)[0]
+                    self.assertNotIn(
+                        "credential_keyring", argument, "api must never map the cloud keyring"
+                    )
+
+    def test_byo_ring_is_byo_api_only(self):
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                text = squash(root_code(root))
+                self.assertIn("byo_keyring_secret_env_vars = local.ai_saas ? {} : merge(", text)
+                self.assertIn("byo_keyring_env_vars = local.ai_saas ? {} : {", text)
+                self.assertIn("byo_keyring_kv_secrets = local.ai_saas ? {} : merge(", text)
+                self.assertIn(
+                    'byo_keys_previous_configured = !local.ai_saas && '
+                    'nonsensitive(var.byo_key_encryption_keys_previous != "")',
+                    text,
+                )
+                runtime = squash(module_block(root_code(root), "runtime"))
+                self.assertIn("byo_keyring_enabled = !local.ai_saas", runtime)
 
     def test_no_container_maps_half_a_keyring(self):
         for root in workload_roots():
@@ -198,9 +219,10 @@ class WorkloadRootTests(unittest.TestCase):
             with self.subTest(root=str(root)):
                 text = squash(root_code(root))
                 self.assertIn(
-                    'api_excluded_kv_secret_names = local.ai_saas && local.credential_keys_previous_configured '
-                    '? ["credential-encryption-keys-previous"] : []',
+                    "api_excluded_kv_secret_names = local.ai_saas ? (local.credential_keys_previous_configured "
+                    '? ["credential-encryption-keys-previous"] : []) : keys(local.credential_keyring_kv_secrets)',
                     text,
+                    "saas keeps its pre-#346 api references; byo-api api references no cloud-key secret",
                 )
                 compute = squash(module_block(root_code(root), "compute"))
                 self.assertIn(
@@ -416,6 +438,28 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(any(line.startswith("if:") for line in block))
         self.assertEqual(sum(check in line for line in lines), 2)
 
+    def test_byo_check_keyrings_step_is_gated_offline_and_argv_free(self):
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  apply:", 1)[1]
+        name = "- name: Check the cloud and BYO keyrings are valid and disjoint"
+        self.assertEqual(text.count(name), 1)
+        refusal = 'run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"'
+        migrate = "- name: Resolve migrator image from deployment manifest"
+        self.assertLess(job.index(refusal), job.index(name))
+        self.assertLess(job.index(name), job.index(migrate))
+        block = job.split(name, 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: inputs.ai_mode == 'byo-api'", block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn("--network none", block)
+        self.assertIn("credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings", block)
+        for var in (
+            "CREDENTIAL_ENCRYPTION_KEY",
+            "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS",
+            "CNA_BYO_KEY_ENCRYPTION_KEY",
+            "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS",
+        ):
+            self.assertIn(f"-e {var} ", block, f"{var} must be inherited by name, never given a value on argv")
+            self.assertNotRegex(block, r"-e " + var + r"=")
     def test_mode_preflight_precedes_platform_apply(self):
         text = read(WORKFLOWS / "210-deploy.yml")
         job = text.split("\n  apply_platform:", 1)[1].split("\n  apply:", 1)[0]
@@ -437,7 +481,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_retired_keys_only_ever_appear_as_env_values(self):
         allowed = re.compile(
-            r"^\s*(TF_VAR_credential_encryption_keys_previous|%s): "
+            # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: the 210 `--check-keyrings` step (AZURE #188).
+            r"^\s*(TF_VAR_credential_encryption_keys_previous|CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS|%s): "
             r"\$\{\{ secrets\.%s \}\}\s*$" % (PREVIOUS_GITHUB_NAME, PREVIOUS_GITHUB_NAME)
         )
         for path in self.workflows():

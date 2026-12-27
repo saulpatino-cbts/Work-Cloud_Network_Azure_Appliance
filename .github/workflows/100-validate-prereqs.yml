@@ -52,6 +52,7 @@ jobs:
           V_GH_APP_PRIVATE_KEY:          ${{ secrets.GH_APP_PRIVATE_KEY }}
           # Optional secrets — mapped so the empty-string check can see them.
           V_FRONTDOOR_CERT_PFX_PASSWORD: ${{ secrets.FRONTDOOR_CERTIFICATE_PFX_PASSWORD }}
+          V_CNA_BYO_KEY_ENCRYPTION_KEY: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
         run: |
           echo "## Secret Check" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -93,6 +94,14 @@ jobs:
                 CNA_POSTGRES_ADMIN_PASSWORD|CNA_NEXTAUTH_SECRET|CNA_CREDENTIAL_ENCRYPTION_KEY)
                   problem="$(runtime_secret_problem "$name" "V_$name")"
                   ;;
+                CNA_BYO_KEY_ENCRYPTION_KEY)
+                  # CORE #346: same shape as the workload variable; disjoint from the cloud key.
+                  if [[ ! "$value" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; then
+                    problem="must be canonical standard Base64 of exactly 32 bytes (openssl rand -base64 32)"
+                  elif [[ "$value" == "$V_CNA_CREDENTIAL_ENCRYPTION_KEY" ]]; then
+                    problem="must not equal CNA_CREDENTIAL_ENCRYPTION_KEY; the BYO and cloud keyrings must be disjoint"
+                  fi
+                  ;;
               esac
               if [[ -n "$problem" ]]; then
                 echo "| \`$name\` | $scope | ❌ Invalid: $problem |" >> "$GITHUB_STEP_SUMMARY"
@@ -118,6 +127,7 @@ jobs:
 
           # Optional — required only for specific workflows
           check_secret "FRONTDOOR_CERTIFICATE_PFX_PASSWORD" "$V_FRONTDOOR_CERT_PFX_PASSWORD" "workflow 210 verify (customer TLS)"
+          check_secret "CNA_BYO_KEY_ENCRYPTION_KEY" "$V_CNA_BYO_KEY_ENCRYPTION_KEY" "workflow 210 with ai_mode byo-api (CORE #346)"
 
           if [[ "$FAILED" -eq 1 ]]; then
             echo ""

@@ -215,6 +215,34 @@ if [[ "$MODE" == deploy ]]; then
       ' > /dev/null || fail "CNA_BYO_AI_PROVIDERS must be a nonempty JSON array of approved anthropic/openai providers."
       printf '%s' "$CNA_BYO_AI_PROVIDERS" | jq -e --arg engine "${CNA_AI_ENGINE_DEFAULT:-}" 'index($engine) != null' > /dev/null ||
         fail "CNA_AI_ENGINE_DEFAULT must name one of the approved BYO providers."
+      # CORE #346 / AZURE #188: BYO provider keys are sealed under their own
+      # keyring, delivered to web and api; it shares no key with the cloud
+      # credential keyring. Same rules as the byo_key_encryption_key* variables
+      # in both workload roots. Nothing here prints a value.
+      byo_key_regex='^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
+      [[ -n "${CNA_BYO_KEY_ENCRYPTION_KEY:-}" ]] ||
+        fail "ai_mode byo-api requires the GitHub environment secret CNA_BYO_KEY_ENCRYPTION_KEY (openssl rand -base64 32), independent of CNA_CREDENTIAL_ENCRYPTION_KEY (CORE #346)."
+      [[ "$CNA_BYO_KEY_ENCRYPTION_KEY" =~ $byo_key_regex ]] ||
+        fail "CNA_BYO_KEY_ENCRYPTION_KEY must be canonical standard Base64 of exactly 32 bytes, with no trailing newline."
+      declare -A cloud_ring=(["$CNA_CREDENTIAL_ENCRYPTION_KEY"]=1)
+      if [[ -n "${CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS:-}" ]]; then
+        for previous_key in "${previous_keys[@]}"; do cloud_ring[$previous_key]=1; done
+      fi
+      [[ -z "${cloud_ring[$CNA_BYO_KEY_ENCRYPTION_KEY]:-}" ]] ||
+        fail "CNA_BYO_KEY_ENCRYPTION_KEY must not be a key of the cloud credential keyring; the two keyrings must be disjoint."
+      if [[ -n "${CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS:-}" ]]; then
+        [[ "$CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" != *[[:space:]]* && "$CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" != *, ]] ||
+          fail "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS must not contain spaces, line breaks or an empty entry."
+        IFS=, read -r -a byo_previous_keys <<< "$CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"
+        declare -A seen_byo_previous=()
+        for previous_key in "${byo_previous_keys[@]}"; do
+          [[ "$previous_key" =~ $byo_key_regex ]] || fail "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS must be comma-separated canonical base64 keys that each decode to 32 bytes, with no spaces or empty entries."
+          [[ -z "${seen_byo_previous[$previous_key]:-}" ]] || fail "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS lists the same key more than once."
+          [[ "$previous_key" != "$CNA_BYO_KEY_ENCRYPTION_KEY" ]] || fail "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS contains the current CNA_BYO_KEY_ENCRYPTION_KEY; it must hold only retired keys."
+          [[ -z "${cloud_ring[$previous_key]:-}" ]] || fail "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS shares a key with the cloud credential keyring; the two keyrings must be disjoint."
+          seen_byo_previous[$previous_key]=1
+        done
+      fi
       ;;
     *) fail "AI_MODE must be saas or byo-api." ;;
   esac
