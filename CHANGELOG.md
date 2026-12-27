@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **BYO AI images must enforce the configuration epoch** (#175, mirror of AWS
+  PR #210's `--ai-epoch`). In `byo-api` mode, `210` (before any plan) and `220`
+  (when either live Container App reports `CNA_AI_MODE=byo-api`) refuse an api
+  or web image whose tagged Core commit does not descend from Core PR #332
+  (`d7f7688`), which binds the data-egress acknowledgement to
+  `CNA_AI_CONFIG_EPOCH`. New Azure-local `scripts/ci/check_ai_epoch_floor.py`
+  reuses the shared schema-floor history reader and fails closed; `220` also
+  refuses when it cannot read exactly one valid `CNA_AI_MODE`. `saas` deploys
+  are unchanged.
 - **Digest-only registry catalog v2** (#134, core #355, mirror of AWS
   PR #227 / AWS #174, first part). With the new optional variable
   `VENDOR_ACR_REPOSITORY` set, `210` and `220` pull each role from the vendor

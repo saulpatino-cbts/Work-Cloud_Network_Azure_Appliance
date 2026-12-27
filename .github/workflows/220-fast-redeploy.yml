@@ -270,6 +270,55 @@ jobs:
           echo "web_app=${PREFIX}-ca-web"       >> "$GITHUB_OUTPUT"
           echo "resource_group=${WORKLOAD_RG}"  >> "$GITHUB_OUTPUT"
 
+      # AI configuration epoch floor (AZURE #175, mirror of AWS #210). 220
+      # takes no ai_mode, so it reads CNA_AI_MODE from each live Container
+      # App it is about to change. When either runs byo-api, every supplied
+      # image must be at or after Core #332, which enforces the
+      # CNA_AI_CONFIG_EPOCH 210 injects (#160). An unreadable or ambiguous
+      # mode fails closed rather than skipping the check.
+      - name: Require epoch-aware images when the live AI mode is byo-api
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          API_APP: ${{ steps.names.outputs.api_app }}
+          WEB_APP: ${{ steps.names.outputs.web_app }}
+          RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
+        run: |
+          set -euo pipefail
+          live_mode() {
+            az containerapp show --name "$2" --resource-group "$RESOURCE_GROUP" \
+              --query properties.template.containers --output json \
+              | jq -er --arg name "cna-$1" '
+                  map(select(.name == $name))
+                  | if length == 1 then .[0] else error("expected one container") end
+                  | [.env[]? | select(.name == "CNA_AI_MODE")]
+                  | if length == 1 and (.[0].value == "saas" or .[0].value == "byo-api")
+                    then .[0].value else error("missing or ambiguous CNA_AI_MODE") end'
+          }
+          BYO=false
+          IMAGES=()
+          for role in api web; do
+            case "$role" in
+              api) image="$INPUT_API_IMAGE"; app="$API_APP" ;;
+              web) image="$INPUT_WEB_IMAGE"; app="$WEB_APP" ;;
+            esac
+            [ -n "$image" ] || continue
+            IMAGES+=("$image")
+            if ! mode=$(live_mode "$role" "$app"); then
+              echo "::error::Could not read one CNA_AI_MODE from the live cna-$role Container App; refusing the redeploy. Use 210 · Deploy."
+              exit 1
+            fi
+            if [ "$mode" = "byo-api" ]; then BYO=true; fi
+          done
+          if [ "$BYO" = true ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ci/check_ai_epoch_floor.py" "${IMAGES[@]}"
+          else
+            echo "Live AI mode is saas; the AI configuration epoch floor does not apply."
+          fi
+
       # ACR mode (AZURE #134): compare each copy's digest with the pinned one,
       # require its SPDX SBOM, and verify signer, provenance and role
       # annotation on the ACR reference (signatures are registry-scoped).
