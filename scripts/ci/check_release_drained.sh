@@ -98,7 +98,7 @@ check_once() {
     fi
     if [[ -z "$live" ]]; then
       serving=$(jq -r 'map(select((.properties.trafficWeight | type) != "number" or .properties.trafficWeight > 0) | (.name // "<unnamed>")) | join(", ")' <<< "$revisions")
-      BLOCKERS+=("web ${app}: no single live ${WEB_CONTAINER} image; revisions with traffic: ${serving:-none}, latest ready: ${ready:-none}")
+      BLOCKERS+=("web ${app}: no single live ${WEB_CONTAINER} image; revisions with traffic: ${serving:-none}, latest ready: ${ready:-none}. Do not deactivate these: route all traffic to the intended release first")
       continue
     fi
     if ! bad=$(jq -r --arg c "$WEB_CONTAINER" --arg live "$live" '
@@ -174,5 +174,5 @@ done
 for blocker in "${BLOCKERS[@]}"; do
   echo "::error::${blocker}."
 done
-echo "::error::Older releases are not drained in ${RG}; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Deactivate the listed revisions (none of them is an active revision of the serving image) or stop the listed executions, then rerun."
+echo "::error::Older releases are not drained in ${RG}; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; then deactivate only revisions named as not drained, which are confirmed superseded and never an active revision of the live image, or stop the listed executions, and rerun."
 exit 1

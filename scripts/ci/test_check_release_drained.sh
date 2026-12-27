@@ -85,10 +85,29 @@ CASE="older revision still has traffic"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 50 1 "$NEW")" "$(revision "$WEB--old" true 50 0 "$OLD")" > "$TMP/revisions-$WEB"
 fail "$WEB--old" "$RG" "$WEB"
 grep -qF "no single live cna-web image" "$TMP/output"
+grep -qF "Do not deactivate these" "$TMP/output"
 
 CASE="inactive revision of the live image still has replicas"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--prev" false 0 1 "$NEW")" > "$TMP/revisions-$WEB"
 fail "$WEB--prev" "$RG" "$WEB"
+
+CASE="unreported traffic weight blocks"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false null 0 "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
+CASE="explicit web app name without the -ca-web suffix"; reset
+printf '[{"name":"custom-web"}]' > "$TMP/apps"
+show "$WEB--new" "$NEW"; mv "$TMP/show-$WEB" "$TMP/show-custom-web"
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" true 0 0 "$OLD")" > "$TMP/revisions-custom-web"
+fail "web custom-web: revision $WEB--old" "$RG" custom-web
+
+CASE="serving revision without a cna-web container"; reset
+printf '[{"name":"%s","properties":{"active":true,"trafficWeight":100,"replicas":1,"template":{"containers":[{"name":"other","image":"%s"}]}}}]' "$WEB--new" "$NEW" > "$TMP/revisions-$WEB"
+fail "no single live cna-web image" "$RG" "$WEB"
+
+CASE="serving revision with an empty cna-web image"; reset
+printf '[%s]' "$(revision "$WEB--new" true 100 1 "")" > "$TMP/revisions-$WEB"
+fail "no single live cna-web image" "$RG" "$WEB"
 
 CASE="unreported replica count blocks"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 null "$OLD")" > "$TMP/revisions-$WEB"
@@ -102,6 +121,12 @@ printf '[%s,%s]' '$(revision "$WEB--new" true 100 1 "$NEW")' '$(revision "$WEB--
 SLEEP
 pass "$RG" "$WEB"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+
+for status in Succeeded Failed Stopped; do
+  CASE="migrator execution in terminal status '${status}'"; reset
+  printf '[%s]' "$(execution job-migrate-90-a "$status")" > "$TMP/executions-job-migrate-100"
+  pass "$RG" "$WEB"
+done
 
 for status in Running Processing Unknown ""; do
   CASE="migrator execution in status '${status}'"; reset
@@ -137,10 +162,14 @@ CASE="serving revision with two cna-web containers"; reset
 printf '[{"name":"%s","properties":{"active":true,"trafficWeight":100,"replicas":1,"template":{"containers":[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]}}}]' "$WEB--new" "$NEW" "$OLD" > "$TMP/revisions-$WEB"
 fail "no single live cna-web image" "$RG" "$WEB"
 
+calls=1
 for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
   CASE="az read failure: $key"; reset; : > "$TMP/fail-$key"
   fail "failed" "$RG" "$WEB"
-  [[ "$(grep -c "" "$TMP/calls")" -le 5 ]]
+  if [[ "$(grep -c "" "$TMP/calls")" != "$calls" ]]; then
+    echo "A read failure must stop the gate at once, after exactly $calls az call(s): $CASE" >&2; exit 1
+  fi
+  calls=$((calls + 1))
 done
 
 for key in apps "revisions-$WEB" jobs executions-job-migrate-100; do
