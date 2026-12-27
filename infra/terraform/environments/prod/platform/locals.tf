@@ -25,7 +25,18 @@ locals {
     [local.byo_ai_learn_fqdn],
   )) : []
 
-  firewall_application_rule_fqdns = local.firewall_application_rule_base_fqdns
+  # Catalog v2 (AZURE #134): the Container Apps pull from the vendor ACR
+  # through this firewall (0.0.0.0/0 is routed to it), so its login server and
+  # the dedicated data endpoints the owner names are opened while the workload
+  # pulls from ACR. Nothing is added in Docker Hub mode, so the rule is then
+  # byte-identical to what it was.
+  image_registry_login_server = var.image_repository == "" ? "" : split("/", var.image_repository)[0]
+  image_registry_fqdns = var.image_repository == "" ? [] : concat(
+    [local.image_registry_login_server],
+    [for endpoint in split(",", var.image_registry_data_endpoints) : trimspace(endpoint) if trimspace(endpoint) != ""],
+  )
+
+  firewall_application_rule_fqdns = distinct(concat(local.firewall_application_rule_base_fqdns, local.image_registry_fqdns))
 
   firewall_application_rule_base_fqdns = [
     "index.docker.io",

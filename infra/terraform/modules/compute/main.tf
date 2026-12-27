@@ -39,10 +39,10 @@ resource "azurerm_container_app" "api" {
   }
 
   registry {
-    server               = var.container_registry_server
-    username             = local.use_registry_credentials ? var.container_registry_username : null
-    password_secret_name = local.use_registry_credentials ? "container-registry-password" : null
-    identity             = local.use_registry_credentials ? null : "system"
+    server               = local.registry_server
+    username             = local.pull_with_registry_credentials ? var.container_registry_username : null
+    password_secret_name = local.pull_with_registry_credentials ? "container-registry-password" : null
+    identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity
   }
 
   dynamic "secret" {
@@ -78,7 +78,7 @@ resource "azurerm_container_app" "api" {
 
     container {
       name   = "cna-api"
-      image  = var.api_image
+      image  = local.pull_api_image
       cpu    = 0.5
       memory = "1Gi"
 
@@ -149,10 +149,10 @@ resource "azurerm_container_app" "web" {
   }
 
   registry {
-    server               = var.container_registry_server
-    username             = local.use_registry_credentials ? var.container_registry_username : null
-    password_secret_name = local.use_registry_credentials ? "container-registry-password" : null
-    identity             = local.use_registry_credentials ? null : "system"
+    server               = local.registry_server
+    username             = local.pull_with_registry_credentials ? var.container_registry_username : null
+    password_secret_name = local.pull_with_registry_credentials ? "container-registry-password" : null
+    identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity
   }
 
   dynamic "secret" {
@@ -186,7 +186,7 @@ resource "azurerm_container_app" "web" {
 
     container {
       name   = "cna-web"
-      image  = var.web_image
+      image  = local.pull_web_image
       cpu    = 0.5
       memory = "1Gi"
 
@@ -301,10 +301,10 @@ resource "azurerm_container_app_job" "credential_reencrypt" {
   }
 
   registry {
-    server               = var.container_registry_server
-    username             = local.use_registry_credentials ? var.container_registry_username : null
-    password_secret_name = local.use_registry_credentials ? "container-registry-password" : null
-    identity             = local.use_registry_credentials ? null : "system"
+    server               = local.registry_server
+    username             = local.pull_with_registry_credentials ? var.container_registry_username : null
+    password_secret_name = local.pull_with_registry_credentials ? "container-registry-password" : null
+    identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity
   }
 
   dynamic "secret" {
@@ -335,7 +335,7 @@ resource "azurerm_container_app_job" "credential_reencrypt" {
   template {
     container {
       name    = "cna-credential-reencrypt"
-      image   = var.web_image
+      image   = local.pull_web_image
       cpu     = 0.5
       memory  = "1Gi"
       command = var.credential_reencrypt_command

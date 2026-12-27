@@ -61,11 +61,36 @@ resource "azurerm_role_assignment" "managed_identity_key_vault_secrets_user" {
   principal_id         = azurerm_user_assigned_identity.this.principal_id
 }
 
+# AZURE #134, catalog v2: the Container Apps pull the vendor ACR copy as this
+# identity. The registry lives in the vendor's subscription, which this root
+# cannot reference, so by default the grant is an owner action (README, "Image
+# registry (catalog v2)"). Supplying image_registry_scope_id -- the registry's
+# resource ID, or a narrower scope the deploy identity may assign on -- makes
+# Terraform create it instead. Nothing is granted with it empty.
+resource "azurerm_role_assignment" "managed_identity_acr_pull" {
+  count                = var.image_registry_scope_id == "" ? 0 : 1
+  scope                = var.image_registry_scope_id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_user_assigned_identity.this.principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 resource "time_sleep" "wait_for_rbac_propagation" {
   depends_on = [
     azurerm_role_assignment.terraform_key_vault_officer,
     azurerm_role_assignment.managed_identity_key_vault_secrets_user,
+    azurerm_role_assignment.managed_identity_acr_pull,
   ]
+
+  # depends_on orders a create; it never re-runs one. On an environment that
+  # already exists this sleep is in state, so an AcrPull grant added later
+  # (AZURE #134) would otherwise reach the Container Apps without the
+  # propagation wait. A trigger change replaces the sleep, which waits again
+  # after the new assignment. null with no scope leaves existing Docker Hub
+  # environments without a plan change.
+  triggers = var.image_registry_scope_id == "" ? null : {
+    acr_pull_scope = var.image_registry_scope_id
+  }
 
   create_duration = "60s"
 }

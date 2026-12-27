@@ -28,6 +28,22 @@ locals {
   # If credentials are omitted, the registry block falls back to managed identity for ACR.
   use_registry_credentials = nonsensitive(var.container_registry_username != "" && var.container_registry_password != "")
 
+  # AZURE #134, catalog v2: the image variables keep the canonical docker.io
+  # reference the core publishes; when the vendor ACR repository is configured
+  # the apps and jobs pull the same tag and digest from it (the digest is the
+  # image's identity in both registries, and 210 compared it before this plan).
+  # A reference that is not canonical fails the plan here rather than being
+  # pulled from somewhere else. With an ACR set the pull authenticates as the
+  # shared user-assigned identity (it is attached before the app exists, so
+  # AcrPull can be granted ahead of the first pull); the Docker Hub token stays
+  # a Container App secret only for the web tier's image-update check.
+  _canonical_image_tail          = "^docker\\.io/[a-z0-9][a-z0-9_-]*/cna(:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64})$"
+  pull_api_image                 = var.image_repository == "" ? var.api_image : "${var.image_repository}${regex(local._canonical_image_tail, var.api_image)[0]}"
+  pull_web_image                 = var.image_repository == "" ? var.web_image : "${var.image_repository}${regex(local._canonical_image_tail, var.web_image)[0]}"
+  registry_server                = var.image_repository == "" ? var.container_registry_server : split("/", var.image_repository)[0]
+  pull_with_registry_credentials = var.image_repository == "" && local.use_registry_credentials
+  registry_pull_identity         = var.image_repository == "" ? "system" : var.key_vault_reference_identity_id
+
   api_plain_env_vars = [
     for name, value in var.api_env_vars : {
       name  = name

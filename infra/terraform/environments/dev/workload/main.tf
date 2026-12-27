@@ -78,6 +78,10 @@ module "identity" {
   key_vault_soft_delete_retention_days = 90
   key_vault_purge_protection_enabled   = true
   key_vault_name_suffix                = "2"
+
+  # AcrPull on the vendor ACR for the identity the Container Apps pull as;
+  # "" leaves the grant to the owner (AZURE #134).
+  image_registry_scope_id = var.image_registry_scope_id
 }
 
 module "compute" {
@@ -87,6 +91,9 @@ module "compute" {
   name_prefix         = local.name_prefix
   api_image           = var.api_image
   web_image           = var.web_image
+  # Canonical docker.io references above; the module pulls the same tag and
+  # digest from this ACR repository when it is set (AZURE #134).
+  image_repository = var.image_repository
   # Internal virtual IP: the environment has no internet-facing endpoint, so the only
   # route to cna-web is the Front Door Private Link origin, behind the WAF. Microsoft
   # permits only public network access "Disabled" on an Internal virtual IP and does not

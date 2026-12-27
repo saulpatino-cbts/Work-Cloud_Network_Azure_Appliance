@@ -113,6 +113,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
 
+      # Registry catalog v2 (core CORE #355, AZURE #134): the same choice 210
+      # makes -- the vendor ACR repository when VENDOR_ACR_REPOSITORY is set,
+      # Docker Hub when it is unset or IMAGE_REGISTRY_FALLBACK is `dockerhub`.
+      # The inputs stay the canonical docker.io references; in ACR mode the
+      # copy is verified after the Azure login below, and the step before the
+      # swap refuses to change the registry a live Container App pulls from
+      # (its registry block and the managed identity's AcrPull are 210's job).
+      - name: Resolve the image registry (catalog v2)
+        id: image_registry
+        env:
+          VENDOR_ACR_REPOSITORY: ${{ vars.VENDOR_ACR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+        run: |
+          set -euo pipefail
+          REPOSITORY="$(scripts/ci/image_registry.sh resolve-repository)"
+          echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
+
       - name: Validate client target before cloud login
         env:
           ENVIRONMENT: ${{ inputs.environment }}
@@ -142,6 +159,7 @@ jobs:
           cosign-release: ${{ env.COSIGN_VERSION }}
 
       - name: Verify image signatures and provenance
+        if: steps.image_registry.outputs.repository == ''
         env:
           INPUT_API_IMAGE: ${{ inputs.api_image }}
           INPUT_WEB_IMAGE: ${{ inputs.web_image }}
@@ -252,10 +270,50 @@ jobs:
           echo "web_app=${PREFIX}-ca-web"       >> "$GITHUB_OUTPUT"
           echo "resource_group=${WORKLOAD_RG}"  >> "$GITHUB_OUTPUT"
 
+      # ACR mode (AZURE #134): compare each copy's digest with the pinned one,
+      # require its SPDX SBOM, and verify signer, provenance and role
+      # annotation on the ACR reference (signatures are registry-scoped).
+      # Then refuse a swap that would move a live Container App to another
+      # registry, and hand the update steps the reference to pull.
+      - name: Verify the ACR copies and resolve the pull references
+        id: pull_refs
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          API_APP: ${{ steps.names.outputs.api_app }}
+          WEB_APP: ${{ steps.names.outputs.web_app }}
+          RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
+        run: |
+          set -euo pipefail
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          if [ -n "$IMAGE_REPOSITORY" ]; then
+            "$REGISTRY" login "$IMAGE_REPOSITORY"
+            EXPECTED_PREFIX="${IMAGE_REPOSITORY}:"
+          else
+            EXPECTED_PREFIX="docker.io/"
+          fi
+          resolve() {
+            local role="$1" canonical="$2" app="$3" live pull
+            [ -n "$canonical" ] || return 0
+            live=$(az containerapp show --name "$app" --resource-group "$RESOURCE_GROUP" \
+              --query properties.template.containers --output json \
+              | jq -er --arg name "cna-$role" 'map(select(.name == $name)) | if length == 1 then .[0].image else error("expected one container") end')
+            if [[ "$live" != "$EXPECTED_PREFIX"* ]]; then
+              echo "::error::The live cna-$role Container App pulls '${live}', not from ${IMAGE_REPOSITORY:-docker.io}. Switching registries changes the registry credentials and the managed identity's AcrPull; use 210 · Deploy."
+              return 1
+            fi
+            [ -z "$IMAGE_REPOSITORY" ] || "$REGISTRY" verify "$role" "$canonical" "$IMAGE_REPOSITORY"
+            pull=$("$REGISTRY" effective-ref "$canonical" "$IMAGE_REPOSITORY")
+            echo "${role}_image=${pull}" >> "$GITHUB_OUTPUT"
+          }
+          resolve api "$INPUT_API_IMAGE" "$API_APP"
+          resolve web "$INPUT_WEB_IMAGE" "$WEB_APP"
+
       - name: Update cna-api image
         if: inputs.api_image != ''
         env:
-          API_IMAGE: ${{ inputs.api_image }}
+          API_IMAGE: ${{ steps.pull_refs.outputs.api_image }}
           API_APP: ${{ steps.names.outputs.api_app }}
           RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
         run: |
@@ -267,7 +325,7 @@ jobs:
       - name: Update cna-web image
         if: inputs.web_image != ''
         env:
-          WEB_IMAGE: ${{ inputs.web_image }}
+          WEB_IMAGE: ${{ steps.pull_refs.outputs.web_image }}
           WEB_APP: ${{ steps.names.outputs.web_app }}
           RESOURCE_GROUP: ${{ steps.names.outputs.resource_group }}
         run: |

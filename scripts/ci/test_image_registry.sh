@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Offline regression cases for image_registry.sh (AZURE #134; the AWS
+# sibling's are AWS #174). docker, az and the signature verifier are mocks;
+# nothing reaches a registry or Azure.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SUT="${SCRIPT_DIR}/image_registry.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+for command in jq sha256sum od; do
+  command -v "$command" > /dev/null || { echo "Missing required test command: ${command}" >&2; exit 1; }
+done
+
+REPO="cnavendor.azurecr.io/cna-vendor/cna"
+# A registry created with a domain name label scope has a hashed login server.
+DNL_REPO="cnavendor-abc123.azurecr.io/cna"
+FAILURES=0
+pass() { echo "ok - $1"; }
+bad() { echo "FAIL - $1" >&2; FAILURES=$((FAILURES + 1)); }
+
+# Registry fixtures: an index whose attestation manifest carries an SPDX layer.
+mkdir -p "$WORK/registry" "$WORK/bin"
+printf '%s' '{"layers":[{"annotations":{"in-toto.io/predicate-type":"https://spdx.dev/Document"}},{"annotations":{"in-toto.io/predicate-type":"https://slsa.dev/provenance/v0.2"}}]}' > "$WORK/registry/att-sbom"
+printf '%s' '{"layers":[{"annotations":{"in-toto.io/predicate-type":"https://slsa.dev/provenance/v0.2"}}]}' > "$WORK/registry/att-nosbom"
+digest_of() { echo "sha256:$(sha256sum < "$1" | cut -d' ' -f1)"; }
+ATT_SBOM="$(digest_of "$WORK/registry/att-sbom")"
+ATT_NOSBOM="$(digest_of "$WORK/registry/att-nosbom")"
+make_index() { # <name> <attestation digest or empty>
+  if [ -n "$2" ]; then
+    printf '{"manifests":[{"digest":"sha256:%064d"},{"digest":"%s","annotations":{"vnd.docker.reference.type":"attestation-manifest"}}]}' 0 "$2" > "$WORK/registry/$1"
+  else
+    printf '{"manifests":[{"digest":"sha256:%064d"}]}' 0 > "$WORK/registry/$1"
+  fi
+}
+make_index good "$ATT_SBOM"
+make_index nosbom "$ATT_NOSBOM"
+make_index noatt ""
+GOOD="$(digest_of "$WORK/registry/good")"
+NOSBOM="$(digest_of "$WORK/registry/nosbom")"
+NOATT="$(digest_of "$WORK/registry/noatt")"
+cp "$WORK/registry/good" "$WORK/registry/$GOOD"
+cp "$WORK/registry/nosbom" "$WORK/registry/$NOSBOM"
+cp "$WORK/registry/noatt" "$WORK/registry/$NOATT"
+cp "$WORK/registry/att-sbom" "$WORK/registry/$ATT_SBOM"
+cp "$WORK/registry/att-nosbom" "$WORK/registry/$ATT_NOSBOM"
+
+# The mock registry serves by digest; MOCK_SERVE_AS swaps in other bytes (a
+# registry returning content that does not match the pinned digest) and
+# MOCK_NEWLINE appends the newline `imagetools --raw` may add. `login` keeps
+# what it read on stdin, so the cases can see where the token went.
+cat > "$WORK/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$MOCK_LOG"
+if [ "$1 $2 $3 $4" = "buildx imagetools inspect --raw" ]; then
+  digest="${5##*@}"
+  [ -n "${MOCK_SERVE_AS:-}" ] && digest="$MOCK_SERVE_AS"
+  [ -f "$MOCK_REGISTRY/$digest" ] || exit 1
+  cat "$MOCK_REGISTRY/$digest"
+  [ "${MOCK_NEWLINE:-0}" = 1 ] && echo
+  exit 0
+fi
+[ "$1" = login ] && { cat > "$MOCK_STDIN"; exit 0; }
+exit 9
+MOCK
+# `az acr login --expose-token` reports the login server it resolved;
+# MOCK_LOGIN_SERVER makes it report another one.
+cat > "$WORK/bin/az" <<'MOCK'
+#!/usr/bin/env bash
+printf 'az %s\n' "$*" >> "$MOCK_LOG"
+name=""
+while [ "$#" -gt 0 ]; do
+  [ "$1" = "--name" ] && { name="$2"; shift; }
+  shift
+done
+printf '{"accessToken":"%s","loginServer":"%s"}\n' "$MOCK_TOKEN" "${MOCK_LOGIN_SERVER:-$name}"
+MOCK
+cat > "$WORK/bin/verify" <<'MOCK'
+#!/usr/bin/env bash
+printf 'verify %s\n' "$*" >> "$MOCK_LOG"
+MOCK
+chmod +x "$WORK/bin/"*
+
+export DOCKER_BIN="$WORK/bin/docker" AZ_BIN="$WORK/bin/az" VERIFY_SIGNATURE_BIN="$WORK/bin/verify"
+export MOCK_REGISTRY="$WORK/registry" MOCK_LOG="$WORK/log" MOCK_STDIN="$WORK/stdin" MOCK_TOKEN="acr-token-not-on-argv"
+unset VENDOR_ACR_REPOSITORY IMAGE_REGISTRY_FALLBACK DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE MOCK_LOGIN_SERVER
+
+canonical() { echo "docker.io/acme/cna:$1-sha-abc1234@$2"; }
+run() { : > "$MOCK_LOG"; : > "$MOCK_STDIN"; bash "$SUT" "$@" 2> "$WORK/err"; }
+
+# --- resolve-repository ---
+[ "$(run resolve-repository)" = "" ] && pass "unset means Docker Hub" || bad "unset means Docker Hub"
+[ "$(VENDOR_ACR_REPOSITORY="$REPO" run resolve-repository)" = "$REPO" ] && pass "configured ACR repository" || bad "configured ACR repository"
+[ "$(VENDOR_ACR_REPOSITORY="$DNL_REPO" run resolve-repository)" = "$DNL_REPO" ] && pass "domain-name-label login server accepted" || bad "domain-name-label login server"
+[ "$(VENDOR_ACR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "explicit fallback selects Docker Hub" || bad "explicit fallback"
+VENDOR_ACR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=true run resolve-repository > /dev/null && bad "unknown fallback value accepted" || pass "unknown fallback value refused"
+VENDOR_ACR_REPOSITORY="docker.io/acme/cna" run resolve-repository > /dev/null && bad "Docker Hub repository accepted as ACR" || pass "non-ACR repository refused"
+VENDOR_ACR_REPOSITORY="123456789012.dkr.ecr.us-east-1.amazonaws.com/cna" run resolve-repository > /dev/null && bad "ECR repository accepted as ACR" || pass "ECR repository refused"
+VENDOR_ACR_REPOSITORY="cnavendor.azurecr.io" run resolve-repository > /dev/null && bad "login server without a repository accepted" || pass "login server without a repository refused"
+
+mkdir -p "$WORK/catalog"
+API="$(canonical api "$GOOD")" WEB="$(canonical web "$GOOD")"
+printf '{"api_image":"%s","web_image":"%s"}' "$API" "$WEB" > "$WORK/catalog/old-v1.json"
+echo 'not json' > "$WORK/catalog/broken.json"
+rollback() { DEPLOY_MODE=rollback CATALOG_DIR="$WORK/catalog" EFFECTIVE_API_IMAGE="$API" EFFECTIVE_WEB_IMAGE="$WEB" VENDOR_ACR_REPOSITORY="$REPO" run resolve-repository; }
+[ "$(rollback)" = "" ] && pass "rollback to a v1-era release uses Docker Hub" || bad "rollback to v1-era release"
+printf '{"api_image":"%s","web_image":"%s","image_repository":"%s"}' "$API" "$WEB" "$REPO" > "$WORK/catalog/old-v1.json"
+[ "$(rollback)" = "$REPO" ] && pass "rollback uses the recorded registry" || bad "rollback recorded registry"
+printf '{"api_image":"%s","web_image":"%s"}' "$API" "$WEB" > "$WORK/catalog/other.json"
+rollback > /dev/null && bad "conflicting rollback registries accepted" || pass "conflicting rollback registries refused"
+
+# --- effective-ref ---
+[ "$(run effective-ref "$API" "$REPO")" = "$REPO:api-sha-abc1234@$GOOD" ] && pass "ACR reference keeps tag and digest" || bad "effective-ref ACR"
+[ "$(run effective-ref "$API" "$DNL_REPO")" = "$DNL_REPO:api-sha-abc1234@$GOOD" ] && pass "domain-name-label ACR reference keeps tag and digest" || bad "effective-ref DNL ACR"
+[ "$(run effective-ref "$API" "")" = "$API" ] && pass "Docker Hub reference unchanged" || bad "effective-ref Docker Hub"
+run effective-ref "docker.io/acme/cna:api-sha-abc1234" "$REPO" > /dev/null && bad "tag-only reference accepted" || pass "tag-only reference refused"
+
+# --- verify ---
+run verify api "$API" "$REPO" > /dev/null && grep -qx "verify api $REPO:api-sha-abc1234@$GOOD" "$MOCK_LOG" \
+  && pass "verified ACR copy goes to the signature verifier by its ACR reference" || bad "verify good ACR copy"
+MOCK_NEWLINE=1 run verify api "$API" "$REPO" > /dev/null && pass "one trailing newline from imagetools tolerated" || bad "trailing newline"
+MOCK_SERVE_AS="$NOSBOM" run verify api "$API" "$REPO" > /dev/null && bad "digest mismatch accepted" || pass "digest mismatch refused"
+grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after digest mismatch" || pass "nothing verified after a digest mismatch"
+run verify api "$(canonical api "$NOSBOM")" "$REPO" > /dev/null && bad "missing SBOM accepted" || pass "missing SBOM refused"
+run verify api "$(canonical api "$NOATT")" "$REPO" > /dev/null && bad "missing attestation accepted" || pass "missing attestation refused"
+run verify api "$(canonical api "sha256:$(printf '%064d' 7)")" "$REPO" > /dev/null && bad "unreachable digest accepted" || pass "unreachable digest refused, no Docker Hub retry"
+grep -q 'docker.io' "$MOCK_LOG" && bad "Docker Hub contacted in ACR mode" || pass "Docker Hub never contacted in ACR mode"
+run verify api "$API" "" > /dev/null && [ "$(cat "$MOCK_LOG")" = "verify api $API" ] \
+  && pass "Docker Hub mode goes straight to the signature verifier" || bad "verify Docker Hub mode"
+
+# --- login ---
+run login "$REPO" > /dev/null && grep -qx "az acr login --name cnavendor.azurecr.io --expose-token --output json --only-show-errors" "$MOCK_LOG" \
+  && grep -qx "login --username 00000000-0000-0000-0000-000000000000 --password-stdin cnavendor.azurecr.io" "$MOCK_LOG" \
+  && pass "ACR login exchanges a token for the repository's login server" || bad "login"
+[ "$(cat "$MOCK_STDIN")" = "$MOCK_TOKEN" ] && pass "the token reaches docker on stdin" || bad "token not on stdin"
+grep -q "$MOCK_TOKEN" "$MOCK_LOG" && bad "the token appeared on a command line" || pass "the token is on no command line"
+run login "$DNL_REPO" > /dev/null && grep -qx "login --username 00000000-0000-0000-0000-000000000000 --password-stdin cnavendor-abc123.azurecr.io" "$MOCK_LOG" \
+  && pass "domain-name-label login server logged in as itself" || bad "login DNL"
+MOCK_LOGIN_SERVER="other.azurecr.io" run login "$REPO" > /dev/null && bad "login to a different resolved server accepted" || pass "login to a different resolved server refused"
+grep -q '^login ' "$MOCK_LOG" && bad "docker login ran after a server mismatch" || pass "no docker login after a server mismatch"
+run login "" > /dev/null && [ ! -s "$MOCK_LOG" ] && pass "Docker Hub mode logs in to nothing" || bad "login Docker Hub mode"
+
+if [ "$FAILURES" -ne 0 ]; then
+  echo "${FAILURES} image_registry.sh case(s) failed" >&2
+  exit 1
+fi
+echo "All image_registry.sh cases passed"

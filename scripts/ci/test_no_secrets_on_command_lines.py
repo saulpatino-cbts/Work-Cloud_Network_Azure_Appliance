@@ -1039,13 +1039,16 @@ def probe_manifest_fragment():
     in the migration manifest.
     """
     body = migration_step_body()
+    # Sliced up to the probe's own job create, not the first `} > "$PROBE_YAML"`:
+    # since catalog v2 (AZURE #134) the registry and its token are appended to
+    # the file after that block, per registry mode.
     fragment = _slice(
         body,
         'PROBE_YAML="$(mktemp)"',
-        '} > "$PROBE_YAML"',
+        'if ! az containerapp job create --name "$PROBE_JOB"',
         "probe manifest",
     )
-    return yaml_sq_helper() + fragment + '} > "$PROBE_YAML"\n'
+    return yaml_sq_helper() + fragment
 
 
 class GeneratedManifestTests(unittest.TestCase):
@@ -1159,6 +1162,43 @@ class GeneratedManifestTests(unittest.TestCase):
         self.assertEqual(
             NASTY["DOCKERHUB_USERNAME"], config["registries"][0]["username"]
         )
+
+    def test_acr_mode_pulls_as_the_identity_and_writes_no_docker_hub_token(self):
+        """Catalog v2 (AZURE #134): an ACR pull carries no registry token.
+
+        Both job manifests authenticate to the vendor ACR as the workload's
+        user-assigned identity, so the Docker Hub token must not be written
+        into either file at all.
+        """
+        identity = (
+            "/subscriptions/s/resourceGroups/rg/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/uai"
+        )
+        acr = {
+            "IMAGE_REPOSITORY": "cnavendor-abc123.azurecr.io/cna",
+            "REGISTRY_IDENTITY_ID": identity,
+            "MIGRATOR_IMAGE": "cnavendor-abc123.azurecr.io/cna:migrator-sha-abc1234@sha256:" + "0" * 64,
+        }
+        probe = {"PROBE_B64": "", "DB_HOST": "h", "DB_PORT": "5432",
+                 "DB_PROBE_TIMEOUT_MS": "5000", "PROBE_JOB": "job-probe-999"}
+        for label, fragment, variable, extra in (
+            ("migrate", migrate_manifest_fragment(), "MIGRATE_YAML", {}),
+            ("probe", probe_manifest_fragment(), "PROBE_YAML", probe),
+        ):
+            with self.subTest(manifest=label):
+                doc = self._run(fragment, variable, {**acr, **extra})
+                config = doc["properties"]["configuration"]
+                self.assertEqual(
+                    [{"server": "cnavendor-abc123.azurecr.io", "identity": identity}],
+                    config["registries"],
+                )
+                self.assertEqual(
+                    {"type": "UserAssigned", "userAssignedIdentities": {identity: {}}},
+                    doc["identity"],
+                )
+                names = [s["name"] for s in config.get("secrets") or []]
+                self.assertNotIn(REGISTRY_REF_NAME, names)
+                self.assertNotIn(NASTY["DOCKERHUB_PASSWORD"], yaml.safe_dump(doc))
 
 
 class GuardCatchesManifestCleanupTests(unittest.TestCase):

@@ -12,6 +12,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Digest-only registry catalog v2** (#134, core #355, mirror of AWS
+  PR #227 / AWS #174, first part). With the new optional variable
+  `VENDOR_ACR_REPOSITORY` set, `210` and `220` pull each role from the vendor
+  Azure Container Registry by the same tag and digest, after
+  `scripts/ci/image_registry.sh` compares the digest ACR returns with the pinned
+  one, requires the BuildKit SPDX SBOM and runs `verify_image_signature.sh`
+  (signer, provenance, role annotation) on the ACR reference, since signatures
+  are registry-scoped referrers. Terraform (`image_repository`) then pulls the
+  Container Apps and re-encryption jobs from the ACR login server as the
+  workload's user-assigned identity instead of with the Docker Hub token, the
+  migration and probe jobs do the same, and the platform's egress firewall
+  allows the login server and the dedicated data endpoints listed in the new
+  optional `VENDOR_ACR_DATA_ENDPOINTS` (`210` passes the verified repository to
+  the platform plan too); `AcrPull` is granted by Terraform only when
+  `IMAGE_REGISTRY_SCOPE_ID` (`image_registry_scope_id`) is set, otherwise it is
+  an owner action, and a newly set scope waits for RBAC propagation again. A
+  release that switches an existing environment to an ACR repository migrates
+  after the workload apply rather than before it, because before the apply
+  neither the identity's pull nor (in ACR mode) a verified Docker Hub copy
+  exists; a failed or ambiguous read of the live image fails the run instead of
+  deferring. A
+  release records `image_repository`; a rollback restores from the registry its
+  record names, so pre-#134 releases still come from Docker Hub; `350`/`360`
+  pass it to the drift plans, platform and workload. Docker Hub stays the default and the only fallback
+  is the explicit `IMAGE_REGISTRY_FALLBACK=dockerhub`, which `320` requires
+  while it cannot pull from ACR. Owner actions are in README → Image registry
+  (catalog v2). `230`, the `320` ACR path and its v2 catalog reading are
+  follow-ups. Validated statically and by offline tests only; nothing was run
+  against ACR.
 - **`310` refuses a public repository and mounts the source where its records
   point** (#167 follow-up, mirror of AWS #226). A new first step,
   `Require a private repository`, stops the run unless

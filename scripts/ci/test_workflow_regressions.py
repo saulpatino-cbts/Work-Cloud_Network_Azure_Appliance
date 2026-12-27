@@ -2074,6 +2074,9 @@ class ManifestValueInjectionTests(unittest.TestCase):
 IMAGE_INTERPRETERS = {
     "MIGRATOR_IMAGE": frozenset({"sh", "node"}),
     "EFFECTIVE_API_IMAGE": frozenset({"sh", "bash", "python3"}),
+    # The api image as the Foundry probe pulls it: the same digest from the
+    # selected registry (catalog v2, AZURE #134), so the same interpreters.
+    "API_PULL_IMAGE": frozenset({"sh", "bash", "python3"}),
 }
 
 #: Names that denote a language runtime rather than an ordinary busybox/coreutils
@@ -7891,6 +7894,375 @@ class TeardownDestructiveJobSubscriptionIsolationTests(unittest.TestCase):
                 )
                 self.assertNotIn("bash scripts/ci/assert_distinct_azure_subscriptions.sh", guard["run"])
                 self.assertNotIn("${{ secrets.AZURE_SUBSCRIPTION_ID }}", guard["run"])
+
+
+
+def job_step_names(file_name, job):
+    """The step names of one job, in order, parsed from a workflow file."""
+    workflow = yaml.safe_load((WORKFLOWS / file_name).read_text(encoding="utf-8"))
+    return [step.get("name") for step in workflow["jobs"][job]["steps"]]
+
+
+class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
+    """AZURE #134: the core's digest-only registry catalog v2 (core #355).
+
+    With VENDOR_ACR_REPOSITORY set, 210 and 220 pull from the vendor ACR
+    repository and verify the copy there; Docker Hub is used only when it is
+    unset or by the explicit IMAGE_REGISTRY_FALLBACK=dockerhub. These guard the
+    wiring; scripts/ci/test_image_registry.sh covers the script itself. The
+    AWS sibling's RegistryCatalogV2Tests (AWS #174/#227) is the mirror.
+    """
+
+    ACR = "cnavendor-abc123.azurecr.io/vendor/cna"
+    DOCKERHUB_STEPS = ("Validate Docker Hub image pull access", "Verify image signatures and provenance")
+
+    def test_210_picks_one_registry_and_verifies_the_images_in_it(self):
+        names = job_step_names("210-deploy.yml", "policy-gates")
+        resolve = workflow_step("210-deploy.yml", "policy-gates", "Resolve the image registry (catalog v2)")
+        self.assertEqual(resolve["env"]["VENDOR_ACR_REPOSITORY"], "${{ vars.VENDOR_ACR_REPOSITORY }}")
+        self.assertEqual(resolve["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
+        for name in self.DOCKERHUB_STEPS:
+            with self.subTest(step=name):
+                self.assertLess(names.index(resolve["name"]), names.index(name))
+                step = workflow_step("210-deploy.yml", "policy-gates", name)
+                self.assertEqual(step["if"], "steps.image_registry.outputs.repository == ''")
+        acr = workflow_step("210-deploy.yml", "policy-gates", "Verify the ACR copies, SBOMs, signatures and provenance")
+        self.assertEqual(acr["if"], "steps.image_registry.outputs.repository != ''")
+        self.assertIn('"$REGISTRY" login "$IMAGE_REPOSITORY"', acr["run"])
+        for role in ("api", "web", "migrator"):
+            self.assertRegex(acr["run"], rf'"\$REGISTRY" verify {role}\s+"\$EFFECTIVE_{role.upper()}_IMAGE"\s+"\$IMAGE_REPOSITORY"')
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            workflow["jobs"]["policy-gates"]["outputs"]["image_repository"],
+            "${{ steps.image_registry.outputs.repository }}",
+        )
+
+    def test_210_plans_and_records_the_verified_registry(self):
+        steps = (
+            ("plan", "${{ needs.policy-gates.outputs.image_repository }}"),
+            ("apply_platform", "${{ needs.plan.outputs.image_repository }}"),
+            ("apply", "${{ needs.plan.outputs.image_repository }}"),
+        )
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        for job, source in steps:
+            with self.subTest(job=job):
+                plans = [s for s in workflow["jobs"][job]["steps"] if "TF_VAR_image_repository" in str(s.get("run", ""))]
+                self.assertEqual(len(plans), 1)
+                for step in plans:
+                    self.assertEqual(step["env"]["IMAGE_REPOSITORY"], source)
+                    self.assertEqual(step["env"]["TF_VAR_image_registry_scope_id"], "${{ vars.IMAGE_REGISTRY_SCOPE_ID }}")
+                    self.assertIn('export TF_VAR_image_repository="$IMAGE_REPOSITORY"', step["run"])
+        manifest = next(
+            s for j in workflow["jobs"].values() for s in j.get("steps", []) if s.get("name") == "Create deployment manifest"
+        )
+        self.assertIn("image_repository: $image_repository", manifest["run"])
+
+    def test_210_jobs_pull_the_verified_acr_copy(self):
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        steps = [
+            s for s in workflow["jobs"]["apply"]["steps"]
+            if s.get("name") in ("Run database migrations", "Verify the AI Foundry path from inside the environment")
+        ]
+        self.assertEqual(len(steps), 3)
+        for step in steps:
+            with self.subTest(step=step["name"]):
+                self.assertEqual(step["env"]["IMAGE_REPOSITORY"], "${{ needs.plan.outputs.image_repository }}")
+                self.assertIn("image_registry.sh effective-ref", step["run"])
+                self.assertIn('echo "    - server: \\"${IMAGE_REPOSITORY%%/*}\\""', step["run"])
+
+    def test_drift_plans_use_the_recorded_registry(self):
+        for name in ("350-drift-dev.yml", "360-drift-prod.yml"):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                self.assertIn("export TF_VAR_image_repository=\"$(catalog_value '.image_repository' \"\")\"", text)
+                self.assertIn("TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}", text)
+
+    def test_220_resolves_the_registry_and_swaps_the_verified_reference(self):
+        file = "220-fast-redeploy.yml"
+        names = job_step_names(file, "refresh")
+        resolve = "Resolve the image registry (catalog v2)"
+        pull = "Verify the ACR copies and resolve the pull references"
+        self.assertLess(names.index(resolve), names.index("Verify image signatures and provenance"))
+        hub = workflow_step(file, "refresh", "Verify image signatures and provenance")
+        self.assertEqual(hub["if"], "steps.image_registry.outputs.repository == ''")
+        for before in ("Azure login with OIDC", "Derive Container App names from environment"):
+            self.assertLess(names.index(before), names.index(pull))
+        for role in ("api", "web"):
+            self.assertLess(names.index(pull), names.index(f"Update cna-{role} image"))
+            update = workflow_step(file, "refresh", f"Update cna-{role} image")
+            self.assertEqual(update["env"][f"{role.upper()}_IMAGE"], f"${{{{ steps.pull_refs.outputs.{role}_image }}}}")
+
+    def pull_refs(self, repository, live_api, *, api="", web=""):
+        workspace = self.bin / "ws"
+        (workspace / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
+        calls = self.bin / "calls.log"
+        calls.unlink(missing_ok=True)
+        registry = workspace / "scripts" / "ci" / "image_registry.sh"
+        registry.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{calls.as_posix()}"\n'
+            'if [ "$1" = effective-ref ]; then\n'
+            '  if [ -n "$3" ]; then echo "$3:${2#*/cna:}"; else echo "$2"; fi\n'
+            "fi\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        registry.chmod(0o755)
+        self.stub(
+            "az",
+            "printf '[{\"name\":\"cna-api\",\"image\":\"%s\"},{\"name\":\"sidecar\",\"image\":\"x\"}]' "
+            f"'{live_api}'\n",
+        )
+        output = self.bin / "out"
+        output.write_text("", encoding="utf-8")
+        result = self.run_script(
+            workflow_step("220-fast-redeploy.yml", "refresh", "Verify the ACR copies and resolve the pull references")["run"],
+            {
+                "GITHUB_WORKSPACE": workspace.as_posix(),
+                "GITHUB_OUTPUT": output.as_posix(),
+                "IMAGE_REPOSITORY": repository,
+                "INPUT_API_IMAGE": api,
+                "INPUT_WEB_IMAGE": web,
+                "API_APP": "cna-dev-weu-ca-api",
+                "WEB_APP": "cna-dev-weu-ca-web",
+                "RESOURCE_GROUP": "rg-cna-dev-weu",
+            },
+        )
+        log = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return result, output.read_text(encoding="utf-8"), log
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_220_pull_references_follow_the_live_registry(self):
+        api = pinned("api", "a")
+        tail = api.split("/cna:", 1)[1]
+        with self.subTest("docker hub to docker hub"):
+            result, out, log = self.pull_refs("", api, api=api)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"api_image={api}", out)
+            self.assertNotIn("verify", log)
+            self.assertNotIn("login", log)
+        with self.subTest("acr to acr is verified"):
+            result, out, log = self.pull_refs(self.ACR, f"{self.ACR}:{tail}", api=api)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"api_image={self.ACR}:{tail}", out)
+            self.assertIn(f"login {self.ACR}", log)
+            self.assertIn(f"verify api {api} {self.ACR}", log)
+        with self.subTest("docker hub to acr is refused"):
+            result, out, log = self.pull_refs(self.ACR, api, api=api)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("api_image=", out)
+            self.assertNotIn("verify", log)
+        with self.subTest("acr to docker hub is refused"):
+            result, out, _ = self.pull_refs("", f"{self.ACR}:{tail}", api=api)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("api_image=", out)
+
+    def test_320_refuses_a_silent_docker_hub_fallback(self):
+        """320 takes the CLI as a docker.io input and has no ACR pull yet."""
+        workspace = self.bin / "ws320"
+        (workspace / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
+        calls = self.bin / "verify320.log"
+        verifier = workspace / "scripts" / "ci" / "verify_image_signature.sh"
+        verifier.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls.as_posix()}"\n', encoding="utf-8", newline="\n")
+        verifier.chmod(0o755)
+        step = workflow_step("320-publish-portal.yml", "publish", "Validate and verify the CLI image")
+        self.assertEqual(step["env"]["VENDOR_ACR_REPOSITORY"], "${{ vars.VENDOR_ACR_REPOSITORY }}")
+        self.assertEqual(step["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
+        cli = f"docker.io/{FIXTURE_NAMESPACE}/cna:sha-abcdef1@sha256:" + "1" * 64
+        cases = (
+            ("no acr", {}, 0),
+            ("acr configured, no fallback", {"VENDOR_ACR_REPOSITORY": self.ACR}, 1),
+            ("acr configured, other fallback", {"VENDOR_ACR_REPOSITORY": self.ACR, "IMAGE_REGISTRY_FALLBACK": "acr"}, 1),
+            ("acr configured, explicit fallback", {"VENDOR_ACR_REPOSITORY": self.ACR, "IMAGE_REGISTRY_FALLBACK": "dockerhub"}, 0),
+        )
+        for label, extra, expected in cases:
+            with self.subTest(case=label):
+                calls.unlink(missing_ok=True)
+                result = self.run_script(
+                    step["run"],
+                    {
+                        "GITHUB_WORKSPACE": workspace.as_posix(),
+                        "CLI_IMAGE": cli,
+                        "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
+                        "IMAGE_REPOSITORY": "cna",
+                        "VENDOR_ACR_REPOSITORY": "",
+                        "IMAGE_REGISTRY_FALLBACK": "",
+                        **extra,
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual(calls.exists(), expected == 0)
+
+    def test_210_platform_plans_open_the_firewall_to_the_verified_registry(self):
+        """The Container Apps pull through the platform root's firewall."""
+        steps = (
+            ("plan", "Terraform plan (platform)", "${{ needs.policy-gates.outputs.image_repository }}"),
+            ("apply_platform", "Terraform plan (platform) — re-plan for apply", "${{ needs.plan.outputs.image_repository }}"),
+        )
+        runs = set()
+        for job, name, source in steps:
+            with self.subTest(job=job):
+                step = workflow_step("210-deploy.yml", job, name)
+                self.assertEqual(step["env"]["TF_VAR_image_repository"], source)
+                self.assertEqual(step["env"]["TF_VAR_image_registry_data_endpoints"], "${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}")
+                runs.add(step["run"])
+        self.assertEqual(len(runs), 1, "the plan job and the apply re-plan must plan the platform the same way")
+
+    def test_drift_platform_plans_use_the_recorded_registry(self):
+        for name, env in (("350-drift-dev.yml", "dev"), ("360-drift-prod.yml", "prod")):
+            with self.subTest(workflow=name):
+                step = workflow_step(name, "drift-detection", "Terraform drift plan (platform)")
+                self.assertEqual(step["env"]["TF_VAR_image_registry_data_endpoints"], "${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}")
+                self.assertIn(f'CATALOG="$GITHUB_WORKSPACE/.deployment-catalog/{env}/latest.json"', step["run"])
+                self.assertIn("TF_VAR_image_repository=$(jq -r '.image_repository // empty' \"$CATALOG\")", step["run"])
+                self.assertIn("export TF_VAR_image_repository", step["run"])
+                self.assertLess(step["run"].index("export TF_VAR_image_repository"), step["run"].index("terraform plan"))
+
+    def test_the_registry_is_opened_by_the_platform_not_the_workload(self):
+        """Only the platform root's firewall list reaches a rule. (The workload
+        root's list of the same name predates #134 and feeds nothing.)"""
+        root = Path(__file__).resolve().parents[2] / "infra" / "terraform" / "environments"
+        for env in ("dev", "prod"):
+            with self.subTest(env=env):
+                self.assertNotIn("image_repository", (root / env / "workload" / "locals.tf").read_text(encoding="utf-8"))
+                platform = (root / env / "platform" / "locals.tf").read_text(encoding="utf-8")
+                self.assertRegex(
+                    platform,
+                    r"firewall_application_rule_fqdns\s*=\s*distinct\(concat\(local\.firewall_application_rule_base_fqdns, local\.image_registry_fqdns\)\)",
+                )
+
+    def test_210_migrates_after_the_workload_apply_on_a_registry_switch(self):
+        """Step order: the deferred migration has a post-apply path to land on."""
+        names = job_step_names("210-deploy.yml", "apply")
+        pre = names.index("Export existing resource IDs for the pre-apply migration")
+        apply = names.index("Terraform apply (workload)")
+        post = names.index("Export resource IDs for a greenfield migration")
+        migrations = [i for i, n in enumerate(names) if n == "Run database migrations"]
+        self.assertEqual(len(migrations), 2)
+        self.assertTrue(pre < migrations[0] < apply < post < migrations[1])
+        export = workflow_step("210-deploy.yml", "apply", "Export existing resource IDs for the pre-apply migration")
+        self.assertEqual(export["env"]["IMAGE_REPOSITORY"], "${{ needs.plan.outputs.image_repository }}")
+        greenfield = workflow_step("210-deploy.yml", "apply", "Export resource IDs for a greenfield migration")
+        self.assertEqual(greenfield["if"], "env.CNA_MIGRATION_DONE != 'true'")
+
+    def pre_apply_export(self, repository, az_body, *, outputs=None):
+        calls = self.bin / "az.log"
+        calls.unlink(missing_ok=True)
+        if outputs is None:
+            outputs = {
+                "resource_group_name": "rg-cna-dev-weu",
+                "container_app_environment_id": "/subscriptions/x/cae",
+                "database_server_name": "cna-dev-weu-psql",
+                "database_connection_string": "conn",
+                "web_name": "cna-dev-weu-ca-web",
+            }
+        self.stub(
+            "terraform",
+            'case "$3" in\n'
+            + "".join(f"  {name}) echo {value} ;;\n" for name, value in outputs.items())
+            + "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        self.stub("az", f'echo "$*" >> "{calls.as_posix()}"\n' + az_body)
+        github_env = self.bin / "github_env"
+        github_env.write_text("", encoding="utf-8")
+        step = workflow_step("210-deploy.yml", "apply", "Export existing resource IDs for the pre-apply migration")
+        result = self.run_script(
+            "set -eo pipefail\n" + step["run"],
+            {"GITHUB_ENV": github_env.as_posix(), "IMAGE_REPOSITORY": repository},
+        )
+        log = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return result, github_env.read_text(encoding="utf-8"), log
+
+    @staticmethod
+    def live_containers(*containers):
+        """An az stub printing the containers array; each item is (name, image)."""
+        body = ",".join(f'{{"name":"{name}","image":"{image}"}}' for name, image in containers)
+        return f"cat <<'JSON'\n[{body}]\nJSON\n"
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_210_pre_apply_migration_pulls_only_from_the_live_registry(self):
+        """AZURE #134: a pre-apply pull from a registry the environment does not
+        yet pull from fails before the apply that grants it -- on every rerun."""
+        tail = pinned("api", "a").split("/cna:", 1)[1]
+
+        def live(image):
+            return self.live_containers(("cna-api", image), ("sidecar", "x"))
+
+        cases = (
+            ("docker hub mode", "", live("unused"), True, False),
+            ("acr to acr", self.ACR, live(f"{self.ACR}:{tail}"), True, True),
+            ("docker hub to acr", self.ACR, live(pinned("api", "a")), False, True),
+            ("another acr repository", self.ACR, live(f"{self.ACR}-old:{tail}"), False, True),
+        )
+        for label, repository, az_body, ready, az_called in cases:
+            with self.subTest(case=label):
+                result, env, log = self.pre_apply_export(repository, az_body)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("::error::", result.stdout)
+                self.assertEqual("CNA_MIGRATION_READY=true" in env, ready, result.stdout + env)
+                self.assertEqual("MIGRATION_RESOURCE_GROUP_NAME=rg-cna-dev-weu" in env, ready)
+                self.assertEqual(bool(log), az_called)
+                if az_called:
+                    self.assertIn("containerapp show --name cna-dev-weu-ca-api --resource-group rg-cna-dev-weu", log)
+                if not ready:
+                    self.assertIn("::notice::The live cna-api pulls", result.stdout)
+                    self.assertIn("runs after the workload apply", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_210_pre_apply_migration_fails_closed_on_an_unread_live_image(self):
+        """A failed or ambiguous read is not "another registry": deferring on it
+        would roll the new images onto the old schema (#164)."""
+        tail = pinned("api", "a").split("/cna:", 1)[1]
+        current = f"{self.ACR}:{tail}"
+        no_web_name = {
+            "resource_group_name": "rg-cna-dev-weu",
+            "container_app_environment_id": "/subscriptions/x/cae",
+            "database_server_name": "cna-dev-weu-psql",
+            "database_connection_string": "conn",
+        }
+        cases = (
+            ("az exits non-zero", "echo 'ERROR: (TooManyRequests)' >&2\nexit 1\n", None, "az containerapp show failed", True),
+            ("az fails after printing", self.live_containers(("cna-api", current)) + "exit 1\n", None, "az containerapp show failed", True),
+            ("no cna-api container", self.live_containers(("sidecar", "x")), None, "exactly one cna-api container", True),
+            ("two cna-api containers", self.live_containers(("cna-api", current), ("cna-api", current)), None, "exactly one cna-api container", True),
+            ("cna-api without an image", "echo '[{\"name\":\"cna-api\"}]'\n", None, "exactly one cna-api container", True),
+            ("az prints null", "echo null\n", None, "exactly one cna-api container", True),
+            ("no web_name output", self.live_containers(("cna-api", current)), no_web_name, "no web_name output", False),
+        )
+        for label, az_body, outputs, cause, az_called in cases:
+            with self.subTest(case=label):
+                result, env, log = self.pre_apply_export(self.ACR, az_body, outputs=outputs)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("::error::", result.stdout)
+                self.assertIn(cause, result.stdout)
+                self.assertNotIn("::notice::", result.stdout)
+                self.assertNotIn("CNA_MIGRATION_READY", env)
+                self.assertEqual(bool(log), az_called)
+
+    def test_210_pre_apply_greenfield_reads_nothing_and_still_defers(self):
+        """No database in state is greenfield: decided before any read, even in ACR mode."""
+        result, env, log = self.pre_apply_export(self.ACR, "exit 1\n", outputs={})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("(greenfield)", result.stdout)
+        self.assertNotIn("CNA_MIGRATION_READY", env)
+        self.assertEqual(log, "")
+    def test_a_new_acr_pull_grant_waits_for_rbac_propagation_again(self):
+        identity = (Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "identity" / "main.tf").read_text(encoding="utf-8")
+        block = identity[identity.index('resource "time_sleep" "wait_for_rbac_propagation"'):]
+        block = block[: block.index("\n}\n")]
+        self.assertRegex(block, r'triggers\s*=\s*var\.image_registry_scope_id == "" \? null : \{\s*acr_pull_scope = var\.image_registry_scope_id\s*\}')
+
+    def test_terraform_pulls_from_acr_as_the_identity_only_when_set(self):
+        compute = Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "compute"
+        main = (compute / "main.tf").read_text(encoding="utf-8")
+        self.assertEqual(main.count("server               = local.registry_server"), 3)
+        self.assertEqual(main.count("identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity"), 3)
+        self.assertNotIn("image  = var.api_image", main)
+        self.assertNotIn("= var.web_image", main)
+        locals_tf = (compute / "locals.tf").read_text(encoding="utf-8")
+        self.assertRegex(locals_tf, r'pull_with_registry_credentials\s*=\s*var\.image_repository == "" && local\.use_registry_credentials')
+        self.assertRegex(locals_tf, r'registry_pull_identity\s*=\s*var\.image_repository == "" \? "system" : var\.key_vault_reference_identity_id')
 
 
 if __name__ == "__main__":

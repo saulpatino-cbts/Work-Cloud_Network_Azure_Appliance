@@ -307,8 +307,9 @@ a new producer or registry needs a separately reviewed signing/provenance contra
 4. Review the identities' exact permissions with the client. Steady-state deployment needs
    resource management only on its workload RG, narrowly scoped role-assignment management for
    declared runtime roles — the bootstrap assigns Role Based Access Control Administrator **with
-   an ABAC condition** limiting it to the four roles Terraform actually assigns (Key Vault
-   Secrets Officer and User, Storage Blob Data Contributor, Cognitive Services User), for both
+   an ABAC condition** limiting it to the five roles Terraform can assign (Key Vault
+   Secrets Officer and User, Storage Blob Data Contributor, Cognitive Services User, and AcrPull
+   when `IMAGE_REGISTRY_SCOPE_ID` is set — see Image registry), for both
    the create and the delete action, so the identity cannot grant itself or anyone else Owner;
    re-running the bootstrap replaces an older unconditioned assignment, and
    `scripts/ci/test_least_privilege_rbac.py` fails the build if the condition and the Terraform
@@ -1243,6 +1244,10 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The core's signing identity, `https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` refuse any image whose signature and provenance do not verify against it (`100` checks it is set) |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
+| Variable | `VENDOR_ACR_REPOSITORY` | Optional. The vendor Azure Container Registry repository the core mirrors every digest into (catalog v2 `registries.acr`, core #355, AZURE #134), `<name>.azurecr.io/<repository>` or, for a registry with a domain name label, `<name>-<hash>.azurecr.io/<repository>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
+| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ACR_REPOSITORY` is set — the contract's bounded, explicit fallback. Unset is off; any other value fails the run |
+| Variable | `IMAGE_REGISTRY_SCOPE_ID` | Optional. Resource ID of the vendor ACR (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>`, or a narrower scope within it). Set, Terraform grants the workload's user-assigned identity `AcrPull` there (`image_registry_scope_id`); unset, that grant is an owner action. See [Image registry](#image-registry-catalog-v2) |
+| Variable | `VENDOR_ACR_DATA_ENDPOINTS` | Optional. Comma-separated dedicated data endpoints of the vendor ACR (`<name>.<region>.data.azurecr.io`, one per region or geo-replica). Only used while `VENDOR_ACR_REPOSITORY` is set: the platform's egress firewall then allows them next to the login server (`image_registry_data_endpoints`). Each must belong to that registry. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: maximum requested lifetime of `320`'s direct Blob SAS, whole hours 1–168, default 1. Invalid values stop the run before publishing. The job summary reports the effective expiry, which can be earlier. |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT` | Client state backend and region |
@@ -1309,6 +1314,98 @@ policy replacement; use a separate, reviewed migration for a tier change on an e
 environment. Check the client's actual rates and expected usage before deployment.
 
 The core's `.env.example` is the complete inventory of every runtime variable the images read.
+
+### Image registry (catalog v2)
+
+The core's build catalog v2 (core #355) keeps every v1 field and adds
+`schema_version: 2`, `registries{}` (`dockerhub` always; `acr` once the vendor
+mirror has copied a build) and `evidence{}`. A digest is the image's identity in
+every registry, so the appliance keeps the canonical Docker Hub reference
+(`docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>`) in its inputs, catalog and
+Terraform, and pulls `<VENDOR_ACR_REPOSITORY>:<role>-sha-<7>@sha256:<64>` when the
+variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
+
+- **Verification, per role, on the ACR copy** (`scripts/ci/image_registry.sh`):
+  the manifest bytes ACR returns must hash to the pinned digest (compared, never
+  assumed); the image index must carry the BuildKit SPDX SBOM; and
+  `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
+  `REQUIRE_SIGNED_IMAGE_ROLE` is `true` — the role annotation against the ACR
+  reference itself, because the signatures are stored as registry-scoped OCI
+  referrers. Any failure stops the run; nothing falls back to Docker Hub on its own.
+  The runner signs in with `az acr login --expose-token`; the token reaches
+  `docker login` on standard input only.
+- **Pull identity.** With a repository set (`image_repository`), the Container
+  Apps and the re-encryption jobs pull from the ACR login server as the
+  workload's user-assigned identity instead of with the Docker Hub token; the
+  token stays a Container App secret only for the web tier's image-update check.
+  The migration and connectivity-probe jobs `210` creates pull the same way.
+- **Egress.** The Container Apps pull through the platform root's Azure
+  Firewall, so `210` also passes the verified repository to the platform plan
+  (`image_repository`), which adds the ACR login server to the baseline
+  application rule, plus the dedicated data endpoints listed in
+  `VENDOR_ACR_DATA_ENDPOINTS` (`image_registry_data_endpoints`, owner action 3).
+  With the repository unset the rule is unchanged.
+- **Migration on a registry switch.** On an existing environment `210` migrates
+  before the workload apply (#164). In ACR mode it does that only when the live
+  `cna-api` already pulls from the same repository. A release that moves the
+  environment to ACR from Docker Hub or from another repository migrates after
+  the workload apply instead, from the same verified ACR reference. Only a live
+  image that was read and names another registry defers: if the read fails or
+  is ambiguous (no `web_name` output, `az` fails, not exactly one `cna-api`
+  image), the run stops rather than risk migrating after the new images. Before that
+  apply the identity's `AcrPull` grant and its propagation wait may not exist
+  yet, and the Docker Hub copy is not verified in ACR mode, so neither registry
+  can be pulled safely before the apply. On that one release the web tier
+  starts before the migration. When `IMAGE_REGISTRY_SCOPE_ID` is first set or
+  changed, Terraform waits for RBAC propagation again
+  (`time_sleep.wait_for_rbac_propagation` is replaced).
+- **Rollback.** A release records the repository it deployed from
+  (`image_repository` in its manifest). A rollback reads the record of the release
+  it restores: a release from before AZURE #134 has none and is restored from
+  Docker Hub, with the signatures it was released with (including ones without a
+  role annotation, under `REQUIRE_SIGNED_IMAGE_ROLE` unset). `350`/`360` plan
+  with the recorded repository.
+- **`220`** swaps an image only within the registry the live Container App
+  already pulls from; changing registries is a `210` release.
+- **`320`** takes the CLI as a pinned Docker Hub input and has no ACR pull yet,
+  so it requires `IMAGE_REGISTRY_FALLBACK=dockerhub` while
+  `VENDOR_ACR_REPOSITORY` is set.
+
+**Owner actions before setting `VENDOR_ACR_REPOSITORY`** (none of them is made
+by this repository unless noted):
+
+1. **`AcrPull` for each environment's workload user-assigned identity** on the
+   vendor registry (or the repository's scope). The registry is in the vendor's
+   subscription, which this repository cannot reference, so either the owner
+   grants it or `IMAGE_REGISTRY_SCOPE_ID` is set and Terraform creates the
+   assignment. Terraform can only do that if the deploy identity holds a
+   role-assignment right on that scope: the bootstrap's conditioned RBAC
+   Administrator (AcrPull is in its allowed list) covers the workload resource
+   group only, so a vendor registry needs the vendor to delegate the same right,
+   ideally conditioned to AcrPull, or the apply fails with
+   `AuthorizationFailed`. A registry in another Microsoft Entra tenant cannot be
+   pulled by a managed identity at all; agree a same-tenant mirror with the
+   vendor. A registry in ABAC repository-permissions mode does not honour
+   AcrPull; it needs Container Registry Repository Reader instead, which this
+   repository does not assign.
+2. **`AcrPull` for the deploy identity** (`AZURE_CLIENT_ID`) on the same scope:
+   `az acr login` exchanges its token, and verification reads the manifests and
+   the referrers (signatures, provenance, SBOM) the copy carries.
+3. **Egress to the registry data endpoints.** The firewall allows the login
+   server. The layers come from the registry's data endpoints, which depend on
+   the registry and its regions. Ask the vendor to enable dedicated data
+   endpoints (Premium SKU) and set `VENDOR_ACR_DATA_ENDPOINTS` to a
+   comma-separated list of `<name>.<region>.data.azurecr.io`, one for each
+   region or geo-replica the pulls can be served from. Each must belong to the
+   registry in `VENDOR_ACR_REPOSITORY`. Without dedicated data endpoints the
+   layers come from a vendor-owned storage host that no narrow FQDN rule can
+   name. This repository never opens `*.blob.core.windows.net`, so the pull
+   fails closed at the layer download.
+4. **Customer-managed key.** A vendor registry encrypted with a CMK needs nothing
+   from the pulling identities, but the vendor must keep the key available: a
+   revoked key makes every pull fail closed.
+
+Until these are in place the ACR path fails closed at login or verification.
 
 ---
 

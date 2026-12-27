@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Registry selection and verification for the core's digest-only registry
+# catalog v2 (core CORE #355, AZURE #134). Azure-only: the AWS appliance reads
+# the same catalog with its own registry (`registries.ecr`, AWS #174/#227) and
+# keeps the same four subcommands, so the two stay mirrors.
+#
+# The canonical reference everywhere in this repository stays the Docker Hub
+# form the core publishes in `images{}` + `digests{}`:
+#   docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64 hex>
+# The digest is the image's identity in every registry: the core copies the
+# image, its cosign signature bundles and its attestations (OCI referrers)
+# into the vendor Azure Container Registry byte for byte and never re-signs.
+# So the ACR reference is the same tag and digest under another repository,
+# and it is verified there, against the copy the Container Apps will pull:
+#   1. the manifest bytes the registry returns hash to the pinned digest
+#      (compared, not assumed);
+#   2. the index carries a BuildKit SPDX SBOM attestation (required from v2);
+#   3. verify_image_signature.sh — signature from IMAGE_SIGNING_IDENTITY,
+#      SLSA provenance, and the role annotation when REQUIRE_SIGNED_IMAGE_ROLE
+#      is `true` — on the ACR reference itself, because signatures stored as
+#      referrers are registry-scoped.
+#
+# Subcommands:
+#   resolve-repository
+#       Prints the repository to deploy from, or nothing for Docker Hub.
+#       VENDOR_ACR_REPOSITORY  empty = Docker Hub; else must be an ACR
+#                              repository, <login server>/<repository>, where
+#                              the login server is <name>.azurecr.io or a
+#                              domain-name-label one, <name>-<hash>.azurecr.io.
+#       IMAGE_REGISTRY_FALLBACK  only the literal `dockerhub` forces Docker
+#                                Hub (the contract's explicit fallback);
+#                                empty = off; anything else fails.
+#       DEPLOY_MODE, CATALOG_DIR, EFFECTIVE_API_IMAGE, EFFECTIVE_WEB_IMAGE
+#                                a rollback deploys from the registry its
+#                                release record names (`image_repository`;
+#                                absent = a v1-era release = Docker Hub).
+#   effective-ref <canonical> <repository>
+#   verify <role> <canonical> <repository>
+#   login <repository>
+#
+# Never falls back to Docker Hub on its own: a failed ACR pull or check fails.
+set -euo pipefail
+
+# The core's catalog v2 schema, registries.acr (core #355).
+ACR_REPOSITORY_RE='^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\.azurecr\.io/[a-z0-9._/-]+$'
+CANONICAL_RE='^docker\.io/[a-z0-9][a-z0-9_-]*/cna(:[A-Za-z0-9_.-]+)(@sha256:[0-9a-f]{64})$'
+SBOM_PREDICATE='https://spdx.dev/Document'
+# The fixed user name ACR documents for a token from `az acr login
+# --expose-token`; the token itself is the password.
+ACR_TOKEN_USERNAME='00000000-0000-0000-0000-000000000000'
+
+DOCKER_BIN="${DOCKER_BIN:-docker}"
+AZ_BIN="${AZ_BIN:-az}"
+VERIFY_SIGNATURE_BIN="${VERIFY_SIGNATURE_BIN:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/verify_image_signature.sh}"
+
+fail() {
+  echo "::error::$*" >&2
+  exit 1
+}
+
+check_repository() {
+  local repository="$1"
+  [[ -z "$repository" || "$repository" =~ $ACR_REPOSITORY_RE ]] \
+    || fail "'${repository}' is not an ACR repository (<name>.azurecr.io/<repository> or <name>-<hash>.azurecr.io/<repository>)."
+}
+
+resolve_repository() {
+  local configured="${VENDOR_ACR_REPOSITORY:-}" fallback="${IMAGE_REGISTRY_FALLBACK:-}"
+  check_repository "$configured"
+  case "$fallback" in
+    dockerhub) echo "::warning::IMAGE_REGISTRY_FALLBACK=dockerhub: deploying from Docker Hub by explicit choice." >&2; return 0 ;;
+    "") ;;
+    *) fail "IMAGE_REGISTRY_FALLBACK is '${fallback}': expected 'dockerhub' or unset. Refusing rather than guessing the registry." ;;
+  esac
+  if [ "${DEPLOY_MODE:-}" = "rollback" ]; then
+    local dir="${CATALOG_DIR:?CATALOG_DIR is required for a rollback}" api="${EFFECTIVE_API_IMAGE:?}" web="${EFFECTIVE_WEB_IMAGE:?}"
+    local found="" count=0 file value
+    shopt -s nullglob
+    for file in "$dir"/*.json; do
+      # "match:<repository>" for a record of this release, nothing otherwise;
+      # an unreadable record is skipped, as resolve_rollback_target.py does.
+      value="$(jq -r --arg a "$api" --arg w "$web" \
+        'if type == "object" and .api_image == $a and .web_image == $w then "match:" + ((.image_repository // "") | tostring) else empty end' \
+        "$file" 2>/dev/null)" || continue
+      [ -n "$value" ] || continue
+      value="${value#match:}"
+      if [ "$count" -gt 0 ] && [ "$value" != "$found" ]; then
+        fail "The release catalog records the rollback target in more than one registry ('${found:-Docker Hub}' and '${value:-Docker Hub}'). Set IMAGE_REGISTRY_FALLBACK=dockerhub or repair the records."
+      fi
+      found="$value"
+      count=$((count + 1))
+    done
+    if [ "$count" -gt 0 ]; then
+      check_repository "$found"
+      printf '%s\n' "$found"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$configured"
+}
+
+effective_ref() {
+  local canonical="$1" repository="$2"
+  [[ "$canonical" =~ $CANONICAL_RE ]] || fail "'${canonical}' is not a pinned docker.io/<ns>/cna:<tag>@sha256:<64 hex> reference."
+  local tag="${BASH_REMATCH[1]}" pinned="${BASH_REMATCH[2]}"
+  check_repository "$repository"
+  if [ -z "$repository" ]; then
+    printf '%s\n' "$canonical"
+  else
+    printf '%s%s%s\n' "$repository" "$tag" "$pinned"
+  fi
+}
+
+# Writes the registry's bytes for <repository>@<digest> to <file> and fails
+# unless they hash to <digest>. `imagetools inspect --raw` may end the
+# document with a newline the registry did not serve, so one trailing newline
+# is also tried; nothing else is.
+fetch_verified() {
+  local reference="$1" digest="$2" file="$3" actual
+  "$DOCKER_BIN" buildx imagetools inspect --raw "$reference" > "$file" \
+    || fail "Could not read ${reference} from the registry (no automatic Docker Hub fallback)."
+  actual="sha256:$(sha256sum < "$file" | cut -d' ' -f1)"
+  if [ "$actual" != "$digest" ] && [ "$(tail -c1 "$file" | od -An -c | tr -d ' ')" = '\n' ]; then
+    head -c -1 "$file" > "$file.trimmed" && mv "$file.trimmed" "$file"
+    actual="sha256:$(sha256sum < "$file" | cut -d' ' -f1)"
+  fi
+  [ "$actual" = "$digest" ] || fail "${reference}: the registry returned content with digest ${actual}, not the pinned ${digest}."
+}
+
+verify() {
+  local role="$1" canonical="$2" repository="$3" reference digest index attestation
+  reference="$(effective_ref "$canonical" "$repository")"
+  if [ -n "$repository" ]; then
+    digest="${reference##*@}"
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    echo "${role}: comparing the ACR copy's digest with ${digest}"
+    fetch_verified "$reference" "$digest" "$work/index.json"
+    index="$work/index.json"
+    attestation="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest] | .[]' "$index")"
+    [ -n "$attestation" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; catalog v2 requires one."
+    local found_sbom="" one
+    while IFS= read -r one; do
+      [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
+      fetch_verified "${repository}@${one}" "$one" "$work/attestation.json"
+      if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
+        found_sbom=1
+      fi
+    done <<< "$attestation"
+    [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); catalog v2 requires one."
+  fi
+  "$VERIFY_SIGNATURE_BIN" "$role" "$reference"
+}
+
+# The registry is named by its login server, not by a bare registry name: the
+# vendor ACR lives in the vendor's subscription, where `az acr login` cannot
+# look it up, and a domain-name-label registry's login server
+# (<name>-<hash>.azurecr.io) is not <name>.azurecr.io. The login server az
+# reports must be the repository's own, or nothing is logged in. The token
+# reaches docker on a pipe, never on a command line.
+login() {
+  local repository="$1" host token_json server
+  [ -n "$repository" ] || return 0
+  check_repository "$repository"
+  host="${repository%%/*}"
+  token_json="$("$AZ_BIN" acr login --name "$host" --expose-token --output json --only-show-errors)" \
+    || fail "Could not get an ACR token for ${host} (the deploy identity needs pull on the vendor registry; no automatic Docker Hub fallback)."
+  server="$(jq -r '.loginServer // empty' <<< "$token_json")"
+  [ "$server" = "$host" ] || fail "az resolved the login server '${server}', not '${host}'; refusing to log in to another registry."
+  jq -er '.accessToken' <<< "$token_json" \
+    | "$DOCKER_BIN" login --username "$ACR_TOKEN_USERNAME" --password-stdin "$host"
+}
+
+command="${1:-}"
+shift || true
+case "$command" in
+  resolve-repository) resolve_repository ;;
+  effective-ref) [ "$#" -eq 2 ] || fail "usage: image_registry.sh effective-ref <canonical> <repository>"; effective_ref "$1" "$2" ;;
+  verify) [ "$#" -eq 3 ] || fail "usage: image_registry.sh verify <role> <canonical> <repository>"; verify "$1" "$2" "$3" ;;
+  login) [ "$#" -eq 1 ] || fail "usage: image_registry.sh login <repository>"; login "$1" ;;
+  *) fail "usage: image_registry.sh resolve-repository | effective-ref | verify | login" ;;
+esac

@@ -297,8 +297,21 @@ jobs:
       - name: Validate and verify the CLI image
         env:
           CLI_IMAGE: ${{ inputs.cli_image }}
+          VENDOR_ACR_REPOSITORY: ${{ vars.VENDOR_ACR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
         run: |
           set -euo pipefail
+
+          # Registry catalog v2 (core CORE #355, AZURE #134). 320 takes the CLI
+          # as a pinned docker.io input, not from the catalog, and its Azure
+          # session has no pull on the vendor ACR, so the CLI is pulled from
+          # Docker Hub. With a vendor ACR repository configured that is the
+          # contract's fallback, which must be chosen explicitly rather than
+          # taken silently (the AWS sibling's 320 does the same, AWS #174).
+          if [ -n "${VENDOR_ACR_REPOSITORY:-}" ] && [ "${IMAGE_REGISTRY_FALLBACK:-}" != "dockerhub" ]; then
+            echo "::error::VENDOR_ACR_REPOSITORY is set, but 320 does not pull from ACR yet. Set IMAGE_REGISTRY_FALLBACK=dockerhub to publish with the Docker Hub copy."
+            exit 1
+          fi
 
           # The CLI image carries no role prefix in its tag (CLAUDE.md contract
           # item 1: `cna:sha-<7>`, unlike `cna:<role>-sha-<7>`), so this is the

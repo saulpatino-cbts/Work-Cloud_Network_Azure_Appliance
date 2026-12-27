@@ -189,11 +189,15 @@ jobs:
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # No job outputs. This job used to export the ALZ diagnostics detection as
-    # `manage_diagnostic_settings`, and no downstream job ever consumed it —
-    # the wiring is deliberately absent, for the reason given above the
-    # "Terraform plan (platform)" step. An output nothing reads reads like a
-    # switch that works, so it is gone (issue #85).
+    # One job output: the image registry this job verified the images in
+    # (catalog v2, AZURE #134), which the plan and apply jobs pass to
+    # Terraform and record in the release manifest. This job used to export
+    # the ALZ diagnostics detection as `manage_diagnostic_settings`, and no
+    # downstream job ever consumed it -- the wiring is deliberately absent, for
+    # the reason given above the "Terraform plan (platform)" step. An output
+    # nothing reads reads like a switch that works, so it is gone (issue #85).
+    outputs:
+      image_repository: ${{ steps.image_registry.outputs.repository }}
     defaults:
       run:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
@@ -408,6 +412,29 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Registry catalog v2 (core CORE #355, AZURE #134). The references above
+      # stay the canonical docker.io form the core publishes; this decides
+      # which registry the Container Apps pull the same tag and digest from.
+      # The vendor ACR repository (repository variable VENDOR_ACR_REPOSITORY,
+      # the core's `registries.acr`) wins when it is set; Docker Hub is used
+      # when it is unset or when IMAGE_REGISTRY_FALLBACK is the literal
+      # `dockerhub` -- the contract's explicit, bounded fallback; there is no
+      # automatic one. A rollback deploys from the registry its release record
+      # names, and a record from before catalog v2 names none, so it comes
+      # from Docker Hub.
+      - name: Resolve the image registry (catalog v2)
+        id: image_registry
+        env:
+          DEPLOY_MODE: ${{ inputs.deploy_mode }}
+          VENDOR_ACR_REPOSITORY: ${{ vars.VENDOR_ACR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          REPOSITORY="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh resolve-repository)"
+          echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}" >> "$GITHUB_STEP_SUMMARY"
+
       # Schema floor (AZURE #127, CORE #166). A deploy swaps the images and
       # leaves the database alone, and some core migrations cannot be run
       # backwards: 20261213000017 dropped three Account columns, so every image
@@ -526,6 +553,7 @@ jobs:
           echo "Password: OK"
 
       - name: Validate Docker Hub image pull access
+        if: steps.image_registry.outputs.repository == ''
         env:
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -558,11 +586,34 @@ jobs:
       # foreign image stops the release here, before any plan. Runs right after
       # the pull-access step so cosign reuses its `docker login`.
       - name: Verify image signatures and provenance
+        if: steps.image_registry.outputs.repository == ''
         run: |
           set -euo pipefail
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh web      "$EFFECTIVE_WEB_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      # Catalog v2, ACR (AZURE #134). The copy in the vendor registry is
+      # checked where the Container Apps will pull it: each manifest's digest
+      # is compared with the pinned one, a BuildKit SPDX SBOM must be attached,
+      # and verify_image_signature.sh checks the signer identity, the SLSA
+      # provenance and (when REQUIRE_SIGNED_IMAGE_ROLE is `true`) the role
+      # annotation against the ACR reference -- signatures are referrers and
+      # are scoped to the registry that stores them. The deploy identity needs
+      # pull (AcrPull) on the vendor registry, which is in the vendor's
+      # subscription (README, Image registry). Nothing falls back to Docker Hub
+      # here.
+      - name: Verify the ACR copies, SBOMs, signatures and provenance
+        if: steps.image_registry.outputs.repository != ''
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+        run: |
+          set -euo pipefail
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          "$REGISTRY" login "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" "$IMAGE_REPOSITORY"
 
       - name: Resolve Terraform backend targets
         env:
@@ -669,6 +720,7 @@ jobs:
       api_image: ${{ steps.resolve_images.outputs.api_image }}
       web_image: ${{ steps.resolve_images.outputs.web_image }}
       migrator_image: ${{ steps.resolve_images.outputs.migrator_image }}
+      image_repository: ${{ needs.policy-gates.outputs.image_repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -1017,7 +1069,14 @@ jobs:
       #
       # ai_mode is the one app-facing value the platform root does declare: in
       # byo-api it opens firewall egress to the bring-your-own AI providers.
+      # The image registry (AZURE #134) is the other: the Container Apps pull
+      # through this root's firewall, so in ACR mode it allows the login server
+      # and the data endpoints the owner names. It is the registry
+      # policy-gates verified in -- the same value the workload plans receive.
       - name: Terraform plan (platform)
+        env:
+          TF_VAR_image_repository: ${{ needs.policy-gates.outputs.image_repository }}
+          TF_VAR_image_registry_data_endpoints: ${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}
         run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
 
       # Workload = compute, database, identity, AI, Front Door. It owns every app
@@ -1055,10 +1114,15 @@ jobs:
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
+          TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
+          IMAGE_REPOSITORY: ${{ needs.policy-gates.outputs.image_repository }}
         run: |
           [ -n "$TF_VAR_local_admin_password" ] || unset TF_VAR_local_admin_password
+          # AZURE #134: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1121,6 +1185,10 @@ jobs:
             -var="secret_expiration_date=${SECRET_EXPIRY}"
 
       - name: Create deployment manifest
+        env:
+          # AZURE #134: empty = Docker Hub. A rollback reads it back to pull the
+          # release from the registry it was verified and deployed from.
+          IMAGE_REPOSITORY: ${{ needs.policy-gates.outputs.image_repository }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.deployment-catalog/${ENVIRONMENT}"
           # Built with jq from env vars so no dispatch-supplied value is
@@ -1134,6 +1202,7 @@ jobs:
             --arg api_image "$EFFECTIVE_API_IMAGE" \
             --arg web_image "$EFFECTIVE_WEB_IMAGE" \
             --arg migrator_image "$EFFECTIVE_MIGRATOR_IMAGE" \
+            --arg image_repository "$IMAGE_REPOSITORY" \
             --arg commit_sha "$GITHUB_SHA" \
             --arg workflow_run_id "$GITHUB_RUN_ID" \
             --arg foundry_check "$FOUNDRY_CHECK_STATUS" \
@@ -1147,6 +1216,7 @@ jobs:
               api_image: $api_image,
               web_image: $web_image,
               migrator_image: $migrator_image,
+              image_repository: $image_repository,
               commit_sha: $commit_sha,
               workflow_run_id: $workflow_run_id,
               approval_status: "pending",
@@ -1444,9 +1514,14 @@ jobs:
       # The plan job no longer uploads a tfplan artifact — a saved plan file
       # stores every variable value in plaintext (DEVOPS-002). Re-plan the
       # platform here so the apply below has a fresh, in-job plan; the destructive
-      # -plan guard runs on it exactly as before. ai_mode is the only platform
-      # variable; everything else is defaulted or workload-scoped.
+      # -plan guard runs on it exactly as before. ai_mode and the image
+      # registry (AZURE #134, same sources as the plan job's platform plan) are
+      # the platform's app-facing variables; everything else is defaulted or
+      # workload-scoped.
       - name: Terraform plan (platform) — re-plan for apply
+        env:
+          TF_VAR_image_repository: ${{ needs.plan.outputs.image_repository }}
+          TF_VAR_image_registry_data_endpoints: ${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}
         run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
 
       # This job only PLANS the workload, so its token reads where `apply`'s
@@ -1554,10 +1629,15 @@ jobs:
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
+          TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           [ -n "$TF_VAR_local_admin_password" ] || unset TF_VAR_local_admin_password
+          # AZURE #134: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1967,10 +2047,15 @@ jobs:
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          # AZURE #134: "" leaves the vendor ACR AcrPull grant to the owner.
+          TF_VAR_image_registry_scope_id: ${{ vars.IMAGE_REGISTRY_SCOPE_ID }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           TF_VAR_local_admin_password: ${{ secrets.LOCAL_ADMIN_PASSWORD }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           [ -n "$TF_VAR_local_admin_password" ] || unset TF_VAR_local_admin_password
+          # AZURE #134: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -2134,21 +2219,64 @@ jobs:
       # stops the run before any app changes. A greenfield environment has no
       # database yet: its migration runs once, after the apply, from the
       # aliased copies of the same two steps below.
+      #
+      # Catalog v2 (AZURE #134). In ACR mode the migration job pulls the
+      # verified ACR copy as the workload's user-assigned identity. Before the
+      # apply that pull can only work if the live environment already pulls from
+      # this repository: on a switch from Docker Hub (or from another ACR
+      # repository) the AcrPull grant Terraform may make, its propagation wait
+      # and the platform's firewall opening for the registry are all part of
+      # this release, so a pre-apply pull would fail -- and, failing before the
+      # apply, fail every rerun the same way. Such a release migrates after the
+      # apply instead, on the post-apply path a greenfield environment takes,
+      # from the same verified reference. The Docker Hub copy is not pulled here
+      # instead: ACR mode never verifies it, and nothing unverified runs.
+      # Only a live image that was read and names another registry defers. A
+      # read that fails (no web_name output, az exits non-zero) or is ambiguous
+      # (not exactly one cna-api image) fails the step: deferring on it would
+      # roll new images onto the old schema in a steady-state ACR environment
+      # (#164). Greenfield (no database in state) is decided before any read.
       - name: Export existing resource IDs for the pre-apply migration
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           RG=$(terraform output -raw resource_group_name 2>/dev/null || true)
           CAE_ID=$(terraform output -raw container_app_environment_id 2>/dev/null || true)
           DB_SERVER=$(terraform output -raw database_server_name 2>/dev/null || true)
           if [ -n "$RG" ] && [ -n "$CAE_ID" ] && [ -n "$DB_SERVER" ] \
             && terraform output -raw database_connection_string > /dev/null 2>&1; then
-            {
-              echo "MIGRATION_RESOURCE_GROUP_NAME=$RG"
-              echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CAE_ID"
-              echo "MIGRATION_DATABASE_SERVER_NAME=$DB_SERVER"
-              echo "CNA_MIGRATION_READY=true"
-            } >> "$GITHUB_ENV"
-            echo "Existing environment: migrating before the workload apply."
+            PRE_APPLY_PULL=true
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              if ! WEB_APP=$(terraform output -raw web_name 2>/dev/null) || [ -z "$WEB_APP" ]; then
+                echo "::error::The workload state has a database but no web_name output, so the live cna-api image cannot be read. Not deferring the migration on an unread registry (AZURE #134)."
+                exit 1
+              fi
+              API_APP="${WEB_APP/-ca-web/-ca-api}"
+              if ! LIVE_CONTAINERS=$(az containerapp show --name "$API_APP" --resource-group "$RG" \
+                --query properties.template.containers --output json); then
+                echo "::error::az containerapp show failed for ${API_APP} in ${RG}, so the live cna-api image cannot be read. Not deferring the migration on an unread registry; rerun the job (AZURE #134)."
+                exit 1
+              fi
+              if ! LIVE_API_IMAGE=$(jq -er 'map(select(.name == "cna-api")) | if length == 1 then .[0].image else error("\(length) cna-api containers") end' <<< "$LIVE_CONTAINERS") \
+                || [ -z "$LIVE_API_IMAGE" ]; then
+                echo "::error::${API_APP} does not have exactly one cna-api container with an image, so its live registry is ambiguous. Not deferring the migration on an unread registry (AZURE #134)."
+                exit 1
+              fi
+              if [[ "$LIVE_API_IMAGE" != "${IMAGE_REPOSITORY}:"* ]]; then
+                PRE_APPLY_PULL=false
+                echo "::notice::The live cna-api pulls '${LIVE_API_IMAGE}', not from ${IMAGE_REPOSITORY}: this release switches registry, so the workload identity's pull from it is not yet in place. The migration runs after the workload apply, from the same verified ACR reference (AZURE #134)."
+              fi
+            fi
+            if [ "$PRE_APPLY_PULL" = "true" ]; then
+              {
+                echo "MIGRATION_RESOURCE_GROUP_NAME=$RG"
+                echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CAE_ID"
+                echo "MIGRATION_DATABASE_SERVER_NAME=$DB_SERVER"
+                echo "CNA_MIGRATION_READY=true"
+              } >> "$GITHUB_ENV"
+              echo "Existing environment: migrating before the workload apply."
+            fi
           else
             echo "::notice::No database in the workload state yet (greenfield): the migration runs after the workload apply."
           fi
@@ -2188,6 +2316,9 @@ jobs:
           RESOURCE_GROUP_NAME: ${{ env.MIGRATION_RESOURCE_GROUP_NAME }}
           CONTAINER_APP_ENVIRONMENT_ID: ${{ env.MIGRATION_CONTAINER_APP_ENVIRONMENT_ID }}
           MIGRATOR_IMAGE_OUT: ${{ steps.migrator_image.outputs.image }}
+          # AZURE #134: empty = Docker Hub; else the ACR repository policy-gates
+          # verified the migrator image in.
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           DB_URL=$(terraform output -raw database_connection_string)
           # Empty when the break-glass local admin secret hasn't been bootstrapped
@@ -2214,6 +2345,19 @@ jobs:
           if [[ -z "$MIGRATOR_IMAGE" || "$MIGRATOR_IMAGE" == *"quickstart"* || "$MIGRATOR_IMAGE" == *"k8se"* ]]; then
             echo "::error::Refusing to run migration with image '$MIGRATOR_IMAGE' — resolve step must have failed."
             exit 1
+          fi
+
+          # Catalog v2 (AZURE #134). In ACR mode both job manifests below pull
+          # the ACR copy policy-gates verified -- the same tag and digest -- and
+          # authenticate with the workload's user-assigned identity, which holds
+          # AcrPull on the vendor registry (README, Image registry). No Docker Hub
+          # credential is written into either manifest then. With
+          # IMAGE_REPOSITORY empty the manifests are exactly the Docker Hub ones.
+          REGISTRY_IDENTITY_ID=""
+          if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+            MIGRATOR_IMAGE="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh effective-ref "$MIGRATOR_IMAGE" "$IMAGE_REPOSITORY")"
+            REGISTRY_IDENTITY_ID=$(terraform output -raw managed_identity_id)
+            echo "Migrator image (ACR): $MIGRATOR_IMAGE"
           fi
 
           # Quote an arbitrary value as a YAML single-quoted scalar. Inside
@@ -2257,23 +2401,15 @@ jobs:
             echo "::notice::Database reachability probe skipped — ${PROBE_SKIP}. This says nothing about whether the database is reachable; the migration job below is the gate."
           else
             PROBE_YAML="$(mktemp)"
+            # Catalog v2 (AZURE #134): the registry, its credential and the pull
+            # identity depend on the registry mode, so they are appended after
+            # this block, which stays the mode-independent document (the
+            # container spec ContainerProbeInterpreterTests reconstructs).
+            # `configuration` is therefore the last key of `properties`; YAML
+            # key order means nothing to `az`.
             {
               echo "properties:"
               echo "  environmentId: \"${CAE_ID}\""
-              echo "  configuration:"
-              echo "    triggerType: Manual"
-              echo "    replicaTimeout: 30"
-              echo "    replicaRetryLimit: 0"
-              echo "    manualTriggerConfig:"
-              echo "      replicaCompletionCount: 1"
-              echo "      parallelism: 1"
-              echo "    registries:"
-              echo "    - server: docker.io"
-              echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
-              echo "      passwordSecretRef: dockerhub-password"
-              echo "    secrets:"
-              echo "    - name: dockerhub-password"
-              echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
               echo "  template:"
               echo "    containers:"
               echo "    - image: \"${MIGRATOR_IMAGE}\""
@@ -2305,7 +2441,36 @@ jobs:
               echo "      resources:"
               echo "        cpu: 0.25"
               echo "        memory: 0.5Gi"
+              echo "  configuration:"
+              echo "    triggerType: Manual"
+              echo "    replicaTimeout: 30"
+              echo "    replicaRetryLimit: 0"
+              echo "    manualTriggerConfig:"
+              echo "      replicaCompletionCount: 1"
+              echo "      parallelism: 1"
             } > "$PROBE_YAML"
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              # The probe has no secret of its own: in ACR mode it has none.
+              {
+                echo "    registries:"
+                echo "    - server: \"${IMAGE_REPOSITORY%%/*}\""
+                echo "      identity: \"${REGISTRY_IDENTITY_ID}\""
+                echo "identity:"
+                echo "  type: UserAssigned"
+                echo "  userAssignedIdentities:"
+                echo "    \"${REGISTRY_IDENTITY_ID}\": {}"
+              } >> "$PROBE_YAML"
+            else
+              {
+                echo "    registries:"
+                echo "    - server: docker.io"
+                echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
+                echo "      passwordSecretRef: dockerhub-password"
+                echo "    secrets:"
+                echo "    - name: dockerhub-password"
+                echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
+              } >> "$PROBE_YAML"
+            fi
             if ! az containerapp job create --name "$PROBE_JOB" --resource-group "$RG" --yaml "$PROBE_YAML" --only-show-errors > /dev/null; then
               echo "::warning::Could not create the probe job $PROBE_JOB — the manifest was rejected (error above). Skipping the reachability probe; the migration job below is the gate."
               rm -f "$PROBE_YAML"
@@ -2433,6 +2598,12 @@ jobs:
           # the probe manifest above is: the run block's indentation must not
           # leak into the generated file's top-level YAML keys.
           {
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              echo "identity:"
+              echo "  type: UserAssigned"
+              echo "  userAssignedIdentities:"
+              echo "    \"${REGISTRY_IDENTITY_ID}\": {}"
+            fi
             echo "properties:"
             echo "  environmentId: \"${CAE_ID}\""
             echo "  configuration:"
@@ -2443,12 +2614,19 @@ jobs:
             echo "      replicaCompletionCount: 1"
             echo "      parallelism: 1"
             echo "    registries:"
-            echo "    - server: docker.io"
-            echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
-            echo "      passwordSecretRef: dockerhub-password"
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              echo "    - server: \"${IMAGE_REPOSITORY%%/*}\""
+              echo "      identity: \"${REGISTRY_IDENTITY_ID}\""
+            else
+              echo "    - server: docker.io"
+              echo "      username: $(yaml_sq "${DOCKERHUB_USERNAME}")"
+              echo "      passwordSecretRef: dockerhub-password"
+            fi
             echo "    secrets:"
-            echo "    - name: dockerhub-password"
-            echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
+            if [ -z "${IMAGE_REPOSITORY:-}" ]; then
+              echo "    - name: dockerhub-password"
+              echo "      value: $(yaml_sq "${DOCKERHUB_PASSWORD}")"
+            fi
             echo "    - name: db-url"
             echo "      value: $(yaml_sq "${DB_URL}")"
             if [ -n "$LOCAL_ADMIN_PASSWORD_HASH" ]; then
@@ -2599,7 +2777,8 @@ jobs:
           fi
           bash ${{ github.workspace }}/scripts/ci/approve_frontdoor_private_link.sh
 
-      # Greenfield only: nothing existed to migrate before the apply.
+      # Greenfield, or a release that switches the workload to an ACR
+      # repository (AZURE #134): nothing was migrated before the apply.
       - name: Export resource IDs for a greenfield migration
         if: env.CNA_MIGRATION_DONE != 'true'
         env:
@@ -2727,6 +2906,9 @@ jobs:
           CONTAINER_APP_ENVIRONMENT_ID: ${{ steps.export_ids.outputs.container_app_environment_id }}
           PRIVATE_ENDPOINT_SUBNET_PREFIX: ${{ steps.export_ids.outputs.private_endpoint_subnet_prefix }}
           WEB_CONTAINER_APP_NAME: ${{ steps.export_ids.outputs.web_container_app_name }}
+          # AZURE #134: empty = Docker Hub; else the ACR repository policy-gates
+          # verified the api image in.
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           RG="${RESOURCE_GROUP_NAME}"
           CAE_ID="${CONTAINER_APP_ENVIRONMENT_ID}"
@@ -2759,10 +2941,21 @@ jobs:
           fi
 
           JOB="job-aiprobe-${{ github.run_id }}"
+          # Catalog v2 (AZURE #134): the same api image cna-api runs, from the
+          # same registry. In ACR mode the job's own user-assigned identity
+          # (below) pulls it, and no Docker Hub credential is written.
+          API_PULL_IMAGE="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh effective-ref "$EFFECTIVE_API_IMAGE" "$IMAGE_REPOSITORY")" || {
+            echo "::error::Could not form the probe's api image reference."
+            record
+            exit 0
+          }
           PROBE_B64=$(base64 -w0 "$GITHUB_WORKSPACE/scripts/ci/probe_foundry_path.py")
           # Built line-by-line like the migration probe: a heredoc would inherit
           # this run block's indentation into the manifest's top-level keys.
           JOB_YAML="$(mktemp)"
+          # Catalog v2 (AZURE #134): the registry block depends on the registry
+          # mode and is appended after this mode-independent document, so
+          # `configuration` is the last key of `properties`.
           {
             echo "identity:"
             echo "  type: UserAssigned"
@@ -2770,23 +2963,9 @@ jobs:
             echo "    \"${IDENTITY_ID}\": {}"
             echo "properties:"
             echo "  environmentId: \"${CAE_ID}\""
-            echo "  configuration:"
-            echo "    triggerType: Manual"
-            echo "    replicaTimeout: 180"
-            echo "    replicaRetryLimit: 0"
-            echo "    manualTriggerConfig:"
-            echo "      replicaCompletionCount: 1"
-            echo "      parallelism: 1"
-            echo "    registries:"
-            echo "    - server: docker.io"
-            echo "      username: \"${DOCKERHUB_USERNAME}\""
-            echo "      passwordSecretRef: dockerhub-password"
-            echo "    secrets:"
-            echo "    - name: dockerhub-password"
-            echo "      value: \"${DOCKERHUB_PASSWORD}\""
             echo "  template:"
             echo "    containers:"
-            echo "    - image: \"${EFFECTIVE_API_IMAGE}\""
+            echo "    - image: \"${API_PULL_IMAGE}\""
             echo "      name: \"${JOB}\""
             echo "      command:"
             echo "      - /bin/sh"
@@ -2809,7 +2988,31 @@ jobs:
             echo "      resources:"
             echo "        cpu: 0.5"
             echo "        memory: 1Gi"
+            echo "  configuration:"
+            echo "    triggerType: Manual"
+            echo "    replicaTimeout: 180"
+            echo "    replicaRetryLimit: 0"
+            echo "    manualTriggerConfig:"
+            echo "      replicaCompletionCount: 1"
+            echo "      parallelism: 1"
           } > "$JOB_YAML"
+          if [ -n "$IMAGE_REPOSITORY" ]; then
+            {
+              echo "    registries:"
+              echo "    - server: \"${IMAGE_REPOSITORY%%/*}\""
+              echo "      identity: \"${IDENTITY_ID}\""
+            } >> "$JOB_YAML"
+          else
+            {
+              echo "    registries:"
+              echo "    - server: docker.io"
+              echo "      username: \"${DOCKERHUB_USERNAME}\""
+              echo "      passwordSecretRef: dockerhub-password"
+              echo "    secrets:"
+              echo "    - name: dockerhub-password"
+              echo "      value: \"${DOCKERHUB_PASSWORD}\""
+            } >> "$JOB_YAML"
+          fi
           if ! az containerapp job create --name "$JOB" --resource-group "$RG" --yaml "$JOB_YAML" --only-show-errors > /dev/null; then
             rm -f "$JOB_YAML"
             echo "::error::Could not create the probe job $JOB."

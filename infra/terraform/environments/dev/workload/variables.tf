@@ -442,3 +442,27 @@ variable "azure_dns_zone_id" {
     error_message = "azure_dns_zone_id must be null or a non-empty Azure DNS zone resource ID."
   }
 }
+
+variable "image_repository" {
+  description = "The core's catalog v2 vendor ACR repository (<registry>[-<hash>].azurecr.io/<name>) the images are pulled from by digest, or \"\" for Docker Hub (AZURE #134). Set by 210 from VENDOR_ACR_REPOSITORY, or from the release record on a rollback."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_repository == "" || can(regex("^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\\.azurecr\\.io/[a-z0-9._/-]+$", var.image_repository))
+    error_message = "image_repository must be \"\" (Docker Hub) or an ACR repository reference: <registry>[-<hash>].azurecr.io/<name>."
+  }
+}
+
+variable "image_registry_scope_id" {
+  description = "Resource ID of the vendor ACR (or a narrower scope within it) on which Terraform grants the Container Apps identity AcrPull, or \"\" to leave that grant to the owner (AZURE #134). Set by 210 and the drift plans from the IMAGE_REGISTRY_SCOPE_ID repository variable."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_registry_scope_id == "" || can(regex("(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/]+/providers/Microsoft\\.ContainerRegistry/registries/[A-Za-z0-9]{5,50}(/.+)?$", var.image_registry_scope_id))
+    error_message = "image_registry_scope_id must be \"\" or an ACR resource ID: /subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>[/...]."
+  }
+}
