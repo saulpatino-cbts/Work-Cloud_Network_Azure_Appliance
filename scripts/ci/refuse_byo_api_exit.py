@@ -13,15 +13,30 @@ CNA_BYO_EXIT_CONFIRMED set to exactly `true` (the owner decision on AWS #243,
 adopted for #198; the same confirm-then-proceed pattern as the keyring
 confirmations).
 
-The deployed mode is read from two records, and either one naming byo-api is
+The deployed mode is read from three sources, and any one naming byo-api is
 enough to count as leaving it:
 
 * the workload state's `ai_mode` output (stdin, `terraform state pull` in the
   workload root);
 * the release catalog's latest record (CATALOG_FILE, `.ai_mode`), which is
-  what 230 and the drift plans replay.
+  what 230 and the drift plans replay;
+* the live web and api Container Apps (AZURE #201, mirror of AWS #245): the
+  app template and every ACTIVE revision's template, read by the workflow with
+  `az containerapp show` and `az containerapp revision list --all` and passed
+  in with --live-dir/--live-app. The state and the catalog are both written by
+  an apply, so a failed apply can leave them saying saas while BYO-capable
+  replicas still run; the live templates are what is actually serving.
+  Inactive revisions are ignored. The parsing lives in container_app_mode.py.
 
-A greenfield (empty state, no catalog record) passes; a state with no resources
+For each --live-app NAME the workflow writes NAME.show.{json,err,rc} and
+NAME.revisions.{json,err,rc} into --live-dir: the az stdout, stderr and exit
+code. An exit code of 0 needs the JSON az returns; a non-zero code whose stderr
+names ResourceNotFound or ResourceGroupNotFound is an app that does not exist
+(greenfield); any other failure, a missing file or unparseable output fails
+closed. Only the mode and app or revision names are ever printed, never another
+environment value.
+
+A greenfield (empty state, no catalog record, no live app) passes; a state with no resources
 that still carries an `ai_mode` output is judged by that output, and an unknown
 value there fails closed. A state with resources
 but no readable `ai_mode` output, or a catalog record that is not JSON, fails
@@ -33,17 +48,22 @@ Environment:
                           value fails the run.
   CATALOG_FILE            path of the release catalog's latest.json; may be absent.
   STATE_LABEL             optional name for messages.
+
+Arguments (optional; 210 passes them when AI_MODE is saas):
+  --live-dir DIR          directory holding the az reads described above.
+  --live-app NAME         a live web or api Container App; repeat for each.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
 from pathlib import Path
 
-SAAS = "saas"
-BYO = "byo-api"
+from container_app_mode import BYO, SAAS, Refusal, live_byo_sources
+
 CONFIRM_VARIABLE = "CNA_BYO_EXIT_CONFIRMED"
 
 RECOVERY = (
@@ -55,10 +75,6 @@ RECOVERY = (
     "for prod), run 210 with ai_mode=saas, and delete the variable once the release has succeeded "
     "(README 'Leaving `byo-api`')."
 )
-
-
-class Refusal(Exception):
-    """A reason to refuse the release."""
 
 
 def parse_confirmation(value: str) -> bool:
@@ -113,29 +129,37 @@ def catalog_mode(path: str):
     return mode
 
 
-def check(requested: str, confirmation: str, raw_state: str, catalog_path: str) -> tuple:
-    """Return (informational lines, whether a `true` confirmation went unused); raise Refusal to refuse."""
+def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, live=("", ())) -> tuple:
+    """Return (informational lines, whether a `true` confirmation went unused); raise Refusal to refuse.
+
+    `live` is the (directory, app names) pair of the az reads; the default reads no live app.
+    """
     confirmed = parse_confirmation(confirmation)
     if requested not in (SAAS, BYO):
         raise Refusal(f"the requested ai_mode `{requested}` is neither `{SAAS}` nor `{BYO}`.")
     recorded = {"workload state": state_mode(raw_state), "release catalog": catalog_mode(catalog_path)}
     leaving = [source for source, mode in recorded.items() if mode == BYO]
+    leaving += live_byo_sources(*live)
     if requested != SAAS or not leaving:
         return ["this release does not leave byo-api."], confirmed
     if not confirmed:
         raise Refusal(
-            "ai_mode would change from byo-api (recorded in the "
-            + " and ".join(leaving)
+            "ai_mode would change from byo-api (per the "
+            + " and the ".join(leaving)
             + ") to saas, and nothing confirms that the stored BYO AI credentials were removed. "
             + RECOVERY
         )
     return [
-        f"ai_mode changes byo-api -> saas; {CONFIRM_VARIABLE}=true confirms the BYO credentials were removed. "
-        "Delete the variable after this release."
+        f"ai_mode changes byo-api -> saas (per the {' and the '.join(leaving)}); {CONFIRM_VARIABLE}=true "
+        "confirms the BYO credentials were removed. Delete the variable after this release."
     ], False
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--live-dir", default="", help="directory holding the az reads of the live apps")
+    parser.add_argument("--live-app", action="append", default=[], help="a live web or api Container App name")
+    args = parser.parse_args(argv)
     label = os.environ.get("STATE_LABEL", "state")
     try:
         raw = sys.stdin.read()
@@ -148,6 +172,7 @@ def main() -> int:
             os.environ.get(CONFIRM_VARIABLE, ""),
             raw,
             os.environ.get("CATALOG_FILE", ""),
+            (args.live_dir, args.live_app),
         )
     except Refusal as refusal:
         print(f"::error::{label}: BYO exit guard refused: {refusal}", file=sys.stderr)

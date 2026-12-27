@@ -1663,8 +1663,17 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
-      # AZURE #198 (AWS #243): refuse a release that leaves byo-api (state or
-      # release catalog says byo-api, ai_mode=saas requested) until a human
+      # The BYO exit guard below reads the live Container Apps (AZURE #201)
+      # with the containerapp CLI extension; the apply job reuses this step.
+      - &ensure-containerapp-extension
+        name: Ensure az containerapp extension
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          az extension add --name containerapp --upgrade --only-show-errors
+
+      # AZURE #198 (AWS #243): refuse a release that leaves byo-api (state,
+      # release catalog or, AZURE #201, a live web/api template or active
+      # revision says byo-api, ai_mode=saas requested) until a human
       # confirms the stored BYO AI credentials were removed on Admin -> AI
       # Engine while still in byo-api: CNA_BYO_EXIT_CONFIRMED is exactly
       # `true`. Empty or `false` refuses; any other value fails the run. Read
@@ -1677,9 +1686,48 @@ jobs:
           CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
           CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
           STATE_LABEL: ${{ inputs.environment }}/workload
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
         run: |
           set -euo pipefail
-          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+          LIVE_ARGS=()
+          if [ "$AI_MODE" = "saas" ]; then
+            # AZURE #201: the live web and api templates and their active
+            # revisions are the third source. Names come from the workload
+            # state, else from the same RG derivation as the Key Vault step.
+            # `output -raw` prints a warning to stdout and exits 0 on an empty
+            # state (hashicorp/terraform#32384), so read the JSON map instead.
+            OUTPUTS=$(terraform output -json 2>/dev/null || true)
+            RG=$(jq -r '.resource_group_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            WEB_APP=$(jq -r '.web_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            if [ -z "$RG" ] || [ -z "$WEB_APP" ]; then
+              if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
+                WORKLOAD_RG="${TFSTATE_RESOURCE_GROUP%-tfstate}"
+              elif [[ -n "$REGION_SHORT" ]]; then
+                WORKLOAD_RG="rg-cna-${ENVIRONMENT}-${REGION_SHORT}"
+              else
+                echo "::error::AZURE_REGION_SHORT is required when TFSTATE_RESOURCE_GROUP is not set and the workload state names no apps."
+                exit 1
+              fi
+              RG="${RG:-$WORKLOAD_RG}"
+              WEB_APP="${WEB_APP:-${WORKLOAD_RG#rg-}-ca-web}"
+            fi
+            API_APP="${WEB_APP/-ca-web/-ca-api}"
+            LIVE_DIR="$RUNNER_TEMP/byo-exit-live"
+            rm -rf "$LIVE_DIR"
+            mkdir -p "$LIVE_DIR"
+            trap 'rm -rf "$LIVE_DIR"' EXIT
+            for APP in "$WEB_APP" "$API_APP"; do
+              for READ in show revisions; do
+                if [ "$READ" = show ]; then READ_CMD=(az containerapp show); else READ_CMD=(az containerapp revision list --all); fi
+                RC=0
+                "${READ_CMD[@]}" --name "$APP" --resource-group "$RG" --output json \
+                  > "$LIVE_DIR/$APP.$READ.json" 2> "$LIVE_DIR/$APP.$READ.err" || RC=$?
+                echo "$RC" > "$LIVE_DIR/$APP.$READ.rc"
+              done
+            done
+            LIVE_ARGS=(--live-dir "$LIVE_DIR" --live-app "$WEB_APP" --live-app "$API_APP")
+          fi
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" "${LIVE_ARGS[@]}"
 
       # Refuse before platform changes can close the still-BYO API's egress.
       # The later saved workload plan cannot protect an earlier platform apply.
@@ -1958,10 +2006,7 @@ jobs:
       # which lives in the containerapp CLI extension (NOT in core az). GitHub-hosted
       # runners ship the Azure CLI without it, so install it here every run; the
       # deploy must never die mid-apply with "unrecognized arguments: job".
-      - name: Ensure az containerapp extension
-        run: |
-          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
-          az extension add --name containerapp --upgrade --only-show-errors
+      - *ensure-containerapp-extension
 
       - name: Resolve Terraform backend targets
         env:
@@ -2389,9 +2434,48 @@ jobs:
           CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
           CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
           STATE_LABEL: ${{ inputs.environment }}/workload
+          REGION_SHORT: ${{ vars.AZURE_REGION_SHORT }}
         run: |
           set -euo pipefail
-          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+          LIVE_ARGS=()
+          if [ "$AI_MODE" = "saas" ]; then
+            # AZURE #201: the live web and api templates and their active
+            # revisions are the third source. Names come from the workload
+            # state, else from the same RG derivation as the Key Vault step.
+            # `output -raw` prints a warning to stdout and exits 0 on an empty
+            # state (hashicorp/terraform#32384), so read the JSON map instead.
+            OUTPUTS=$(terraform output -json 2>/dev/null || true)
+            RG=$(jq -r '.resource_group_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            WEB_APP=$(jq -r '.web_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            if [ -z "$RG" ] || [ -z "$WEB_APP" ]; then
+              if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
+                WORKLOAD_RG="${TFSTATE_RESOURCE_GROUP%-tfstate}"
+              elif [[ -n "$REGION_SHORT" ]]; then
+                WORKLOAD_RG="rg-cna-${ENVIRONMENT}-${REGION_SHORT}"
+              else
+                echo "::error::AZURE_REGION_SHORT is required when TFSTATE_RESOURCE_GROUP is not set and the workload state names no apps."
+                exit 1
+              fi
+              RG="${RG:-$WORKLOAD_RG}"
+              WEB_APP="${WEB_APP:-${WORKLOAD_RG#rg-}-ca-web}"
+            fi
+            API_APP="${WEB_APP/-ca-web/-ca-api}"
+            LIVE_DIR="$RUNNER_TEMP/byo-exit-live"
+            rm -rf "$LIVE_DIR"
+            mkdir -p "$LIVE_DIR"
+            trap 'rm -rf "$LIVE_DIR"' EXIT
+            for APP in "$WEB_APP" "$API_APP"; do
+              for READ in show revisions; do
+                if [ "$READ" = show ]; then READ_CMD=(az containerapp show); else READ_CMD=(az containerapp revision list --all); fi
+                RC=0
+                "${READ_CMD[@]}" --name "$APP" --resource-group "$RG" --output json \
+                  > "$LIVE_DIR/$APP.$READ.json" 2> "$LIVE_DIR/$APP.$READ.err" || RC=$?
+                echo "$RC" > "$LIVE_DIR/$APP.$READ.rc"
+              done
+            done
+            LIVE_ARGS=(--live-dir "$LIVE_DIR" --live-app "$WEB_APP" --live-app "$API_APP")
+          fi
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" "${LIVE_ARGS[@]}"
 
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator

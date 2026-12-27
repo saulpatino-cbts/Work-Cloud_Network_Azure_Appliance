@@ -938,7 +938,17 @@ the run asks for `saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly
 `saas`, no job carries the database together with every keyring the Core #346 BYO cutover needs,
 so stored BYO credentials must be removed on **Admin → AI Engine** while the environment is still
 in `byo-api`. Empty or `false` refuses; any other value (`True`, `yes`, `1`) fails every `210` run.
-`230` replays the recorded mode, so it never asks for the exit. The `apply` job runs the same check
+`230` replays the recorded mode, so it never asks for the exit. When the run asks for `saas`, the
+guard also reads the **live** web and api Container Apps (#201, mirroring
+[AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)): the
+app template (`az containerapp show`) and every **active** revision (`az containerapp revision list
+--all`), since a failed apply can leave the state and the catalog saying `saas` while BYO-capable
+replicas still serve. Any of them with `CNA_AI_MODE=byo-api` counts as leaving `byo-api`, and the
+refusal names the app or revision; inactive revisions are ignored. Apps that do not exist
+(`ResourceNotFound` or `ResourceGroupNotFound`, a greenfield) pass, and any other `az` failure or
+unparseable answer fails closed. An old `byo-api` revision that stays active after a confirmed exit
+keeps refusing later `saas` releases until it is deactivated, which is why step 5 below checks for
+a single active revision. The `apply` job runs the same check
 again after its own approval, before the pre-apply database migration and the workload apply. To revoke a confirmation during
 prod's approval wait, set the environment variable to `false` (`gh variable set
 CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body false`): deleting it would expose a repository-scoped

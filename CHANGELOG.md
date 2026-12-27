@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The `210` BYO exit guard also reads the live Container Apps (#201,
+  mirroring
+  [AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)).**
+  The workload state and the release catalog are both written by an apply, so
+  a failed apply could leave them saying `saas` while BYO-capable replicas
+  still serve. When `ai_mode` is `saas`, both guard steps now read the web and
+  api apps with `az containerapp show` and `az containerapp revision list
+  --all` (names from the workload state's `resource_group_name`/`web_name`
+  outputs, else the Key Vault step's RG derivation) and pass the answers to
+  `refuse_byo_api_exit.py` through the new `--live-dir`/`--live-app`
+  arguments. An app template or an **active** revision with
+  `CNA_AI_MODE=byo-api` counts as leaving `byo-api` and is refused unless
+  `CNA_BYO_EXIT_CONFIRMED` is `true`, naming the app or revision; inactive
+  revisions are ignored. `ResourceNotFound`/`ResourceGroupNotFound` is a
+  greenfield and passes; any other `az` failure, a missing read or unparseable
+  output fails closed, and no environment value other than the mode is ever
+  printed. `apply_platform` now installs the containerapp CLI extension (the
+  `apply` job's step, shared by anchor) before the guard.
 - **`210` refuses leaving `byo-api` until the BYO credentials are confirmed
   removed (#198, mirroring
   [AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)

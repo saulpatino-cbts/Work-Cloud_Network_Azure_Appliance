@@ -8477,7 +8477,9 @@ class ByoExitGuardWiringTests(unittest.TestCase):
             step["working-directory"], "infra/terraform/environments/${{ inputs.environment }}/workload"
         )
         self.assertIn("set -euo pipefail", step["run"])
-        self.assertIn(f'terraform state pull | python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}"', step["run"])
+        self.assertIn(
+            f'terraform state pull | python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}" "${{LIVE_ARGS[@]}}"', step["run"]
+        )
         self.assertEqual(
             step["env"],
             {
@@ -8485,6 +8487,7 @@ class ByoExitGuardWiringTests(unittest.TestCase):
                 "CNA_BYO_EXIT_CONFIRMED": "${{ vars.CNA_BYO_EXIT_CONFIRMED }}",
                 "CATALOG_FILE": "${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json",
                 "STATE_LABEL": "${{ inputs.environment }}/workload",
+                "REGION_SHORT": "${{ vars.AZURE_REGION_SHORT }}",
             },
             "the confirmation is a repository or environment variable, never a dispatch input or a secret",
         )
@@ -8518,6 +8521,53 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         )
         self.assertLess(recheck, names.index("Terraform apply (workload)"))
         self._assert_guard_step(steps[recheck])
+
+    def test_both_guards_read_the_live_container_apps_after_login(self):
+        """AZURE #201: the live web/api templates and active revisions are a third source."""
+        jobs = _binding_workflow()["jobs"]
+        runs = []
+        for job, step_name in ((BINDING_PUBLISHING_JOB, BYO_EXIT_GUARD_STEP), (BINDING_APPLYING_JOB, BYO_EXIT_RECHECK_STEP)):
+            steps = jobs[job]["steps"]
+            names = [step.get("name") for step in steps]
+            guard = names.index(step_name)
+            with self.subTest(job=job):
+                self.assertLess(names.index("Azure login with OIDC"), guard)
+                self.assertLess(names.index("Ensure az containerapp extension"), guard)
+            runs.append(steps[guard]["run"])
+        self.assertEqual(runs[0], runs[1], "the two guard steps read the same sources the same way")
+        run = runs[0]
+        for fragment in (
+            'if [ "$AI_MODE" = "saas" ]; then',
+            "READ_CMD=(az containerapp show)",
+            "READ_CMD=(az containerapp revision list --all)",
+            "OUTPUTS=$(terraform output -json 2>/dev/null || true)",
+            "RG=$(jq -r '.resource_group_name.value // empty' <<<\"$OUTPUTS\" 2>/dev/null || true)",
+            "WEB_APP=$(jq -r '.web_name.value // empty' <<<\"$OUTPUTS\" 2>/dev/null || true)",
+            'API_APP="${WEB_APP/-ca-web/-ca-api}"',
+            '|| RC=$?',
+            'LIVE_ARGS=(--live-dir "$LIVE_DIR" --live-app "$WEB_APP" --live-app "$API_APP")',
+        ):
+            self.assertIn(fragment, run)
+        self.assertNotIn("--query", run, "the script, not a JMESPath filter, decides which revisions count")
+        self.assertNotIn("terraform output -raw", run, "an empty state makes `output -raw` print a warning, not nothing")
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+    def test_live_name_lookup_falls_back_on_an_empty_state(self):
+        """AZURE #201 review: an empty state's outputs must leave the names empty so the RG derivation runs."""
+        run = _binding_workflow()["jobs"][BINDING_PUBLISHING_JOB]["steps"]
+        run = next(step["run"] for step in run if step.get("name") == BYO_EXIT_GUARD_STEP)
+        lookup = "\n".join(
+            line.strip() for line in run.splitlines() if line.strip().startswith(("OUTPUTS=", "RG=$(", "WEB_APP=$("))
+        )
+        script = 'terraform() { printf "%s" "$FAKE"; }\n' + lookup + '\nprintf "%s|%s" "$RG" "$WEB_APP"'
+        warning = "\n\u2577\n\u2502 Warning: No outputs found\n\u2575\n"
+        full = json.dumps({"resource_group_name": {"value": "rg-x"}, "web_name": {"value": "x-ca-web"}})
+        for fake, expected in (("{}", "|"), (warning, "|"), ("", "|"), (full, "rg-x|x-ca-web")):
+            with self.subTest(fake=fake[:20]):
+                result = subprocess.run(
+                    ["bash", "-c", script], env={**os.environ, "FAKE": fake}, capture_output=True, text=True, check=True
+                )
+                self.assertEqual(result.stdout, expected)
 
     def test_only_210_reads_the_confirmation(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
