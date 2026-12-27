@@ -109,6 +109,9 @@ TERRAFORM_GUARDS = (
 #: Guards that read no Terraform. They run on every case and must stay green,
 #: which is what makes "this mutation is narrow" a measured claim.
 NON_TERRAFORM_GUARDS = (
+    # Reads only an in-memory state document and a temporary catalog file; it
+    # never reads infra/terraform (AZURE #198).
+    "test_refuse_byo_api_exit.py",
     "test_resolve_rollback_target.py",
     "test_validate_documentation_model.py",
 )

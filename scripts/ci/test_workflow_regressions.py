@@ -8463,5 +8463,78 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         self.assertRegex(locals_tf, r'registry_pull_identity\s*=\s*var\.image_repository == "" \? "system" : var\.key_vault_reference_identity_id')
 
 
+BYO_EXIT_GUARD_SCRIPT = "scripts/ci/refuse_byo_api_exit.py"
+BYO_EXIT_GUARD_STEP = "Refuse leaving byo-api before the BYO credentials are confirmed removed"
+BYO_EXIT_RECHECK_STEP = "Refuse leaving byo-api unless the BYO exit is still confirmed"
+
+
+class ByoExitGuardWiringTests(unittest.TestCase):
+    """AZURE #198 (AWS #243): 210 refuses byo-api -> saas before the platform
+    apply until CNA_BYO_EXIT_CONFIRMED is `true`; 230 replays the recorded mode."""
+
+    def _assert_guard_step(self, step):
+        self.assertEqual(
+            step["working-directory"], "infra/terraform/environments/${{ inputs.environment }}/workload"
+        )
+        self.assertIn("set -euo pipefail", step["run"])
+        self.assertIn(f'terraform state pull | python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}"', step["run"])
+        self.assertEqual(
+            step["env"],
+            {
+                "AI_MODE": "${{ inputs.ai_mode }}",
+                "CNA_BYO_EXIT_CONFIRMED": "${{ vars.CNA_BYO_EXIT_CONFIRMED }}",
+                "CATALOG_FILE": "${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json",
+                "STATE_LABEL": "${{ inputs.environment }}/workload",
+            },
+            "the confirmation is a repository or environment variable, never a dispatch input or a secret",
+        )
+        self.assertNotIn("if", step, "the guard runs in every mode so a malformed value always fails")
+        self.assertNotIn("continue-on-error", step, "a refusal must fail the run, not annotate it")
+
+    def test_the_guard_reads_state_and_catalog_before_the_platform_apply(self):
+        steps = _binding_workflow()["jobs"][BINDING_PUBLISHING_JOB]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertEqual(names.count(BYO_EXIT_GUARD_STEP), 1)
+        guard = names.index(BYO_EXIT_GUARD_STEP)
+        self.assertGreater(guard, names.index("Terraform init"))
+        self.assertEqual(
+            guard + 1,
+            names.index("Check keyring mode transition before platform apply"),
+            "the BYO exit guard runs immediately before the #181 mode-change guard",
+        )
+        self.assertLess(guard, names.index("Terraform apply (platform)"))
+        self._assert_guard_step(steps[guard])
+
+    def test_the_apply_job_rechecks_the_confirmation_before_the_workload_apply(self):
+        steps = _binding_workflow()["jobs"][BINDING_APPLYING_JOB]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertEqual(names.count(BYO_EXIT_RECHECK_STEP), 1)
+        recheck = names.index(BYO_EXIT_RECHECK_STEP)
+        self.assertGreater(recheck, names.index(BINDING_STEP_NAME))
+        self.assertEqual(
+            recheck + 1,
+            names.index("Terraform apply (workload)"),
+            "a revoked confirmation must stop the mode switch right before the workload apply",
+        )
+        self._assert_guard_step(steps[recheck])
+
+    def test_only_210_reads_the_confirmation(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            expected = 2 if path.name == DEPLOY_WORKFLOW else 0
+            self.assertEqual(text.count("vars.CNA_BYO_EXIT_CONFIRMED"), expected, path.name)
+
+    def test_230_replays_the_recorded_mode(self):
+        update = (WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8")
+        self.assertIn("AI_MODE=$(jq -r '.ai_mode // \"saas\"' \"$CATALOG\")", update)
+        self.assertIn("ai_mode: ${{ needs.detect.outputs.dev_ai_mode }}", update)
+        for literal in ("ai_mode: saas", "ai_mode: byo-api", "ai_mode: 'saas'", 'ai_mode: "saas"'):
+            self.assertNotIn(literal, update, "230 must never pin a mode of its own")
+
+    def test_the_guard_regression_tests_run_in_300_validate(self):
+        text = (WORKFLOWS / "300-validate.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/ci/test_refuse_byo_api_exit.py", text)
+
+
 if __name__ == "__main__":
     unittest.main()

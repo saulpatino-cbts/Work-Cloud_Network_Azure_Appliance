@@ -1663,6 +1663,24 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
+      # AZURE #198 (AWS #243): refuse a release that leaves byo-api (state or
+      # release catalog says byo-api, ai_mode=saas requested) until a human
+      # confirms the stored BYO AI credentials were removed on Admin -> AI
+      # Engine while still in byo-api: CNA_BYO_EXIT_CONFIRMED is exactly
+      # `true`. Empty or `false` refuses; any other value fails the run. Read
+      # BEFORE the platform apply so a refused exit changes nothing. 230
+      # replays the recorded mode, so it never trips this.
+      - name: Refuse leaving byo-api before the BYO credentials are confirmed removed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+
       # Refuse before platform changes can close the still-BYO API's egress.
       # The later saved workload plan cannot protect an earlier platform apply.
       - name: Check keyring mode transition before platform apply
@@ -3038,6 +3056,24 @@ jobs:
           fi
           echo "CNA_BYO_READINESS_DONE=true" >> "$GITHUB_ENV"
           echo "Every stored BYO value opens with the BYO keyring alone."
+
+      # AZURE #198 (AWS #243): the same BYO exit guard again, after this job's
+      # own approval and right before the workload apply, so a confirmation
+      # the owner revoked (set to false) during prod's approval wait stops the
+      # workload switch. The platform is already applied with saas inputs by
+      # then (BYO provider egress rules removed); recovery is finishing the
+      # exit or rerunning 210 in byo-api. The workload state still records
+      # byo-api here; vars are read when this job starts, after the gate.
+      - name: Refuse leaving byo-api unless the BYO exit is still confirmed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
 
       - name: Terraform apply (workload)
         id: tf_apply
