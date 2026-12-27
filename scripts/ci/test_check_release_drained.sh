@@ -95,6 +95,25 @@ CASE="unreported traffic weight blocks"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false null 0 "$OLD")" > "$TMP/revisions-$WEB"
 fail "$WEB--old" "$RG" "$WEB"
 
+CASE="unknown traffic elsewhere voids the latest-ready fallback"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 0 0 "$NEW")" "$(revision "$WEB--old" true null 1 "$OLD")" > "$TMP/revisions-$WEB"
+fail "no single live cna-web image" "$RG" "$WEB"
+grep -qF "revisions with traffic: $WEB--old" "$TMP/output"
+
+CASE="serving revision with an unreported replica count"; reset
+printf '[%s]' "$(revision "$WEB--new" true 100 null "$NEW")" > "$TMP/revisions-$WEB"
+fail "$WEB--new" "$RG" "$WEB"
+
+CASE="inactive drained revision without a cna-web container"; reset
+printf '[%s,{"name":"%s","properties":{"active":false,"trafficWeight":0,"replicas":0,"template":{"containers":[]}}}]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$WEB--old" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
+CASE="inactive drained revision with an empty or duplicated cna-web image"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+printf '[%s,{"name":"%s","properties":{"active":false,"trafficWeight":0,"replicas":0,"template":{"containers":[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]}}}]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$WEB--old" "$OLD" "$OLD" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
 CASE="explicit web app name without the -ca-web suffix"; reset
 printf '[{"name":"custom-web"}]' > "$TMP/apps"
 show "$WEB--new" "$NEW"; mv "$TMP/show-$WEB" "$TMP/show-custom-web"

@@ -11,8 +11,9 @@
 #       be explicitly inactive with zero traffic and zero replicas: an active
 #       one could still be reached through a revision label and scale back up.
 #       An inactive revision of the live image must also have zero traffic and
-#       replicas. More than one serving image, or a traffic or replica count
-#       not reported as a number, blocks.
+#       replicas. More than one serving image, or any revision -- serving or
+#       not -- without exactly one non-empty cna-web image, a boolean active
+#       flag and numeric traffic and replica counts, blocks.
 #   (b) migrator: no execution of any `job-migrate-*` Container Apps job is
 #       in a non-terminal state. The gate runs before this run creates its own
 #       job, so every such execution belongs to an older run -- or an earlier
@@ -85,14 +86,18 @@ check_once() {
       return 2
     fi
     # The live image is what serves: the single image of the revisions with
-    # traffic, else the latest ready revision's. Empty when that is ambiguous.
+    # traffic, else the latest ready revision's. Empty when that is ambiguous,
+    # including when any revision's traffic weight is not reported.
     if ! is_one_array "$revisions" || ! live=$(jq -r --arg c "$WEB_CONTAINER" --arg ready "$ready" '
         def image: [.properties.template.containers[]? | select(.name == $c) | .image]
           | if length == 1 and (.[0] | type) == "string" and .[0] != "" then .[0] else "" end;
         if type != "array" then error("not an array") else . end
-        | (map(select((.properties.trafficWeight | type) == "number" and .properties.trafficWeight > 0) | image)) as $serving
-        | (if ($serving | length) > 0 then $serving else map(select(.name == $ready) | image) end | unique)
-        | if length == 1 and .[0] != "" then .[0] else "" end' <<< "$revisions"); then
+        | if any(.[]; (.properties.trafficWeight | type) != "number") then ""
+          else
+            (map(select(.properties.trafficWeight > 0) | image)) as $serving
+            | (if ($serving | length) > 0 then $serving else map(select(.name == $ready) | image) end | unique)
+            | if length == 1 and .[0] != "" then .[0] else "" end
+          end' <<< "$revisions"); then
       echo "::error::The revision list for ${app} is not the JSON array az returns (CORE #341)."
       return 2
     fi
@@ -106,7 +111,11 @@ check_once() {
           . as $r
           | ([$r.properties.template.containers[]? | select(.name == $c) | .image]) as $images
           | select(
-              (($images != [$live]) and ($r.properties.active != false))
+              (($images | length) != 1 or ($images[0] | type) != "string" or $images[0] == "")
+              or (($r.properties.trafficWeight | type) != "number")
+              or (($r.properties.replicas | type) != "number")
+              or (($r.properties.active | type) != "boolean")
+              or (($images != [$live]) and ($r.properties.active != false))
               or (
                 ((($r.properties.active == true) and ($images == [$live])) | not)
                 and (

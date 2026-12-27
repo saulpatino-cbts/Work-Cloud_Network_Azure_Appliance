@@ -1157,6 +1157,11 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   the apply, on the first release that carries #356 the live revision is still a pre-#356 image
   while the reconciler runs, and it stays live if the apply then fails. Rolling out #356
   therefore needs a human-scheduled cutover that drains that revision first (AZURE #191).
+  Core PR #356 is merged (`44003d0`), so the next publish or scheduled poll would let
+  `230-image-update` start that rollout on dev by calling `210`. **Hold dev first: set the
+  `AUTO_UPDATE_DEV` repository variable to `false`** before the next core publish, and restore
+  its previous value only after the cutover and the release-boundary checks in AZURE #191 are
+  complete. Staging and prod are not auto-deployed by `230`.
   **Once revocation is relied on, never roll back to a web/migrator pair older than the
   Core PR #356 merge**, by `210` rollback or a `220` web swap: an older migrator would re-seed the
   revoked login and an older web image would honour it. `220` accepts only web images at or

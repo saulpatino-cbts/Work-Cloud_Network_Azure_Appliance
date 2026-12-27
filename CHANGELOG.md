@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still running; every read failure, including
   an empty or multi-document `az` answer, stops the run. It does not drain the
   live web revision, which before the apply is still the previous release, so
-  the #356 rollout needs a human-scheduled cutover (AZURE #191). Offline cases: `scripts/ci/test_check_release_drained.sh`, run by
+  the #356 rollout needs a human-scheduled cutover (AZURE #191); README asks
+  for `AUTO_UPDATE_DEV=false` until then, because `230` would otherwise roll
+  the merged #356 to dev. Offline cases: `scripts/ci/test_check_release_drained.sh`, run by
   `300-validate`; `scripts/ci/test_fast_web_redeploy.py` pins the gate's place.
   README → Everything else records the release boundary: once break-glass
   revocation is relied on, no `210` rollback and no `220` web swap (all `220`
