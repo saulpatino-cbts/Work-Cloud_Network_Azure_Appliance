@@ -2372,6 +2372,27 @@ jobs:
             -w /app --entrypoint node "$WEB_PULL_IMAGE" \
             credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings
 
+      # AZURE #198 (AWS #243): the same BYO exit guard again, after this job's
+      # own approval and before the pre-apply database migration and the
+      # workload apply, so a confirmation the owner revoked (set to false)
+      # during prod's approval wait stops the release before it changes the
+      # live schema or switches the workload. Nothing between here and the
+      # workload apply changes its inputs (vars, workload state, catalog).
+      # The platform is already applied with saas inputs by
+      # then (BYO provider egress rules removed); recovery is finishing the
+      # exit or rerunning 210 in byo-api. The workload state still records
+      # byo-api here; vars are read when this job starts, after the gate.
+      - name: Refuse leaving byo-api unless the BYO exit is still confirmed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator
         run: |
@@ -3056,24 +3077,6 @@ jobs:
           fi
           echo "CNA_BYO_READINESS_DONE=true" >> "$GITHUB_ENV"
           echo "Every stored BYO value opens with the BYO keyring alone."
-
-      # AZURE #198 (AWS #243): the same BYO exit guard again, after this job's
-      # own approval and right before the workload apply, so a confirmation
-      # the owner revoked (set to false) during prod's approval wait stops the
-      # workload switch. The platform is already applied with saas inputs by
-      # then (BYO provider egress rules removed); recovery is finishing the
-      # exit or rerunning 210 in byo-api. The workload state still records
-      # byo-api here; vars are read when this job starts, after the gate.
-      - name: Refuse leaving byo-api unless the BYO exit is still confirmed
-        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
-        env:
-          AI_MODE: ${{ inputs.ai_mode }}
-          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
-          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
-          STATE_LABEL: ${{ inputs.environment }}/workload
-        run: |
-          set -euo pipefail
-          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
 
       - name: Terraform apply (workload)
         id: tf_apply

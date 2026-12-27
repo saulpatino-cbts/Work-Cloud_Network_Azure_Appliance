@@ -43,6 +43,7 @@ class ByoExitGuardTests(unittest.TestCase):
             message = self.assertRefused("nothing confirms", confirmation=confirmation)
             for step in ("Admin -> AI Engine", "CNA_BYO_EXIT_CONFIRMED", "`true`", "run 210", "delete the variable"):
                 self.assertIn(step, message)
+            self.assertIn("run 210 in byo-api", message)
 
     def test_the_catalog_alone_naming_byo_api_is_enough(self):
         message = self.assertRefused("release catalog", raw=state("saas"), catalog=self.catalog({"ai_mode": "byo-api"}))
@@ -82,6 +83,10 @@ class ByoExitGuardTests(unittest.TestCase):
         empty["outputs"]["ai_mode"]["value"] = "saas"
         info, _ = guard.check("saas", "", json.dumps(empty), "")
         self.assertIn("does not leave byo-api", info[0])
+        for value in ("unknown", None, ""):
+            with self.subTest(value=value):
+                empty["outputs"]["ai_mode"]["value"] = value
+                self.assertRefused("no readable `ai_mode`", raw=json.dumps(empty))
 
     def test_an_unused_true_is_reported(self):
         _, unused = guard.check("byo-api", "true", state(), "")

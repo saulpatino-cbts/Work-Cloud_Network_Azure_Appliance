@@ -22,7 +22,8 @@ enough to count as leaving it:
   what 230 and the drift plans replay.
 
 A greenfield (empty state, no catalog record) passes; a state with no resources
-that still carries a readable `ai_mode` output is judged by that output. A state with resources
+that still carries an `ai_mode` output is judged by that output, and an unknown
+value there fails closed. A state with resources
 but no readable `ai_mode` output, or a catalog record that is not JSON, fails
 closed. 230 passes the recorded mode through unchanged, so it never trips this.
 
@@ -47,7 +48,8 @@ CONFIRM_VARIABLE = "CNA_BYO_EXIT_CONFIRMED"
 
 RECOVERY = (
     "Recovery: while the environment is still in byo-api, put every provider it ever allowed back in "
-    "CNA_BYO_AI_PROVIDERS so none is hidden, freeze BYO credential saves until the saas release has finished, "
+    "CNA_BYO_AI_PROVIDERS so none is hidden and run 210 in byo-api so the AI Engine page shows them, "
+    "freeze BYO credential saves until the saas release has finished, "
     "and have an admin remove every stored BYO AI credential on Admin -> AI Engine (or the owner accepts losing "
     f"them); then set {CONFIRM_VARIABLE} to `true` on the GitHub environment this job runs in (`dev`, or `hub` "
     "for prod), run 210 with ai_mode=saas, and delete the variable once the release has succeeded "
@@ -83,9 +85,8 @@ def state_mode(raw: str):
     outputs = state.get("outputs")
     deployed = outputs.get("ai_mode") if isinstance(outputs, dict) else None
     mode = deployed.get("value") if isinstance(deployed, dict) else None
-    if not state.get("resources"):
-        # No resources is a greenfield, unless an ai_mode output survived: then it is the record.
-        return mode if mode in (SAAS, BYO) else None
+    if not state.get("resources") and deployed is None:
+        return None
     if mode not in (SAAS, BYO):
         raise Refusal("the workload state has no readable `ai_mode` output, so leaving byo-api cannot be ruled out.")
     return mode

@@ -939,7 +939,7 @@ the run asks for `saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly
 so stored BYO credentials must be removed on **Admin → AI Engine** while the environment is still
 in `byo-api`. Empty or `false` refuses; any other value (`True`, `yes`, `1`) fails every `210` run.
 `230` replays the recorded mode, so it never asks for the exit. The `apply` job runs the same check
-again right before the workload apply, after its own approval. To revoke a confirmation during
+again after its own approval, before the pre-apply database migration and the workload apply. To revoke a confirmation during
 prod's approval wait, set the environment variable to `false` (`gh variable set
 CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body false`): deleting it would expose a repository-scoped
 `true`, if one exists, and the recheck would still allow the exit. The recheck then stops the
@@ -955,8 +955,11 @@ and the exit stays refused).
    `CNA_BYO_AI_PROVIDERS`, so a key saved for a provider since removed from it is hidden. If the
    allowlist ever named a provider it no longer names, put every such provider back in the
    `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads) and
-   run `210` in `byo-api` (same images) first. Expected evidence: the page shows every provider
-   the environment ever allowed.
+   run `210` in `byo-api` (same images) first. That run passes the BYO image floor only with api
+   and web images built from Core PR #357 (`sha-01f7e72`) or later; an environment still on older
+   images or not yet on the BYO keyring finishes the [BYO provider keyring](#byo-provider-keyring)
+   cutover with compatible images before this step. Expected evidence: the page shows every
+   provider the environment ever allowed.
 2. **Freeze BYO credential saves.** Tell every admin of the environment that no BYO credential
    may be saved from step 3 until the `saas` release in step 5 has finished and the old web
    revisions are gone, including prod's wait for the `apply` approval. A key saved inside that
@@ -968,7 +971,11 @@ and the exit stays refused).
    credential.
 4. `gh variable set CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body true`. Prefer the environment
    variable; a repository variable (`gh variable set CNA_BYO_EXIT_CONFIRMED --body true`) also
-   satisfies the guard but confirms the exit for **every** environment.
+   satisfies the guard but confirms the exit for **every** environment. The switch also deletes
+   the BYO keyring, so the #188 check refuses it until `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED`
+   names the deployed web and api revisions that reference the BYO keys, plus `+jobs-drained`,
+   on the same `GH_ENV` environment: confirm no re-encrypt job execution is running and set it
+   as described under [BYO provider keyring](#byo-provider-keyring) residual risks.
 5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
    the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the run
    succeeds. A green `210` does not prove the old web replicas are gone, so before lifting the
@@ -982,8 +989,18 @@ and the exit stays refused).
 6. Delete the confirmation at the scope you set it, once the release has succeeded:
    `gh variable delete CNA_BYO_EXIT_CONFIRMED --env GH_ENV`, or for a repository variable
    `gh variable delete CNA_BYO_EXIT_CONFIRMED`. A leftover `true` makes every later `210` log a
-   warning and would approve a later exit unasked. Expected evidence:
-   `gh variable list --env GH_ENV` and `gh variable list` no longer show it.
+   warning and would approve a later exit unasked. Also delete
+   `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` (`gh variable delete
+   CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED --env GH_ENV`). Expected evidence:
+   `gh variable list --env GH_ENV` and `gh variable list` show neither.
+
+**After `330-teardown`.** The release catalog keeps the last `byo-api` record, so rebuilding a
+torn-down environment in `saas` is refused like any other exit, and steps 1–3 cannot run on an
+environment that no longer exists. Missing workload state alone does not prove the credentials
+are gone. Confirm that the environment's resource group, and with it the PostgreSQL server that
+held the stored credentials, was deleted (`az group exists -n <rg>` prints `false`, and `330`'s
+run succeeded), record that evidence on the board issue, then follow steps 4–6 (the keyring
+confirmation in step 4 does not apply when nothing is deployed).
 
 ### Staying current
 

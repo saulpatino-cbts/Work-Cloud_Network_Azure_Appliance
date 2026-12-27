@@ -8505,17 +8505,18 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         self.assertLess(guard, names.index("Terraform apply (platform)"))
         self._assert_guard_step(steps[guard])
 
-    def test_the_apply_job_rechecks_the_confirmation_before_the_workload_apply(self):
+    def test_the_apply_job_rechecks_the_confirmation_before_the_migration_and_workload_apply(self):
         steps = _binding_workflow()["jobs"][BINDING_APPLYING_JOB]["steps"]
         names = [step.get("name") for step in steps]
         self.assertEqual(names.count(BYO_EXIT_RECHECK_STEP), 1)
         recheck = names.index(BYO_EXIT_RECHECK_STEP)
         self.assertGreater(recheck, names.index(BINDING_STEP_NAME))
-        self.assertEqual(
-            recheck + 1,
-            names.index("Terraform apply (workload)"),
-            "a revoked confirmation must stop the mode switch right before the workload apply",
+        self.assertLess(
+            recheck,
+            names.index("Run database migrations"),
+            "a revoked confirmation must stop the release before the pre-apply migration changes the schema",
         )
+        self.assertLess(recheck, names.index("Terraform apply (workload)"))
         self._assert_guard_step(steps[recheck])
 
     def test_only_210_reads_the_confirmation(self):
