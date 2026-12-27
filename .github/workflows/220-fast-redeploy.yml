@@ -289,8 +289,9 @@ jobs:
       # takes no ai_mode, so it reads CNA_AI_MODE from each live Container
       # App it is about to change. When either runs byo-api, every supplied
       # image must be at or after Core #332, which enforces the
-      # CNA_AI_CONFIG_EPOCH 210 injects (#160). An unreadable or ambiguous
-      # mode fails closed rather than skipping the check.
+      # CNA_AI_CONFIG_EPOCH 210 injects (#160), and Core #357 (AZURE #188),
+      # whose BYO keyring is the only one a byo-api api still holds. An
+      # unreadable or ambiguous mode fails closed rather than skipping the check.
       - name: Require epoch-aware images when the live AI mode is byo-api
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}

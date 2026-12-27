@@ -57,7 +57,19 @@ Rule 5 - a BYO key is promoted only after it was staged (AZURE #188). When
   incoming key must already be in the deployed retired BYO list, both deployed
   templates must run that staged keyring (CNA_BYO_KEYRING_VERSION
   "<current version>+<retired version>"), and CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION
-  must equal that version, recorded after older revisions were drained.
+  must equal "<that version>+<latest web revision>+<latest api revision>",
+  recorded after older revisions were drained (a vault version survives a
+  detach and reattach; a revision name does not). The deployed web and api
+  must reference and pin both BYO keys, the planned ones must keep both
+  attached, and the planned retired list must keep the outgoing key.
+
+Rule 6 - byo-api -> saas keeps no BYO secret a running revision references
+  (AZURE #188). The switch removes the BYO keyring secrets from web and api in
+  the same apply that changes their templates, so the deployed revisions that
+  reference them lose them. It is refused, both before the platform apply and
+  on the workload plan, unless CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED equals the
+  "+"-joined latest revision names of the deployed apps that reference them
+  (web first), set after the owner exported or re-encrypted the BYO data.
 
 Fail closed: a plan that records either secret (in state or in the result)
 without a string value, or with an unknown value, is refused rather than read as
@@ -78,6 +90,7 @@ Environment:
   CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION  optional; see rule 2.
   CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION  optional; see rule 3.
   CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION          optional; see rule 5.
+  CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED            optional; see rule 6.
 
 Exit status 0 when the plan keeps every key it must keep, 1 otherwise.
 """
@@ -110,9 +123,12 @@ RUNBOOK = "See the README credential-key rotation runbook."
 BYO_CURRENT = "module.runtime.azurerm_key_vault_secret.byo_key_encryption_key[0]"
 BYO_PREVIOUS = "module.runtime.azurerm_key_vault_secret.byo_key_encryption_keys_previous[0]"
 BYO_VERSION_ENV = "CNA_BYO_KEYRING_VERSION"
-KEYRING_REF_NAMES = (
-    CURRENT_REF_NAME, PREVIOUS_REF_NAME, "byo-key-encryption-key", "byo-key-encryption-keys-previous",
-)
+BYO_CURRENT_ENV = "CNA_BYO_KEY_ENCRYPTION_KEY"
+BYO_PREVIOUS_ENV = "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"
+BYO_CURRENT_REF_NAME = "byo-key-encryption-key"
+BYO_PREVIOUS_REF_NAME = "byo-key-encryption-keys-previous"
+BYO_REF_NAMES = (BYO_CURRENT_REF_NAME, BYO_PREVIOUS_REF_NAME)
+KEYRING_REF_NAMES = (CURRENT_REF_NAME, PREVIOUS_REF_NAME, *BYO_REF_NAMES)
 BYO_RUNBOOK = "See the README BYO keyring runbook."
 
 
@@ -261,6 +277,7 @@ def _api_mode_change_errors(plan: dict, label: str) -> list[str]:
 
 def check_platform_ai_mode(
     state: dict, target: str, label: str, *, current_key: str, detach_requested: bool = False,
+    byo_saas_switch_confirmed: str = "",
 ) -> list[str]:
     """Check committed workload state before platform egress can change."""
     invalid = [f"{label}: workload state is unreadable; refusing the platform mode change. Nothing is applied. {RUNBOOK}"]
@@ -273,7 +290,7 @@ def check_platform_ai_mode(
     if not isinstance(values, dict) or not isinstance(values.get("root_module"), dict):
         return invalid
     pending = [values["root_module"]]
-    tracked = {API: [], CURRENT: [], ROLLOUT: []}
+    tracked = {API: [], WEB: [], CURRENT: [], ROLLOUT: []}
     while pending:
         module = pending.pop()
         if not isinstance(module, dict):
@@ -309,6 +326,11 @@ def check_platform_ai_mode(
         return invalid
     if before_mode != "byo-api" or target != "saas":
         return []
+    if len(tracked[WEB]) > 1 or not all(isinstance(web, dict) for web in tracked[WEB]):
+        return invalid
+    apps = {API: api, **({WEB: tracked[WEB][0]} if tracked[WEB] else {})}
+    if errors := _byo_saas_switch_errors(apps, label, byo_saas_switch_confirmed):
+        return errors
     if errors := _api_mode_change_errors(transition, label):
         return errors
     if tracked[ROLLOUT] or detach_requested or ROLLOUT_ENV in (before_env or {}):
@@ -475,22 +497,125 @@ def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[s
             f"{label}: this plan promotes a BYO key that is not in the deployed CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS. "
             f"Stage it there while the current BYO key stays unchanged first. Nothing is applied. {BYO_RUNBOOK}"
         ]
+    if (previous is not None and _malformed(previous.get("after"))) or _unknown(previous, "value"):
+        return [f"{label}: the retired BYO keys this apply writes are unknown. Nothing is applied. {BYO_RUNBOOK}"]
+    if before not in _keys(_after_value(previous)):
+        return [
+            f"{label}: this plan promotes a BYO key without keeping the outgoing key in "
+            f"CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS, so existing rows would become unreadable. "
+            f"Nothing is applied. {BYO_RUNBOOK}"
+        ]
     version = _version(current, previous)
     if version is None:
         return [f"{label}: the staged BYO Key Vault versions are missing; cannot verify promotion. Nothing is applied. {BYO_RUNBOOK}"]
     for address in (WEB, API):
-        env = _template_env(_find(plan, address) or {}, "before") or {}
-        if _plain(env, BYO_VERSION_ENV) != version:
+        change = _find(plan, address) or {}
+        env = _template_env(change, "before") or {}
+        if _plain(env, BYO_VERSION_ENV) != version or not _byo_pinned_before(change, version):
             return [
-                f"{label}: the deployed {address} does not run the staged BYO keyring. Deploy the staged keyring and "
-                f"let both apps roll onto it before promoting. Nothing is applied. {BYO_RUNBOOK}"
+                f"{label}: the deployed {address} does not run the staged BYO keyring with both BYO keys attached and "
+                f"pinned. Deploy the staged keyring (CNA_BYO_KEYRING_PREVIOUS_DETACHED unset) and let both apps roll "
+                f"onto it before promoting. Nothing is applied. {BYO_RUNBOOK}"
             ]
-    if staged_version.strip() != version:
+        if not _byo_attached(change, "after"):
+            return [
+                f"{label}: the planned {address} drops a BYO key reference during promotion; keep both attached "
+                f"(CNA_BYO_KEYRING_PREVIOUS_DETACHED unset) until the re-encryption is verified. "
+                f"Nothing is applied. {BYO_RUNBOOK}"
+            ]
+    expected = _byo_stage_confirmation(plan, version)
+    if expected is None or staged_version.strip() != expected:
         return [
-            f"{label}: BYO promotion requires CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION to match the staged BYO keyring, "
-            f"after verifying both apps run it and older revisions are drained. Nothing is applied. {BYO_RUNBOOK}"
+            f"{label}: BYO promotion requires CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION to match the staged BYO keyring "
+            f"and the latest web and api revision names, after verifying both apps run it and older revisions are "
+            f"drained. Nothing is applied. {BYO_RUNBOOK}"
         ]
     return []
+
+
+def _byo_attached(change: dict, side: str) -> bool:
+    """Both BYO keys are referenced by the template and present as app secrets."""
+    env = _template_env(change, side)
+    secrets = _named_blocks((change.get(side) or {}).get("secret"))
+    if env is None or secrets is None:
+        return False
+    return all(
+        env.get(name, {}).get("secret_name") == ref and ref in secrets
+        for name, ref in ((BYO_CURRENT_ENV, BYO_CURRENT_REF_NAME), (BYO_PREVIOUS_ENV, BYO_PREVIOUS_REF_NAME))
+    )
+
+
+def _byo_pinned_before(change: dict, version: str) -> bool:
+    if not _byo_attached(change, "before"):
+        return False
+    secrets = _named_blocks(change["before"].get("secret")) or {}
+    for name, pinned_version in zip(BYO_REF_NAMES, version.split("+")):
+        uri = secrets[name].get("key_vault_secret_id")
+        if not isinstance(uri, str) or not uri.endswith(f"/secrets/cna-{name}/{pinned_version}"):
+            return False
+    return True
+
+
+def _byo_stage_confirmation(plan: dict, version: str) -> str | None:
+    # Vault versions survive a detach and reattach; the revision names do not,
+    # so an old confirmation cannot vouch for a newer, possibly detached, rollout.
+    parts = [version]
+    for address in (WEB, API):
+        revision = ((_find(plan, address) or {}).get("before") or {}).get("latest_revision_name")
+        if not isinstance(revision, str) or not revision or "+" in revision:
+            return None
+        parts.append(revision)
+    return "+".join(parts)
+
+
+def _byo_referencing_revisions(apps: dict) -> list[str] | None:
+    """Latest revision names of the deployed apps whose templates reference a BYO secret.
+
+    None when a referencing app's template or revision name cannot be read.
+    """
+    revisions = []
+    for address in (WEB, API):
+        deployed = apps.get(address)
+        if deployed is None:
+            continue
+        env = _template_env({"before": deployed}, "before")
+        if env is None:
+            return None
+        if not any(entry.get("secret_name") in BYO_REF_NAMES for entry in env.values()):
+            continue
+        revision = deployed.get("latest_revision_name")
+        if not isinstance(revision, str) or not revision or "+" in revision:
+            return None
+        revisions.append(revision)
+    return revisions
+
+
+def _byo_saas_switch_errors(apps: dict, label: str, confirmed: str) -> list[str]:
+    """Rule 6: byo-api -> saas removes the BYO secrets the deployed revisions still reference."""
+    revisions = _byo_referencing_revisions(apps)
+    if revisions is None:
+        return [f"{label}: the deployed web or api template is unreadable; refusing the byo-api -> saas switch. Nothing is applied. {BYO_RUNBOOK}"]
+    if revisions and confirmed.strip() != "+".join(revisions):
+        return [
+            f"{label}: switching byo-api -> saas removes the BYO keyring secrets that the deployed web and api "
+            "revisions still reference. Scale them down or accept their failure, export or re-encrypt the BYO data "
+            "first, then set CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED to those revision names. "
+            f"Nothing is applied. {BYO_RUNBOOK}"
+        ]
+    return []
+
+
+def _byo_mode_switch_errors(plan: dict, label: str, confirmed: str) -> list[str]:
+    apps = {}
+    for address in (WEB, API):
+        change = _find(plan, address)
+        if not change or not isinstance(change.get("before"), dict):
+            continue
+        before_env = _template_env(change, "before") or {}
+        after_env = _template_env(change, "after") or {}
+        if _plain(before_env, "CNA_AI_MODE") == "byo-api" and _plain(after_env, "CNA_AI_MODE") != "byo-api":
+            apps[address] = change["before"]
+    return _byo_saas_switch_errors(apps, label, confirmed) if apps else []
 
 
 def _retirement_rollout_errors(
@@ -605,11 +730,12 @@ def _rule_two(label: str, version: str | None, confirmed_version: str) -> list[s
 
 def check(
     plan: dict, confirmed_version: str, label: str, drained_version: str = "", staged_version: str = "",
-    byo_staged_version: str = "",
+    byo_staged_version: str = "", byo_saas_switch_confirmed: str = "",
 ) -> list[str]:
     return (
         _cloud_keyring_errors(plan, confirmed_version, label, drained_version, staged_version)
         or _secret_removal_errors(plan, label)
+        or _byo_mode_switch_errors(plan, label, byo_saas_switch_confirmed)
         or _byo_promotion_errors(plan, label, byo_staged_version)
     )
 
@@ -682,6 +808,7 @@ def main() -> int:
     drained = os.environ.get("CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION", "")
     staged = os.environ.get("CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION", "")
     byo_staged = os.environ.get("CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION", "")
+    byo_switch = os.environ.get("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", "")
 
     if args.plan_file:
         with open(args.plan_file, encoding="utf-8") as f:
@@ -694,8 +821,9 @@ def main() -> int:
             plan, args.platform_ai_mode, label,
             current_key=os.environ.get(CURRENT_ENV, ""),
             detach_requested=os.environ.get("TF_VAR_credential_keyring_previous_detached", "false") != "false",
+            byo_saas_switch_confirmed=byo_switch,
         )
-        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged, byo_staged)
+        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged, byo_staged, byo_switch)
     )
     if errors:
         for error in errors:

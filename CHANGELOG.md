@@ -53,11 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Container Apps secret references to both web and api, versioned by
   `CNA_BYO_KEYRING_VERSION`; api no longer references
   `CREDENTIAL_ENCRYPTION_KEY` or `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`.
-  Terraform, `100` and `validate_client_config.sh` refuse a missing,
+  Terraform and `validate_client_config.sh` refuse a missing,
   non-canonical, duplicated or cloud-shared BYO key, and `210` runs the
   release's web image as `reencrypt-credentials.mjs --check-keyrings`
   (no network, keys only in the environment) before the migration, failing
-  closed. `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
+  closed. In byo-api mode `210` and `220` also refuse an api or web image
+  older than Core PR #357 (`check_ai_epoch_floor.py`). The bootstrap writes
+  the BYO key to `dev` or `hub` only, never `prod`.
+  `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
   only while a pre-#188 api template is deployed. `saas` plans are unchanged
   (workload `terraform test`). The bootstrap script generates the BYO key.
   The `--migrate-byo` cutover and `--verify` stay owner runbook steps
@@ -73,7 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check is creation-aware; BYO validations apply only in `byo-api`; the
   bootstrap script and `bootstrap_preflight.sh` handle the BYO keys per
   environment. The `--verify` procedure is documented as a trusted one-off
-  job (README).
+  job (README). The BYO stage confirmation now also names the latest web and
+  api revisions; a BYO promotion also needs both BYO keys attached and
+  pinned on the deployed apps, kept attached in the plan, and the outgoing
+  key kept retired; a `byo-api` → `saas` switch is refused until
+  `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` names the revisions that lose the
+  BYO keys, before the platform apply as well.
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
   session gets the ACR token, `image_registry.sh` verifies the copy (digest,

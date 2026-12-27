@@ -1,7 +1,8 @@
-"""AZURE #175: a byo-api deploy refuses an api or web image older than Core #332.
+"""AZURE #175 / #188: a byo-api deploy refuses an api or web image older than
+Core #332 (AI configuration epoch) or Core #357 (independent BYO keyring).
 
-- check_ai_epoch_floor.py accepts only images whose Core commit contains the
-  AI configuration epoch floor, and fails closed otherwise.
+- check_ai_epoch_floor.py accepts only images whose Core commit contains both
+  floors, and fails closed otherwise.
 - 210 runs it in byo-api mode on the effective api and web references.
 - 220 reads CNA_AI_MODE from the live Container Apps and runs it when either
   is byo-api; an unreadable mode refuses the redeploy.
@@ -65,15 +66,36 @@ def step_named(steps, name):
 
 
 class AIEpochFloorGateTests(unittest.TestCase):
-    def test_images_containing_the_floor_are_accepted(self):
+    def test_images_containing_the_floors_are_accepted(self):
         code, _, history = run_gate([API % "1234567", WEB % "abcdef0"], CONTAINS)
         self.assertEqual(code, 0)
-        self.assertEqual(history.asked, [(gate.AI_EPOCH_FLOOR, "1234567"), (gate.AI_EPOCH_FLOOR, "abcdef0")])
+        self.assertEqual(
+            history.asked,
+            [
+                (gate.AI_EPOCH_FLOOR, "1234567"),
+                (gate.BYO_KEYRING_FLOOR, "1234567"),
+                (gate.AI_EPOCH_FLOOR, "abcdef0"),
+                (gate.BYO_KEYRING_FLOOR, "abcdef0"),
+            ],
+        )
 
-    def test_the_floor_commit_itself_is_accepted_without_asking(self):
-        code, _, history = run_gate([API % gate.AI_EPOCH_FLOOR[:7]], CannotVerify("not asked"))
+    def test_a_floor_commit_itself_is_not_asked_about_that_floor(self):
+        code, _, history = run_gate([API % gate.BYO_KEYRING_FLOOR[:7]], CONTAINS)
         self.assertEqual(code, 0)
-        self.assertEqual(history.asked, [])
+        self.assertEqual(history.asked, [(gate.AI_EPOCH_FLOOR, gate.BYO_KEYRING_FLOOR[:7])])
+
+    def test_an_epoch_aware_image_older_than_the_byo_keyring_is_refused(self):
+        # AZURE #188: the web-only --check-keyrings step does not cover an
+        # independently selected api built before Core PR #357.
+        class EpochOnly(StubHistory):
+            def relation(self, floor, commit):
+                return CONTAINS if floor == gate.AI_EPOCH_FLOOR else PRECEDES
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = gate.main([API % "1234567"], {}, lambda *a: EpochOnly(None))
+        self.assertEqual(code, 1)
+        self.assertIn("does not enforce the independent BYO keyring (Core PR #357)", err.getvalue())
 
     def test_older_diverged_or_unverifiable_images_are_refused(self):
         for relation in (PRECEDES, DIVERGED, CannotVerify("GitHub answered HTTP 500")):
@@ -103,9 +125,11 @@ class AIEpochFloorGateTests(unittest.TestCase):
             with self.subTest(references=references):
                 self.assertEqual(run_gate(references, CONTAINS)[0], 2)
 
-    def test_the_floor_is_core_pr_332(self):
+    def test_the_floors_are_core_prs_332_and_357(self):
         self.assertTrue(gate.AI_EPOCH_FLOOR.startswith("d7f7688"))
-        self.assertEqual(len(gate.AI_EPOCH_FLOOR), 40)
+        self.assertTrue(gate.BYO_KEYRING_FLOOR.startswith("01f7e72"))
+        for floor in (gate.AI_EPOCH_FLOOR, gate.BYO_KEYRING_FLOOR):
+            self.assertEqual(len(floor), 40)
 
 
 class AIEpochFloorWiringTests(unittest.TestCase):

@@ -3577,13 +3577,13 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
 }
 
 # CORE #346 / AZURE #188: the independent BYO provider keyring is scoped to the
-# deployment environment (dev, or prod and hub, which must hold the same key
-# because prod plans in `prod` and applies in `hub`), never to the repository,
-# so dev and prod cannot share one. It is generated separately from the cloud
-# key, and only when every target environment lacks it: a rerun never replaces
-# an in-use key, and a partial set is left for the owner to repair by hand.
-$byoKeyTargets = @(Get-SubscriptionSecretEnvironments -EnvironmentName $Environment -SubscriptionId $resolvedSubscriptionId |
-    ForEach-Object { $_.EnvironmentName })
+# environment whose jobs consume it (dev, or hub for prod: every prod job of
+# 210 and 360 runs under the `hub` approval gate), never to the repository nor
+# to the ungated `prod` environment, so dev and prod cannot share one and the
+# prod key never sits outside the gate. It is generated separately from the
+# cloud key, and only when the target lacks it: a rerun never replaces an
+# in-use key.
+$byoKeyTargets = @(if ($Environment -eq "prod") { "hub" } else { "dev" })
 $byoKeyPresent = @($byoKeyTargets | Where-Object {
     (Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_).ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
 })

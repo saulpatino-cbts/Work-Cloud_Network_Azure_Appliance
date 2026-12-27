@@ -419,7 +419,7 @@ with only the permissions each needs.
 | `CNA_AZURE_DNS_ZONE_ID` (Variable, optional) | Resource ID of the client's **public** Azure DNS zone holding the `CNA_NEXTAUTH_URL` host, in the deployment subscription and workload resource group (#156, the Azure form of AWS `CNA_ROUTE53_ZONE_ID`). When set, Terraform writes only Front Door's `_dnsauth` ownership TXT record so the managed certificate validates; the client keeps the traffic CNAME. Unset (default) leaves DNS untouched. An existing `_dnsauth` record set must be imported to `module.security.azurerm_dns_txt_record.frontdoor_validation[0]` first. Not for the default `*.azurefd.net` host or a customer PFX certificate |
 | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` (Secrets) | Generate through the client's secret-management process, not in this file. `100`, `210` and Terraform refuse placeholders (`placeholder`, `changeme`, `change-me`, `replace-me`, `your-secret`, `todo`, …) and enforce printable ASCII with no spaces or line breaks — a value saved with a trailing newline is refused — plus: Postgres password 8-128 characters with 3 of upper/lower/digit/symbol (the Azure flexible-server rule); `CNA_NEXTAUTH_SECRET` at least 32 characters; encryption key standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`). Never replace an existing key: re-save the same bytes, trimmed, or re-encrypt first (#140) |
 | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (optional Secret) | Unset outside a key rotation. During one: comma-separated, no spaces, each entry base64 of exactly 32 bytes, no duplicates, never the current key. Set only by the "Rotating the credential encryption key" runbook below |
-| `CNA_BYO_KEY_ENCRYPTION_KEY` (Secret, `byo-api`) | Required in `byo-api`, unused in `saas`. The independent BYO provider keyring (Core #346, #188): standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`), never equal to the cloud key or any of its previous keys. The bootstrap script generates it; never replace one in use outside the "BYO provider keyring" runbook below |
+| `CNA_BYO_KEY_ENCRYPTION_KEY` (Secret, `byo-api`) | Required in `byo-api`, unused in `saas`. The independent BYO provider keyring (Core #346, #188): standard Base64 of exactly 32 random bytes (`openssl rand -base64 32`), never equal to the cloud key or any of its previous keys. The bootstrap script generates it on `dev`, or on `hub` only for prod (every prod job runs under the `hub` gate; never put it on `prod`); never replace one in use outside the "BYO provider keyring" runbook below |
 | `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` (optional Secret, `byo-api`) | Unset outside a BYO key rotation. Same format rules as `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, never the current BYO key, and disjoint from the cloud keyring |
 | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` (optional environment Variable) | Unset until a rotation retires a key. Then the `CNA_CREDENTIAL_KEYRING_VERSION` of the clean dry run, set on that environment (`dev`, or `hub` for prod) by the runbook below. Not a secret |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY`, `DOCKERHUB_TOKEN` (Secrets) | Approved App and pull-only registry credentials; never dispatch inputs |
@@ -542,7 +542,9 @@ Both tiers also carry the same `CNA_AI_CONFIG_EPOCH` (Core #318), the id of
 replaces it. A new epoch invalidates the stored BYO data-egress acknowledgement.
 An image built before Core PR #332 (`sha-d7f7688`) ignores the epoch, so in BYO mode `210`
 and `220` refuse any api or web image whose tagged Core commit does not descend from it
-(`scripts/ci/check_ai_epoch_floor.py`, #175); `220` reads `CNA_AI_MODE` from the live
+(`scripts/ci/check_ai_epoch_floor.py`, #175), or from Core PR #357 (`sha-01f7e72`,
+the independent BYO keyring, #188): the web-only `--check-keyrings` step cannot prove an api
+selected independently of it; `220` reads `CNA_AI_MODE` from the live
 Container Apps and fails closed when it cannot.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
@@ -1196,10 +1198,14 @@ key). Do this once, with the owner's approval, before resuming service on the ne
 1. Stage: add the new key as `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` and run `210`. Verify that
    every active web and api revision runs the new `CNA_BYO_KEYRING_VERSION` and older revisions
    are deactivated, then set the environment variable `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION`
-   to that version (`dev`, or `hub` for prod).
+   to `<that version>+<latest web revision name>+<latest api revision name>` (`dev`, or `hub` for
+   prod). The revision names make a confirmation stale after any later rollout, including a
+   detach and reattach, which keeps the vault versions.
 2. Promote: make the new key current (the old key moves to previous) and run `210`. The plan
    check refuses a BYO promotion whose incoming key was not staged, whose deployed web or api
-   does not run the staged keyring, or whose confirmation does not match.
+   does not run the staged keyring with both BYO keys attached and pinned to those vault
+   versions, whose planned web or api drops either BYO reference, whose planned retired list
+   loses the outgoing key, or whose confirmation does not match.
 3. Drain, run `reencrypt-credentials.mjs --byo`, then `--byo --apply`, then `--verify`, each from a
    trusted job as in the cutover.
 4. Detach: set `CNA_BYO_KEYRING_PREVIOUS_DETACHED=true` and run `210`. This drops the
@@ -1210,9 +1216,10 @@ key). Do this once, with the owner's approval, before resuming service on the ne
    `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION`. The plan check refuses removing a secret that the
    deployed template still references, so skipping step 4 fails closed.
 
-The first `byo-api` deploy of an environment must leave `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`
-unset: the live-value check that compares it with the vault needs the current BYO secret to exist
-already. Write the secrets from files on that environment
+The first `byo-api` deploy of an environment, and a return to `byo-api` after its BYO secrets
+were removed, must leave `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` unset: the live-value check that
+compares it with the vault needs the current BYO secret to exist already, and Terraform refuses
+the run with this runbook's message otherwise. Set it again in the next run. Write the secrets from files on that environment
 (`gh secret set CNA_BYO_KEY_ENCRYPTION_KEY --env dev < byo-key.txt`; `--env hub` for prod), never as
 arguments.
 
@@ -1225,8 +1232,13 @@ arguments.
 - The BYO plan-check rules cover promotion staging and the env-before-secret order. They do not
   prove that `--byo --apply` and `--verify` ran before step 4; that is the owner's evidence.
 - `220-fast-redeploy` bypasses the `--check-keyrings` step, like the rest of `210`'s gates.
-- Switching `byo-api` → `saas` deletes the BYO Key Vault secrets; that switch is already a human
-  decision.
+- Switching `byo-api` → `saas` deletes the BYO Key Vault secrets and removes them from web and api
+  in the same apply that changes their templates, so the deployed revisions lose them and BYO
+  rows become unreadable. That switch is a human decision, and the plan check refuses it, both
+  before the platform apply and on the workload plan, until the environment variable
+  `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` equals the `+`-joined latest revision names of the
+  deployed web and api that reference the BYO keys (web first). Set it only after exporting or
+  re-encrypting the BYO data and accepting that those revisions fail, then unset it.
 - The tests prove the wiring offline only; the `--check-keyrings` step, the cutover and the
   rotation have not run against a live environment.
 
@@ -1424,7 +1436,8 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms an environment's re-encryption finished before `210` may detach or retire a previous key (#140). See "Rotating the credential encryption key" |
 | Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms the staged `CNA_CREDENTIAL_KEYRING_VERSION` and latest web revision name, plus the latest API revision name while a pre-#188 `byo-api` API revision is deployed, after older revisions drain (#140) |
 | Variable | `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED` | Optional, environment-scoped, `byo-api` only: removes the cloud keyring Container Apps secret entries from api, in an apply after the one that removed its environment variables and after older api revisions are deactivated (#188). Ignored in `saas` |
-| Variable | `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped, `byo-api` only: confirms the staged `CNA_BYO_KEYRING_VERSION` runs on web and api before a BYO key promotion (#188). See "BYO provider keyring" |
+| Variable | `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped, `byo-api` only: confirms the staged `CNA_BYO_KEYRING_VERSION` and the latest web and api revision names before a BYO key promotion (#188). See "BYO provider keyring" |
+| Variable | `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` | Optional, environment-scoped: the latest web and api revision names that still reference the BYO keys, confirming a `byo-api` → `saas` switch (#188). See "BYO provider keyring" |
 | Variable | `CNA_BYO_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped, `byo-api` only: drops `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` from web and api while keeping the secret, before it is deleted (#188) |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: detaches consumers while retaining the final previous-key secret. Do not set while final-key retirement is on hold |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms drainage before final-key deletion as `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`. Do not set while final-key retirement is on hold |

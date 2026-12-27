@@ -33,16 +33,26 @@ locals {
   cloud_keyring = concat([var.credential_encryption_key], local.credential_keys_previous)
 }
 
-# Read only while retired BYO keys are configured AND the ARM listing in main.tf
-# shows the secret exists: switching an existing environment to byo-api with
-# CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS already set must not read a secret that
-# this apply creates. When the vault itself is created in the same apply the
-# listing is deferred and this count is unknown, so the plan fails: a first
-# byo-api deploy must leave the retired BYO list unset (README runbook).
+# Read while retired BYO keys are configured, exactly like the cloud key's live
+# read in main.tf. The count uses plan-known inputs only: the ARM listing can
+# be unknown at plan time (a vault created or changed in the same apply), and
+# an unknown count fails the plan, so it cannot select the instance.
+# Existence is checked separately by the precondition: entering or re-entering
+# byo-api with CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS set while the vault holds
+# no BYO key fails closed with a runbook message instead of reading a secret
+# this apply has yet to create; that first byo-api apply leaves the retired BYO
+# list unset (README runbook).
 data "azurerm_key_vault_secret" "byo_key_encryption_key_live" {
-  count        = local.byo_keys_previous_configured && local.byo_key_exists ? 1 : 0
+  count        = local.byo_keys_previous_configured ? 1 : 0
   name         = "cna-byo-key-encryption-key"
   key_vault_id = var.key_vault_id
+
+  lifecycle {
+    precondition {
+      condition     = local.byo_key_exists
+      error_message = "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS is set but Key Vault holds no cna-byo-key-encryption-key yet. Run the first byo-api deploy with the retired BYO list unset, then set it again; see the README BYO keyring runbook."
+    }
+  }
 }
 
 resource "terraform_data" "byo_key_fingerprint" {

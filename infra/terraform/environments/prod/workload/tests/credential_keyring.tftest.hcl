@@ -848,9 +848,9 @@ run "saas_api_carries_no_keyring" {
 # carries no cloud keyring env var and no cloud keyring Key Vault reference.
 run "byo_api_api_carries_only_the_byo_keyring" {
   command = plan
-  # An existing vault (a greenfield vault defers the listing, and a first
-  # byo-api deploy must leave the retired BYO list unset) that holds no BYO key
-  # yet: the live BYO read is skipped.
+  # An existing vault (a first byo-api deploy must leave the retired BYO list
+  # unset) that already holds the current BYO key: the live BYO read finds it
+  # unchanged.
   override_module {
     target = module.identity
     outputs = {
@@ -868,7 +868,7 @@ run "byo_api_api_carries_only_the_byo_keyring" {
       output = {
         current            = 946684800
         current_exists     = true
-        byo_current_exists = false
+        byo_current_exists = true
       }
     }
   }
@@ -876,6 +876,13 @@ run "byo_api_api_carries_only_the_byo_keyring" {
     target = module.runtime.data.azurerm_key_vault_secret.credential_encryption_key_live
     values = {
       value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
+  override_data {
+    target = module.runtime.data.azurerm_key_vault_secret.byo_key_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDM="
       expiration_date = "2030-01-01T00:00:00Z"
     }
   }
@@ -1027,8 +1034,15 @@ run "byo_previous_detach_keeps_the_secret" {
       output = {
         current            = 946684800
         current_exists     = true
-        byo_current_exists = false
+        byo_current_exists = true
       }
+    }
+  }
+  override_data {
+    target = module.runtime.data.azurerm_key_vault_secret.byo_key_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDM="
+      expiration_date = "2030-01-01T00:00:00Z"
     }
   }
   variables {
@@ -1201,8 +1215,9 @@ run "runtime_byo_refuses_dropping_an_unretained_live_key" {
 
 # AZURE #188 review: entering byo-api on an existing vault with retired BYO
 # keys already set must not read cna-byo-key-encryption-key before this apply
-# creates it. The listing says it is absent, so the live read is skipped.
-run "runtime_byo_live_read_skipped_while_the_secret_is_absent" {
+# creates it. The live read's count is plan-known; the listing saying the
+# secret is absent fails its precondition with the runbook message instead.
+run "runtime_byo_live_read_refused_while_the_secret_is_absent" {
   command = plan
   override_data {
     target = data.azapi_resource_list.credential_key_expiry
@@ -1236,10 +1251,7 @@ run "runtime_byo_live_read_skipped_while_the_secret_is_absent" {
     byo_keyring_enabled              = true
     byo_key_encryption_keys_previous = var.fixture_byo_retired
   }
-  assert {
-    condition     = length(data.azurerm_key_vault_secret.byo_key_encryption_key_live) == 0 && length(azurerm_key_vault_secret.byo_key_encryption_key) == 1
-    error_message = "With the BYO secret absent the live read must be skipped and the secret created."
-  }
+  expect_failures = [data.azurerm_key_vault_secret.byo_key_encryption_key_live]
 }
 
 run "detached_previous_key_is_retained_without_app_references" {

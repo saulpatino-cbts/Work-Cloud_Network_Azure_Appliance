@@ -621,26 +621,51 @@ class ByoKeyringRules(unittest.TestCase):
     BYO_REF = "byo-key-encryption-key"
     BYO_PREVIOUS_REF = "byo-key-encryption-keys-previous"
 
-    def byo_plan(self, current, previous=None, *, version="bcur1+bprev1"):
-        p = add_consumers(plan(steady(), steady(KEY_OLDER, "prev1")), version="cur1+prev1")
+    BYO_STAGE_PROOF = f"bcur1+bprev1+{WEB_REVISION}+{API_REVISION}"
+
+    def byo_plan(self, current, previous=None, *, version="bcur1+bprev1", attached=True, legacy_api=True):
+        p = add_consumers(plan(steady(), steady(KEY_OLDER, "prev1")), version="cur1+prev1", legacy_api=legacy_api)
         p["resource_changes"].append({"address": guard.BYO_CURRENT, "change": current})
         if previous is not None:
             p["resource_changes"].append({"address": guard.BYO_PREVIOUS, "change": previous})
+        refs = ((guard.BYO_CURRENT_ENV, self.BYO_REF), (guard.BYO_PREVIOUS_ENV, self.BYO_PREVIOUS_REF))
         for address in (guard.WEB, guard.API):
             change = guard._find(p, address)
             for side in ("before", "after"):
-                change[side]["template"][0]["container"][0]["env"].extend([
-                    {"name": "CREDENTIAL_ENCRYPTION_KEY_BYO", "secret_name": self.BYO_REF},
-                    {"name": guard.BYO_VERSION_ENV, "value": version},
-                ])
-                change[side]["secret"].append({"name": self.BYO_REF})
+                env = change[side]["template"][0]["container"][0]["env"]
+                env.append({"name": guard.BYO_VERSION_ENV, "value": version})
+                for (name, ref), pinned in zip(refs, version.split("+")):
+                    if ref == self.BYO_PREVIOUS_REF and previous is None:
+                        continue
+                    if attached or ref == self.BYO_REF:
+                        env.append({"name": name, "secret_name": ref})
+                    change[side]["secret"].append(
+                        {"name": ref, "key_vault_secret_id": f"https://fixture.test/secrets/cna-{ref}/{pinned}"}
+                    )
         return p
 
-    def promote(self):
+    def promote(self, **kwargs):
         return self.byo_plan(
             secret(["update"], self.BYO_KEY_OLD, self.BYO_KEY_NEW, "bcur1"),
             secret(["update"], self.BYO_KEY_NEW, self.BYO_KEY_OLD, "bprev1"),
+            **kwargs,
         )
+
+    def switch_to_saas(self):
+        p = self.byo_plan(
+            secret(["delete"], self.BYO_KEY_OLD, None, "bcur1"),
+            secret(["delete"], self.BYO_KEY_NEW, None, "bprev1"),
+            legacy_api=False,
+        )
+        # The API's cloud app secrets were retired first (api_cloud_keyring_secrets_retired).
+        api = guard._find(p, guard.API)
+        for side in ("before", "after"):
+            api[side]["secret"] = [s for s in api[side]["secret"] if s["name"] in guard.BYO_REF_NAMES]
+        for address in (guard.WEB, guard.API):
+            after = guard._find(p, address)["after"]
+            after["template"][0]["container"][0]["env"] = [{"name": "CNA_AI_MODE", "value": "saas"}]
+            after["secret"] = [s for s in after["secret"] if s["name"] not in guard.BYO_REF_NAMES]
+        return p
 
     def test_steady_byo_keyring_is_allowed(self):
         p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
@@ -651,10 +676,11 @@ class ByoKeyringRules(unittest.TestCase):
         self.assertEqual(guard.check(p, "", "t"), [])
 
     def test_staged_byo_promotion_with_confirmation_is_allowed(self):
-        self.assertEqual(guard.check(self.promote(), "", "t", byo_staged_version="bcur1+bprev1"), [])
+        self.assertEqual(guard.check(self.promote(), "", "t", byo_staged_version=self.BYO_STAGE_PROOF), [])
 
     def test_byo_promotion_without_confirmation_is_refused(self):
-        for staged in ("", "bcur1+wrong"):
+        # A bare vault version survives a detach and reattach; it no longer confirms.
+        for staged in ("", "bcur1+wrong", "bcur1+bprev1", f"bcur1+bprev1+{WEB_REVISION}+api--older"):
             with self.subTest(staged=staged):
                 errors = guard.check(self.promote(), "", "t", byo_staged_version=staged)
                 self.assertIn("CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION", errors[0])
@@ -664,7 +690,7 @@ class ByoKeyringRules(unittest.TestCase):
             secret(["update"], self.BYO_KEY_OLD, self.BYO_KEY_NEW, "bcur1"),
             secret(["update"], "fixture-byo-other", self.BYO_KEY_OLD, "bprev1"),
         )
-        errors = guard.check(p, "", "t", byo_staged_version="bcur1+bprev1")
+        errors = guard.check(p, "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
         self.assertIn("not in the deployed CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS", errors[0])
 
     def test_byo_promotion_needs_both_apps_on_the_staged_keyring(self):
@@ -673,8 +699,67 @@ class ByoKeyringRules(unittest.TestCase):
                 p = self.promote()
                 env = guard._find(p, address)["before"]["template"][0]["container"][0]["env"]
                 next(e for e in env if e["name"] == guard.BYO_VERSION_ENV)["value"] = "bcur0+bprev0"
-                errors = guard.check(p, "", "t", byo_staged_version="bcur1+bprev1")
+                errors = guard.check(p, "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
                 self.assertIn("does not run the staged BYO keyring", errors[0])
+
+    def test_byo_promotion_needs_both_deployed_keys_attached_and_pinned(self):
+        errors = guard.check(self.promote(attached=False), "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
+        self.assertIn("does not run the staged BYO keyring", errors[0])
+        for address in (guard.WEB, guard.API):
+            with self.subTest(address=address):
+                p = self.promote()
+                for entry in guard._find(p, address)["before"]["secret"]:
+                    if entry["name"] == self.BYO_PREVIOUS_REF:
+                        entry["key_vault_secret_id"] = entry["key_vault_secret_id"].replace("bprev1", "bprev0")
+                errors = guard.check(p, "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
+                self.assertIn("does not run the staged BYO keyring", errors[0])
+
+    def test_byo_promotion_must_keep_both_planned_keys_attached(self):
+        for address in (guard.WEB, guard.API):
+            with self.subTest(address=address):
+                p = self.promote()
+                env = guard._find(p, address)["after"]["template"][0]["container"][0]["env"]
+                env[:] = [e for e in env if e["name"] != guard.BYO_PREVIOUS_ENV]
+                errors = guard.check(p, "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
+                self.assertIn("drops a BYO key reference", errors[0])
+
+    def test_byo_promotion_must_keep_the_outgoing_key(self):
+        for previous in (
+            secret(["update"], self.BYO_KEY_NEW, "fixture-byo-other", "bprev1"),
+            secret(["delete"], self.BYO_KEY_NEW, None, "bprev1"),
+        ):
+            with self.subTest(actions=previous["actions"]):
+                p = self.promote()
+                guard._find(p, guard.BYO_PREVIOUS).update(previous)
+                errors = guard.check(p, "", "t", byo_staged_version=self.BYO_STAGE_PROOF)
+                self.assertIn("without keeping the outgoing key", errors[0])
+                self.assertNotIn(self.BYO_KEY_OLD, errors[0])
+
+    def test_unprepared_byo_to_saas_switch_is_refused(self):
+        errors = guard.check(self.switch_to_saas(), "", "t")
+        self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", errors[0])
+        stale = guard.check(self.switch_to_saas(), "", "t", byo_saas_switch_confirmed=f"web--older+{API_REVISION}")
+        self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", stale[0])
+
+    def test_confirmed_byo_to_saas_switch_is_allowed(self):
+        confirmed = f" {WEB_REVISION}+{API_REVISION}\n"
+        self.assertEqual(guard.check(self.switch_to_saas(), "", "t", byo_saas_switch_confirmed=confirmed), [])
+
+    def test_unprepared_byo_to_saas_switch_is_refused_before_the_platform_apply(self):
+        p = self.byo_plan(steady(self.BYO_KEY_OLD, "bcur1"))
+        resources = [{"address": a, "values": guard._find(p, a)["before"]} for a in (guard.WEB, guard.API)]
+        api = resources[1]["values"]
+        api["secret"] = [s for s in api["secret"] if s["name"] not in (guard.CURRENT_REF_NAME, guard.PREVIOUS_REF_NAME)]
+        env = api["template"][0]["container"][0]["env"]
+        env[:] = [e for e in env if e["name"] not in (guard.CURRENT_ENV, guard.PREVIOUS_ENV, guard.VERSION_ENV)]
+        resources.append({"address": guard.CURRENT, "values": {"value": KEY_OLD}})
+        state = {"format_version": "1.0", "values": {"root_module": {"child_modules": [{"resources": resources}]}}}
+        errors = guard.check_platform_ai_mode(state, "saas", "t", current_key=KEY_OLD)
+        self.assertIn("CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED", errors[0])
+        self.assertEqual(guard.check_platform_ai_mode(
+            state, "saas", "t", current_key=KEY_OLD, byo_saas_switch_confirmed=f"{WEB_REVISION}+{API_REVISION}",
+        ), [])
+        self.assertEqual(guard.check_platform_ai_mode(state, "byo-api", "t", current_key=KEY_OLD), [])
 
     def test_unknown_byo_key_is_refused(self):
         p = self.byo_plan(secret(["update"], self.BYO_KEY_OLD, None, "bcur1", after_unknown=True))

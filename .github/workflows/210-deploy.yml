@@ -532,6 +532,10 @@ jobs:
       # CNA_AI_CONFIG_EPOCH this deploy injects (#160); an api or web image
       # older than Core #332 ignores it and keeps a stale acknowledgement.
       # Same tag-based ancestry as the schema floor above, same residual risk.
+      # AZURE #188: the same step also requires Core #357 (independent BYO
+      # keyring) in both tiers: the web-only --check-keyrings step cannot
+      # prove an independently selected api, and this deploy removes the
+      # cloud keyring an older api would still need for BYO rows.
       - name: Require epoch-aware images in BYO mode
         if: inputs.ai_mode == 'byo-api'
         working-directory: .
@@ -1619,6 +1623,7 @@ jobs:
           TF_VAR_credential_keyring_previous_detached: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED || 'false' }}
           TF_VAR_api_cloud_keyring_secrets_retired: ${{ vars.CNA_API_CLOUD_KEYRING_SECRETS_RETIRED || 'false' }}
           TF_VAR_byo_keyring_previous_detached: ${{ vars.CNA_BYO_KEYRING_PREVIOUS_DETACHED || 'false' }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
         run: terraform show -json | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py" --platform-ai-mode "$AI_MODE"
 
       - name: Terraform apply (platform)
@@ -1774,6 +1779,7 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/workload
           CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
           CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
@@ -2236,6 +2242,7 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/workload
           CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION }}
           CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION: ${{ vars.CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION }}
+          CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED: ${{ vars.CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED }}
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
           CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"

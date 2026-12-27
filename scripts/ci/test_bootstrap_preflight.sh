@@ -127,16 +127,17 @@ run 0 "$REPO" dev --ai-mode byo-api
 complete
 run 0 "$REPO" dev
 lacks "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment"
-# Prod plans in `prod` and applies in `hub`: both must hold the BYO key.
+# Every prod job of 210 runs under `hub`: the BYO key there suffices, and a
+# copy only on the ungated `prod` environment does not count.
 complete
 printf 'CNA_BYO_AI_PROVIDERS\nCNA_AI_ENGINE_DEFAULT\n' >> "$TMP/variable.hub"
-printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.hub"
-run 1 "$REPO" prod --ai-mode byo-api
-has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'prod' (210 with ai_mode=byo-api plans prod there)"
-lacks "is not set on environment 'hub'"
 printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' > "$TMP/secret.prod"
-run 0 "$REPO" prod --ai-mode byo-api
+run 1 "$REPO" prod --ai-mode byo-api
+has "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment 'hub' (210 with ai_mode=byo-api"
 rm -f "$TMP/secret.prod"
+printf 'CNA_BYO_KEY_ENCRYPTION_KEY\n' >> "$TMP/secret.hub"
+run 0 "$REPO" prod --ai-mode byo-api
+lacks "is not set on environment 'prod'"
 
 # With no configured SKU, SaaS defaults to Standard and needs both model names.
 # A configured SKU is not read by this names-only check; report that limitation.
