@@ -450,7 +450,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(job.index(refusal), job.index(name))
         self.assertLess(job.index(name), job.index(migrate))
         block = job.split(name, 1)[1].split("- name:", 1)[0]
-        self.assertIn("if: inputs.ai_mode == 'byo-api'", block)
+        self.assertIn("if: steps.byo_gates.outputs.run == 'true'", block)
         self.assertNotIn("continue-on-error", block)
         self.assertIn("--network none", block)
         self.assertIn("credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings", block)
@@ -462,6 +462,53 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(f"-e {var} ", block, f"{var} must be inherited by name, never given a value on argv")
             self.assertNotRegex(block, r"-e " + var + r"=")
+
+    def test_byo_gates_run_in_every_mode_from_the_plan_before_the_check(self):
+        # AZURE #188, mirror of AWS #239: the gate decision is not byo-api only.
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  apply:", 1)[1]
+        decide = "- name: Decide whether the BYO keyring gates run"
+        check = "- name: Check the cloud and BYO keyrings are valid and disjoint"
+        refusal = 'run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"'
+        self.assertEqual(text.count(decide), 1)
+        self.assertLess(job.index(refusal), job.index(decide))
+        self.assertLess(job.index(decide), job.index(check))
+        block = job.split(decide, 1)[1].split("- name:", 1)[0]
+        self.assertIn("id: byo_gates", block)
+        self.assertNotIn("if:", block, "the decision itself must run in every AI mode")
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn("AI_MODE: ${{ inputs.ai_mode }}", block)
+        self.assertIn("BYO_KEY_PRESENT: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY != '' }}", block)
+        self.assertIn('terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/byo_keyring_gates.py" decide', block)
+
+    def test_byo_readiness_runs_byo_only_before_the_apply_rolls_web(self):
+        text = read(WORKFLOWS / "210-deploy.yml")
+        job = text.split("\n  apply:", 1)[1].split("\n  verify:", 1)[0]
+        name = "name: Check every BYO row opens with the BYO keyring alone"
+        self.assertEqual(text.count(name), 1)
+        self.assertIn("- &check-byo-readiness\n        " + name, job)
+        migrate = job.index("- &run-database-migrations")
+        ready = job.index("- &check-byo-readiness")
+        apply = job.index("- name: Terraform apply (workload)")
+        self.assertLess(migrate, ready)
+        self.assertLess(ready, apply, "web must wait for the readiness gate")
+        post = job.split("- *run-database-migrations", 1)[1]
+        self.assertTrue(post.lstrip().startswith("- *check-byo-readiness"))
+        block = job[ready:apply]
+        self.assertIn(
+            "if: steps.byo_gates.outputs.run == 'true' && env.CNA_MIGRATION_DONE == 'true' "
+            "&& env.CNA_BYO_READINESS_DONE != 'true'",
+            block,
+        )
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn('echo "      - credential-tools/scripts/reencrypt-credentials.mjs"', block)
+        self.assertIn('echo "      - --byo"', block)
+        self.assertIn('if [ "$STATUS" != "Succeeded" ]; then', block)
+        self.assertIn("--yaml \"$READY_YAML\"", block)
+        self.assertIn('echo "        secretRef: byo-key-encryption-key"', block)
+        # BYO only: the dry run proves the BYO ring alone opens every row.
+        self.assertNotIn("CREDENTIAL_ENCRYPTION_KEY", block)
+        self.assertNotIn("credential-encryption-key", block)
 
     def test_byo_keyring_scope_job_refuses_shared_copies_before_policy_gates(self):
         # Every other 210 job runs under an environment, where a missing

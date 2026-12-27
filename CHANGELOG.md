@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   older than Core PR #357 (`check_ai_epoch_floor.py`), and `220` refuses a
   live byo-api app without the BYO keyring reference. The bootstrap writes
   the BYO key to `dev` or `hub` only, never `prod`.
+  Mirroring AWS #239 (owner decision on AWS #231), `byo_keyring_gates.py`
+  runs the BYO gates in every AI mode: always in byo-api, and in saas only
+  when the plan changes a keyring secret (skipping with a notice when saas
+  holds no BYO ring, #198). When they run, api and web must be one
+  digest-pinned Core build, and a `--byo` readiness job (DB plus BYO ring
+  only) must pass after the migration and before the apply rolls web.
+  Pre-#357 images fail these gates; they are never skipped.
   `refuse_credential_keyring_plan.py` treats api as a cloud-key reader
   only while a pre-#188 api template is deployed. `saas` plans are unchanged
   (workload `terraform test`). The bootstrap script generates the BYO key.

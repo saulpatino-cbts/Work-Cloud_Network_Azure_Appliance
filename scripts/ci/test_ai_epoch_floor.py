@@ -139,9 +139,13 @@ class AIEpochFloorWiringTests(unittest.TestCase):
         names = [s.get("name") for s in steps]
         step = step_named(steps, STEP_210)
         self.assertEqual(step["if"], "inputs.ai_mode == 'byo-api'")
-        self.assertEqual(
-            step["run"], 'python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"'
+        self.assertIn('python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"', step["run"])
+        # AZURE #188 (mirror of AWS #239): one Core build answers for both tiers.
+        self.assertIn(
+            'python3 scripts/ci/byo_keyring_gates.py same-build "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"',
+            step["run"],
         )
+        self.assertIn("set -euo pipefail", step["run"])
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
         self.assertLess(names.index("Generate GitHub App token (core repository, read)"), names.index(STEP_210))
 

@@ -206,6 +206,8 @@ jobs:
       - name: BYO AI configuration epoch floor tests (#175)
         # Needs the PyYAML installed by the workflow suite step above.
         run: python3 scripts/ci/test_ai_epoch_floor.py
+      - name: BYO keyring gate decision and same-build tests (#188)
+        run: python3 scripts/ci/test_byo_keyring_gates.py
       - name: Guard wiring contract (issues #87, #90)
         # Asserts every scripts/ci/test_* guard still has a real invocation
         # here, in a step that can still fail the build, and that the job

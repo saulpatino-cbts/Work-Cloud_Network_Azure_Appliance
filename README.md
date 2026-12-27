@@ -1177,12 +1177,29 @@ the script then warns, generates nothing, and leaves it for you to copy into the
 **What `210` checks.** Terraform and `210`'s environment-scoped client-config check
 (`validate_client_config.sh`; `100` has no environment and does not read the BYO keys) refuse a missing,
 non-canonical or duplicated BYO key, a previous key equal to the current one, and any key shared
-with the cloud keyring. Then, in `byo-api` only, before the migration and the workload apply,
-`210` runs the release's own web image as
-`node credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings` with no network and the
-four keyring values inherited from the step environment, never on a command line. It fails closed:
-a refusal, or a web image older than CORE #357 that does not know the flag, stops the deploy, so
-the new wiring never reaches an api that cannot read it.
+with the cloud keyring. Then `scripts/ci/byo_keyring_gates.py decide` reads the final workload
+plan and decides whether the BYO keyring gates run (owner decision, mirroring AWS #231 / AWS #239):
+
+- In `byo-api` they run on every release; a missing `CNA_BYO_KEY_ENCRYPTION_KEY` secret refuses
+  the deploy.
+- In `saas` they run only when the plan changes one of the four keyring Key Vault secrets. A saas
+  environment holds no BYO ring, so a keyring change there without the
+  `CNA_BYO_KEY_ENCRYPTION_KEY` environment secret skips the gates with a notice (residual, see
+  #198).
+- Whenever they run, the api and web images must be digest-pinned from the same Core build
+  (`byo_keyring_gates.py same-build`, also run by the plan job's epoch-floor step), because the
+  web image proves the keyrings on the api's behalf.
+
+When they run, before the migration and the workload apply, `210` runs the release's own web image
+as `node credential-tools/scripts/reencrypt-credentials.mjs --check-keyrings` with no network and
+the four keyring values inherited from the step environment, never on a command line. After the
+migration and still before the apply rolls web, it runs the same web image as a one-shot Container
+Apps job with only the database URL and the BYO keyring (`reencrypt-credentials.mjs --byo`, read
+only): every BYO row must open with the BYO keyring alone. On a greenfield or registry-switch
+deploy (AZURE #134), where the migration runs after the apply, this readiness check runs after the
+migration too, so on a registry switch web rolls before it (residual). Both checks fail closed: a
+refusal, stale rows, or a web image older than CORE #357 that does not know the flag stops the
+deploy; an old image is never skipped.
 
 **Cutover of existing BYO data** (an environment that already stored BYO keys under the cloud
 key). Do this once, with the owner's approval, before resuming service on the new images:
