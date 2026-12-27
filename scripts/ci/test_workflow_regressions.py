@@ -8477,7 +8477,9 @@ class ByoExitGuardWiringTests(unittest.TestCase):
             step["working-directory"], "infra/terraform/environments/${{ inputs.environment }}/workload"
         )
         self.assertIn("set -euo pipefail", step["run"])
-        self.assertIn(f'terraform state pull | python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}"', step["run"])
+        self.assertIn(
+            f'terraform state pull | python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}" "${{LIVE_ARGS[@]}}"', step["run"]
+        )
         self.assertEqual(
             step["env"],
             {
@@ -8485,6 +8487,7 @@ class ByoExitGuardWiringTests(unittest.TestCase):
                 "CNA_BYO_EXIT_CONFIRMED": "${{ vars.CNA_BYO_EXIT_CONFIRMED }}",
                 "CATALOG_FILE": "${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json",
                 "STATE_LABEL": "${{ inputs.environment }}/workload",
+                "REGION_SHORT": "${{ vars.AZURE_REGION_SHORT }}",
             },
             "the confirmation is a repository or environment variable, never a dispatch input or a secret",
         )
@@ -8518,6 +8521,33 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         )
         self.assertLess(recheck, names.index("Terraform apply (workload)"))
         self._assert_guard_step(steps[recheck])
+
+    def test_both_guards_read_the_live_container_apps_after_login(self):
+        """AZURE #201: the live web/api templates and active revisions are a third source."""
+        jobs = _binding_workflow()["jobs"]
+        runs = []
+        for job, step_name in ((BINDING_PUBLISHING_JOB, BYO_EXIT_GUARD_STEP), (BINDING_APPLYING_JOB, BYO_EXIT_RECHECK_STEP)):
+            steps = jobs[job]["steps"]
+            names = [step.get("name") for step in steps]
+            guard = names.index(step_name)
+            with self.subTest(job=job):
+                self.assertLess(names.index("Azure login with OIDC"), guard)
+                self.assertLess(names.index("Ensure az containerapp extension"), guard)
+            runs.append(steps[guard]["run"])
+        self.assertEqual(runs[0], runs[1], "the two guard steps read the same sources the same way")
+        run = runs[0]
+        for fragment in (
+            'if [ "$AI_MODE" = "saas" ]; then',
+            "READ_CMD=(az containerapp show)",
+            "READ_CMD=(az containerapp revision list --all)",
+            'RG=$(terraform output -raw resource_group_name 2>/dev/null || true)',
+            'WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)',
+            'API_APP="${WEB_APP/-ca-web/-ca-api}"',
+            '|| RC=$?',
+            'LIVE_ARGS=(--live-dir "$LIVE_DIR" --live-app "$WEB_APP" --live-app "$API_APP")',
+        ):
+            self.assertIn(fragment, run)
+        self.assertNotIn("--query", run, "the script, not a JMESPath filter, decides which revisions count")
 
     def test_only_210_reads_the_confirmation(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
