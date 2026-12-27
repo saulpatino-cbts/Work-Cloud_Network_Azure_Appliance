@@ -27,8 +27,15 @@ FLOOR = "cf4d389b-f85ac3ee-04853e5d-353abd08-20264624".replace("-", "")
 BEFORE = "6902b316-f4d5b5e2-29db4452-da7d32d0-a0848292".replace("-", "")  # cf4d389's parent
 AFTER = "f56dad0b-5612f955-88767325-2e5d6f04-dcd82923".replace("-", "")
 SIDE = "abcdef01-23456789-abcdef01-23456789-abcdef01".replace("-", "")
+#: The CORE #165 v2 credential-ciphertext reader, the CORE #304 floor.
+READER = "9aab3d53-60d1cd86-6d36676d-3b0a1df4-4b472112".replace("-", "")
 
 CONSEQUENCE = "all sign-in stops; existing sessions survive; roll forward to restore"
+READER_CONSEQUENCE = "cannot decrypt any stored cloud credential or BYO AI key"
+
+
+def floor_row(commit):
+    return next(floor for floor in floor_check.MIGRATION_FLOORS if floor.commit == commit)
 
 
 def reference(role, commit, namespace="synthetic-namespace"):
@@ -76,6 +83,15 @@ class FloorDataTests(unittest.TestCase):
     def test_the_shipped_floor_data_is_usable(self):
         self.assertEqual(floor_check.floor_problems(floor_check.MIGRATION_FLOORS), [])
 
+    def test_the_v2_credential_reader_is_the_newest_floor(self):
+        commits = [floor.commit for floor in floor_check.MIGRATION_FLOORS]
+        self.assertEqual(commits[-1], READER, "CORE #304: the #306 reader (9aab3d5) must be the newest floor")
+        self.assertLess(commits.index(FLOOR), commits.index(READER), "floors are listed oldest first")
+        row = floor_row(READER)
+        self.assertIn("CORE #304", row.origin)
+        self.assertIn("#306", row.origin)
+        self.assertIn(READER_CONSEQUENCE, row.consequence)
+
     def test_an_empty_or_malformed_floor_list_refuses(self):
         self.assertTrue(floor_check.floor_problems(()))
         bad = floor_check.Floor(
@@ -88,7 +104,9 @@ class FloorDataTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
-    floors = floor_check.MIGRATION_FLOORS
+    # The single-floor behaviour, against the CORE #166 row alone; every floor
+    # together is ReaderFloorTests below.
+    floors = (floor_row(FLOOR),)
 
     def test_refuses_an_image_built_before_the_floor(self):
         refusals, verified = floor_check.check(release(BEFORE), self.floors, history())
@@ -160,6 +178,60 @@ class CheckTests(unittest.TestCase):
             floor_check.core_commit_of("docker.io/ns/cna:sha-f56dad0@sha256:" + "0" * 64),
             ("cli", "f56dad0"),
         )
+
+
+class FloorAwareHistory:
+    """Ancestry keyed by (floor, short commit), for checks against every floor."""
+
+    def __init__(self, relations):
+        self.relations = {(floor, commit[:7]): relation for (floor, commit), relation in relations.items()}
+
+    def relation(self, floor, commit):
+        if (floor, commit) not in self.relations:
+            raise floor_check.CannotVerify("GitHub answered HTTP 404 for %s" % commit)
+        return self.relations[(floor, commit)]
+
+
+def real_history():
+    """The real core order: BEFORE < FLOOR (cf4d389) < READER (9aab3d5)."""
+    return FloorAwareHistory(
+        {
+            (FLOOR, BEFORE): floor_check.PRECEDES,
+            (READER, BEFORE): floor_check.PRECEDES,
+            (FLOOR, FLOOR): floor_check.CONTAINS,
+            (READER, FLOOR): floor_check.PRECEDES,
+            (FLOOR, READER): floor_check.CONTAINS,
+            (READER, READER): floor_check.CONTAINS,
+        }
+    )
+
+
+class ReaderFloorTests(unittest.TestCase):
+    """CORE #304: no deploy, rollback included, may reach an image before the v2 reader."""
+
+    floors = floor_check.MIGRATION_FLOORS
+
+    def test_rejects_a_pre_reader_image_that_satisfies_the_old_floor(self):
+        # The published sha-cf4d389 release passed the CORE #166 floor alone.
+        refusals, verified = floor_check.check(release(FLOOR), self.floors, real_history())
+        self.assertEqual(len(refusals), 3, refusals)
+        self.assertEqual(verified, [])
+        for refusal in refusals:
+            self.assertIn("predates", refusal)
+            self.assertIn(READER, refusal)
+            self.assertIn(READER_CONSEQUENCE, refusal)
+            self.assertNotIn(CONSEQUENCE, refusal)
+
+    def test_accepts_an_image_built_from_the_reader(self):
+        refusals, verified = floor_check.check(release(READER), self.floors, real_history())
+        self.assertEqual(refusals, [])
+        self.assertEqual([role for role, _, _ in verified], ["api", "web", "migrator"])
+
+    def test_an_image_before_both_floors_is_refused_by_each(self):
+        refusals, _ = floor_check.check([reference("web", BEFORE)], self.floors, real_history())
+        self.assertEqual(len(refusals), 2, refusals)
+        self.assertIn(CONSEQUENCE, refusals[0])
+        self.assertIn(READER_CONSEQUENCE, refusals[1])
 
 
 class Response(io.BytesIO):
