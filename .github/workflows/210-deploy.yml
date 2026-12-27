@@ -1694,8 +1694,11 @@ jobs:
             # AZURE #201: the live web and api templates and their active
             # revisions are the third source. Names come from the workload
             # state, else from the same RG derivation as the Key Vault step.
-            RG=$(terraform output -raw resource_group_name 2>/dev/null || true)
-            WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
+            # `output -raw` prints a warning to stdout and exits 0 on an empty
+            # state (hashicorp/terraform#32384), so read the JSON map instead.
+            OUTPUTS=$(terraform output -json 2>/dev/null || true)
+            RG=$(jq -r '.resource_group_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            WEB_APP=$(jq -r '.web_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
             if [ -z "$RG" ] || [ -z "$WEB_APP" ]; then
               if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
                 WORKLOAD_RG="${TFSTATE_RESOURCE_GROUP%-tfstate}"
@@ -2439,8 +2442,11 @@ jobs:
             # AZURE #201: the live web and api templates and their active
             # revisions are the third source. Names come from the workload
             # state, else from the same RG derivation as the Key Vault step.
-            RG=$(terraform output -raw resource_group_name 2>/dev/null || true)
-            WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
+            # `output -raw` prints a warning to stdout and exits 0 on an empty
+            # state (hashicorp/terraform#32384), so read the JSON map instead.
+            OUTPUTS=$(terraform output -json 2>/dev/null || true)
+            RG=$(jq -r '.resource_group_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
+            WEB_APP=$(jq -r '.web_name.value // empty' <<<"$OUTPUTS" 2>/dev/null || true)
             if [ -z "$RG" ] || [ -z "$WEB_APP" ]; then
               if [[ -n "$TFSTATE_RESOURCE_GROUP" && "$TFSTATE_RESOURCE_GROUP" == *-tfstate ]]; then
                 WORKLOAD_RG="${TFSTATE_RESOURCE_GROUP%-tfstate}"

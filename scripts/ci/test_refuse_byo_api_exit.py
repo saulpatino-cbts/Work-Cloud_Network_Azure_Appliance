@@ -220,6 +220,8 @@ class LiveContainerAppSourceTests(unittest.TestCase):
         cases = (
             ("show", "{", "is not JSON"),
             ("show", "", "is not JSON"),
+            ("show", "null", "is null"),
+            ("revisions", "null", "is null"),
             ("show", [], "not the JSON object az returns"),
             ("show", {"properties": {"template": {"containers": []}}}, "no readable template containers"),
             ("show", {"properties": {"template": {"containers": [{"env": {}}]}}}, "env is not the JSON array"),

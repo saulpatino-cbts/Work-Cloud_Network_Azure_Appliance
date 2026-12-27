@@ -64,9 +64,12 @@ def read_live(live_dir: Path, app: str, kind: str):
             f"`az containerapp {kind}` failed for `{app}` (exit {code[:16]!r}), so a live byo-api cannot be ruled out."
         )
     try:
-        return json.loads(out)
+        answer = json.loads(out)
     except ValueError:
         raise Refusal(f"the live `az containerapp {kind}` answer for `{app}` is not JSON.") from None
+    if answer is None:
+        raise Refusal(f"the live `az containerapp {kind}` answer for `{app}` is null; only a not-found error means absent.")
+    return answer
 
 
 def revision_runs_byo(revision, app: str):
