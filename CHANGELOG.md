@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Dedicated api identity with per-secret Key Vault grants** (#199; follows
+  #188, #192 and CORE #346). `cna-api` now runs as its own user-assigned
+  identity, `<name_prefix>-id-api`, created in `modules/runtime`
+  (`api_identity.tf`). It holds Key Vault Secrets User only through one
+  assignment per secret `cna-api` references (`local.api_kv_secret_names`),
+  never on the vault and never on `cna-credential-encryption-key` or
+  `cna-credential-encryption-keys-previous`, which the module refuses as input.
+  It also gets the storage, Foundry (`saas`) and, with
+  `IMAGE_REGISTRY_SCOPE_ID`, AcrPull roles the shared identity held for it, and
+  its `AZURE_CLIENT_ID`, Key Vault references and registry pull switch to it.
+  A 60-second `time_sleep` after the grants gates the api revision. `cna-web`
+  and the re-encryption jobs keep the shared identity. `cna-api` now drops its
+  cloud keyring Container Apps secret entries in every mode, which makes
+  `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED` inert. The first apply creates the
+  identity and its role assignments and updates `cna-api` in place (a new
+  revision); nothing is destroyed or replaced. An api revision from before
+  #192 must deploy a release from before #199 first (README, "BYO provider
+  keyring"). Tested offline by `tests/api_identity.tftest.hcl` and new
+  `image_registry` runs in both workload roots, and by
+  `scripts/ci/test_credential_keyring_wiring.py`; live RBAC propagation is not
+  tested.
 - **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
   runs the new `scripts/ci/check_release_drained.sh` directly before both
   copies of `Run database migrations` (pre-apply and post-apply), mirroring the

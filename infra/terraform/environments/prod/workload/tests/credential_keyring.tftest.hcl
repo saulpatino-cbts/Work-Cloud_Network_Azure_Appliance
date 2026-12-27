@@ -90,6 +90,11 @@ variables {
   fixture_byo_current    = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDM="
   fixture_byo_retired    = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQ="
   byo_key_encryption_key = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDM="
+  # module.runtime's dedicated cna-api identity (AZURE #199), for the runs
+  # that exercise the module directly; the root derives these itself.
+  location                  = "westeurope"
+  api_identity_name         = "cna-dev-weu-id-api"
+  api_key_vault_secret_refs = ["database-url", "api-token"]
   # byo-api: the mode in which cna-api holds the BYO keyring (and only it).
   ai_mode           = "byo-api"
   enable_byo_api    = true
@@ -895,8 +900,8 @@ run "byo_api_api_carries_only_the_byo_keyring" {
     error_message = "In byo-api, cna-api must get no cloud keyring environment variable (Core #346 removed its cloud-key fallback)."
   }
   assert {
-    condition     = contains(module.compute.api_secret_names, "credential-encryption-key") && contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
-    error_message = "Until api_cloud_keyring_secrets_retired, cna-api keeps the cloud keyring secrets its running revision may still reference; only the env vars go in this apply."
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "Since AZURE #199 cna-api carries no cloud keyring Key Vault reference: its own identity is never granted those secrets."
   }
   assert {
     condition     = contains(module.compute.api_env_names, "CNA_BYO_KEY_ENCRYPTION_KEY") && contains(module.compute.api_env_names, "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.api_env_names, "CNA_BYO_KEYRING_VERSION") && contains(module.compute.api_secret_names, "byo-key-encryption-key") && contains(module.compute.api_secret_names, "byo-key-encryption-keys-previous")
@@ -953,12 +958,13 @@ run "saas_has_no_byo_keyring" {
     error_message = "In saas neither app may get a BYO keyring environment variable."
   }
   assert {
-    condition     = contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
-    error_message = "In saas cna-api keeps exactly its pre-#188 Key Vault references."
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "Since AZURE #199 cna-api carries no cloud keyring Key Vault reference in saas either; it never read one."
   }
 }
 
-# AZURE #188 review: the second apply drops the cloud keyring references.
+# AZURE #188 review: the second apply dropped the cloud keyring references.
+# Since AZURE #199 they are never on cna-api; the switch changes nothing.
 run "byo_api_retired_cloud_secrets_leave_api" {
   command = plan
   variables {
@@ -967,7 +973,7 @@ run "byo_api_retired_cloud_secrets_leave_api" {
   }
   assert {
     condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
-    error_message = "With api_cloud_keyring_secrets_retired, cna-api must carry no cloud keyring Key Vault reference."
+    error_message = "cna-api must carry no cloud keyring Key Vault reference, with or without api_cloud_keyring_secrets_retired."
   }
   assert {
     condition     = contains(module.compute.web_secret_names, "credential-encryption-key") && contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
@@ -975,7 +981,7 @@ run "byo_api_retired_cloud_secrets_leave_api" {
   }
 }
 
-# The saas expression does not read api_cloud_keyring_secrets_retired.
+# api_cloud_keyring_secrets_retired has no effect since AZURE #199.
 run "saas_ignores_api_cloud_keyring_secrets_retired" {
   command = plan
   variables {
@@ -989,8 +995,8 @@ run "saas_ignores_api_cloud_keyring_secrets_retired" {
     api_cloud_keyring_secrets_retired = true
   }
   assert {
-    condition     = contains(module.compute.api_secret_names, "credential-encryption-key")
-    error_message = "In saas cna-api keeps its pre-#188 Key Vault reference whatever api_cloud_keyring_secrets_retired says."
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && contains(module.compute.web_secret_names, "credential-encryption-key")
+    error_message = "In saas cna-api carries no cloud keyring reference and cna-web keeps its own, whatever api_cloud_keyring_secrets_retired says."
   }
 }
 

@@ -97,3 +97,63 @@ variable "storage_container_ids" {
   default     = []
   nullable    = false
 }
+
+# ── Dedicated cna-api identity (AZURE #199) ──────────────────────────────────
+
+variable "location" {
+  description = "Azure region for the cna-api user-assigned identity"
+  type        = string
+}
+
+variable "tags" {
+  description = "Tags applied to the cna-api user-assigned identity"
+  type        = map(string)
+  default     = {}
+  nullable    = false
+}
+
+variable "api_identity_name" {
+  description = "Name of the user-assigned managed identity cna-api runs as (AZURE #199). Derived from the environment's name prefix by the workload root."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$", var.api_identity_name))
+    error_message = "api_identity_name must be 3-128 characters: letters, digits, hyphens and underscores, starting with a letter or digit."
+  }
+}
+
+variable "api_key_vault_secret_refs" {
+  description = "Names of the Container App secrets cna-api references from Key Vault. Each gets exactly one Key Vault Secrets User assignment for the api identity, scoped to that one secret. The cloud credential keyring is refused (AZURE #199)."
+  type        = set(string)
+  nullable    = false
+
+  validation {
+    condition     = length(setintersection(var.api_key_vault_secret_refs, ["credential-encryption-key", "credential-encryption-keys-previous"])) == 0
+    error_message = "cna-api must not reference the cloud credential keyring (credential-encryption-key, credential-encryption-keys-previous); its identity is never granted them (AZURE #199, Core #346)."
+  }
+}
+
+variable "foundry_grant_enabled" {
+  description = "Whether to grant the api identity Cognitive Services User on the Foundry account. True in saas only; a plain bool so the count is known at plan."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "foundry_account_id" {
+  description = "Resource ID of the Foundry account, or null when there is none (byo-api). Required when foundry_grant_enabled."
+  type        = string
+  default     = null
+}
+
+variable "image_registry_scope_id" {
+  description = "Resource ID of the vendor ACR (or a narrower scope within it) on which to grant the api identity AcrPull, or \"\" to leave that grant to the owner (AZURE #134). The same value modules/identity grants the shared identity on."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_registry_scope_id == "" || can(regex("(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/]+/providers/Microsoft\\.ContainerRegistry/registries/[A-Za-z0-9]{5,50}(/.+)?$", var.image_registry_scope_id))
+    error_message = "image_registry_scope_id must be \"\" or an ACR resource ID: /subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>[/...]."
+  }
+}

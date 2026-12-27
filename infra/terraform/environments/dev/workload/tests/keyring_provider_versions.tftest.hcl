@@ -39,6 +39,9 @@ variables {
   fixture_previous_new                = "previous-new"
   fixture_current_uri                 = "https://fixture.vault.azure.net/secrets/cna-credential-encryption-key"
   fixture_previous_uri                = "https://fixture.vault.azure.net/secrets/cna-credential-encryption-keys-previous"
+  location                            = "westeurope"
+  api_identity_name                   = "cna-dev-weu-id-api"
+  api_key_vault_secret_refs           = ["database-url", "api-token"]
 }
 
 override_data {

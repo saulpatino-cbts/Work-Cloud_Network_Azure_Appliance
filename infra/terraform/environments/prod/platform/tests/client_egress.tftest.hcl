@@ -144,6 +144,8 @@ run "break_glass_hash_is_optional" {
     credential_encryption_key     = var.fixture_value
     api_token                     = var.fixture_value
     secret_expiration_date        = var.fixture_expiration
+    api_identity_name             = "cna-dev-weu-id-api"
+    api_key_vault_secret_refs     = ["database-url", "api-token"]
   }
   assert {
     condition     = length(azurerm_key_vault_secret.local_admin_password) == 0 && output.local_admin_password_secret_name == null
@@ -169,6 +171,8 @@ run "sensitive_break_glass_hash_can_be_configured" {
     api_token                     = var.fixture_value
     secret_expiration_date        = var.fixture_expiration
     local_admin_password          = var.fixture_hash
+    api_identity_name             = "cna-dev-weu-id-api"
+    api_key_vault_secret_refs     = ["database-url", "api-token", "local-admin-password"]
   }
   assert {
     condition     = length(azurerm_key_vault_secret.local_admin_password) == 1 && output.local_admin_password_secret_name == var.fixture_name

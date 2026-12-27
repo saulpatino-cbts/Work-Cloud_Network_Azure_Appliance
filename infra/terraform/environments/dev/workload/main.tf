@@ -142,10 +142,13 @@ module "compute" {
   # AI env (local.azure_ai_env_vars, saas only) and the mode contract
   # (local.ai_mode_env_vars) are merged in from locals.tf so the two modes
   # differ only by those keys.
+  # cna-api's user-assigned identity is its own (AZURE #199), not the shared
+  # one, so its AZURE_CLIENT_ID is that identity's; module.runtime grants it
+  # the same storage and Foundry roles the shared identity holds.
   api_env_vars = merge(
     {
       CNA_STORAGE_ACCOUNT_NAME = module.storage.storage_account_name
-      AZURE_CLIENT_ID          = module.identity.managed_identity_client_id
+      AZURE_CLIENT_ID          = module.runtime.api_identity_client_id
     },
     local.azure_ai_env_vars,
     local.ai_mode_env_vars,
@@ -214,28 +217,19 @@ module "compute" {
   )
 
   # ── Key Vault secret references ──────────────────────────────────────────────
-  # The credential keyring (local.credential_keyring_kv_secrets) is pinned to
-  # versions instead; see locals.tf. Everything else:
-  # Versionless URIs — Azure auto-refreshes the injected value within 30 minutes
-  # when a new KV secret version is created (rotation, credential change, etc.).
-  # The user-assigned managed identity (key_vault_reference_identity_id) must have
-  # Key Vault Secrets User on the vault; Key Vault Secrets Officer covers this.
-  container_app_kv_secrets = merge(
-    {
-      "database-url"        = "${module.identity.key_vault_uri}secrets/cna-database-url"
-      "nextauth-secret"     = "${module.identity.key_vault_uri}secrets/cna-nextauth-secret"
-      "entra-client-secret" = "${module.identity.key_vault_uri}secrets/cna-entra-client-secret"
-      "api-token"           = "${module.identity.key_vault_uri}secrets/cna-api-token"
-    },
-    local.credential_keyring_kv_secrets,
-    local.byo_keyring_kv_secrets,
-    nonsensitive(var.local_admin_password != null) ? { "local-admin-password" = "${module.identity.key_vault_uri}secrets/cna-local-admin-password" } : {}
-  )
+  # See local.container_app_kv_secrets. cna-web and the re-encryption jobs
+  # resolve them as the shared user-assigned identity, which holds Key Vault
+  # Secrets User on the vault. cna-api resolves its subset as its own identity
+  # (AZURE #199), which holds that role on exactly those secrets and nothing else.
+  container_app_kv_secrets        = local.container_app_kv_secrets
   key_vault_reference_identity_id = module.identity.managed_identity_id
   api_excluded_kv_secret_names    = local.api_excluded_kv_secret_names
+  api_identity_id                 = module.runtime.api_identity_id
 
   # depends_on ensures KV secrets (created by module.runtime) exist before
-  # Container Apps reference them. Without this, a fresh deploy would race.
+  # Container Apps reference them, and that the api identity's grants have
+  # propagated (module.runtime's time_sleep) before the api revision that uses
+  # it starts. Without this, a fresh deploy would race.
   depends_on = [module.runtime]
 }
 
@@ -323,6 +317,17 @@ module "runtime" {
   api_token                        = random_password.api_token.result
   local_admin_password             = var.local_admin_password
   secret_expiration_date           = var.secret_expiration_date
+
+  # Dedicated cna-api identity (AZURE #199): Key Vault Secrets User on exactly
+  # the secrets cna-api references, one assignment per secret; never the vault
+  # and never the cloud credential keyring.
+  location                  = data.azurerm_resource_group.this.location
+  tags                      = local.tags
+  api_identity_name         = "${local.name_prefix}-id-api"
+  api_key_vault_secret_refs = local.api_kv_secret_names
+  foundry_grant_enabled     = local.ai_saas
+  foundry_account_id        = local.foundry_account_id
+  image_registry_scope_id   = var.image_registry_scope_id
 }
 
 # ─── Container App RBAC ───────────────────────────────────────────────────────

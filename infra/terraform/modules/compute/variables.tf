@@ -289,6 +289,22 @@ variable "key_vault_reference_identity_id" {
   default     = null
 }
 
+variable "api_identity_id" {
+  description = "Resource ID of the dedicated user-assigned identity cna-api runs as (AZURE #199): its only user-assigned identity, the identity its Key Vault references resolve with, and its ACR pull identity. null keeps cna-api on key_vault_reference_identity_id, as before #199. Web and the re-encryption jobs always use key_vault_reference_identity_id."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.api_identity_id == null || can(regex("(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.api_identity_id))
+    error_message = "api_identity_id must be null or a user-assigned managed identity resource ID."
+  }
+
+  # The point of a dedicated identity is that it is not the shared one.
+  validation {
+    condition     = var.api_identity_id == null || var.api_identity_id != var.key_vault_reference_identity_id
+    error_message = "api_identity_id must differ from key_vault_reference_identity_id: cna-api must not run as the identity that can read the whole vault."
+  }
+}
 variable "container_app_kv_secrets" {
   description = "Key Vault secret references for Container Apps. Map key is secret name; value is a versionless KV secret URI (e.g. https://vault.vault.azure.net/secrets/mysecret). Azure auto-refreshes these within 30 min when the secret version changes."
   type        = map(string)
@@ -344,8 +360,9 @@ variable "image_repository" {
     error_message = "image_repository must be \"\" (Docker Hub) or an ACR repository reference: <registry>[-<hash>].azurecr.io/<name>."
   }
 
-  # The ACR pull authenticates as the shared user-assigned identity; without
-  # one the registry block would have no identity to pull as.
+  # The ACR pull authenticates as a user-assigned identity (web and the jobs as
+  # the shared one, cna-api as its own when api_identity_id is set); without
+  # the shared one web would have no identity to pull as.
   validation {
     condition     = var.image_repository == "" || var.key_vault_reference_identity_id != null
     error_message = "image_repository needs key_vault_reference_identity_id: the ACR pull authenticates as that user-assigned identity."

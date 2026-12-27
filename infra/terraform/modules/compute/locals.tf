@@ -7,6 +7,15 @@ locals {
   identity_type = var.key_vault_reference_identity_id != null ? "SystemAssigned, UserAssigned" : "SystemAssigned"
   uai_ids       = var.key_vault_reference_identity_id != null ? [var.key_vault_reference_identity_id] : []
 
+  # cna-api runs as its own user-assigned identity when one is supplied (AZURE
+  # #199) and then carries only that one: every identity attached to an app can
+  # be used by code in it, so attaching the shared identity as well would undo
+  # the separation. The system-assigned identity stays, so its existing grants
+  # (and the app's principal ID) are unchanged.
+  api_uai_id        = var.api_identity_id != null ? var.api_identity_id : var.key_vault_reference_identity_id
+  api_identity_type = local.api_uai_id != null ? "SystemAssigned, UserAssigned" : "SystemAssigned"
+  api_uai_ids       = local.api_uai_id != null ? [local.api_uai_id] : []
+
   # KV reference secrets flattened to a list for use in dynamic blocks.
   kv_secrets_list = [
     for name, uri in var.container_app_kv_secrets : { name = name, uri = uri }
@@ -43,6 +52,7 @@ locals {
   registry_server                = var.image_repository == "" ? var.container_registry_server : split("/", var.image_repository)[0]
   pull_with_registry_credentials = var.image_repository == "" && local.use_registry_credentials
   registry_pull_identity         = var.image_repository == "" ? "system" : var.key_vault_reference_identity_id
+  api_registry_pull_identity     = var.image_repository == "" ? "system" : local.api_uai_id
 
   api_plain_env_vars = [
     for name, value in var.api_env_vars : {

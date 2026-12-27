@@ -73,3 +73,39 @@ output "local_admin_password_secret_name" {
   description = "Key Vault secret name for the break-glass local admin password hash, or null if not configured for this environment"
   value       = one(azurerm_key_vault_secret.local_admin_password[*].name)
 }
+
+# cna-api identity (AZURE #199). Each waits for the RBAC propagation sleep, so
+# nothing that consumes them -- the api Container App above all -- is created
+# or updated before the identity's grants exist.
+output "api_identity_id" {
+  description = "Resource ID of the user-assigned identity cna-api runs as"
+  value       = azurerm_user_assigned_identity.api.id
+  depends_on  = [time_sleep.api_identity_rbac_propagation]
+}
+
+output "api_identity_client_id" {
+  description = "Client ID of the cna-api identity (the api's AZURE_CLIENT_ID)"
+  value       = azurerm_user_assigned_identity.api.client_id
+  depends_on  = [time_sleep.api_identity_rbac_propagation]
+}
+
+output "api_identity_principal_id" {
+  description = "Principal (object) ID of the cna-api identity"
+  value       = azurerm_user_assigned_identity.api.principal_id
+  depends_on  = [time_sleep.api_identity_rbac_propagation]
+}
+
+output "api_key_vault_secret_scopes" {
+  description = "Container App secret name -> the single Key Vault secret scope the api identity holds Key Vault Secrets User on"
+  value       = { for name, assignment in azurerm_role_assignment.api_key_vault_secrets_user : name => assignment.scope }
+}
+
+output "api_identity_role_assignment_scopes" {
+  description = "Every scope the cna-api identity holds a role on, from this module (the only place it is granted anything), so tests can prove none is the vault or a cloud keyring secret"
+  value = concat(
+    [for assignment in azurerm_role_assignment.api_key_vault_secrets_user : assignment.scope],
+    [azurerm_role_assignment.api_storage_blob_data_contributor.scope],
+    [for assignment in azurerm_role_assignment.api_foundry_user : assignment.scope],
+    [for assignment in azurerm_role_assignment.api_acr_pull : assignment.scope],
+  )
+}

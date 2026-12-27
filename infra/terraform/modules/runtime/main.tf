@@ -6,8 +6,9 @@ resource "azurerm_role_assignment" "storage_blob_data_contributor" {
   principal_id         = var.managed_identity_principal_id
 }
 
-# NOTE: Key Vault Secrets User is assigned to the runtime identity by the
-# identity module; Secrets Officer belongs only to the deploy principal.
+# NOTE: Key Vault Secrets User is assigned to the shared runtime identity by
+# the identity module; Secrets Officer belongs only to the deploy principal.
+# cna-api's own identity gets it per secret in api_identity.tf (AZURE #199).
 # Do NOT add a Key Vault
 # role assignment here — that would be a duplicate assignment on the same
 # principal + scope, which Azure silently ignores but Terraform tracks as a

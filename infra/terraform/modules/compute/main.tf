@@ -33,16 +33,17 @@ resource "azurerm_container_app" "api" {
   revision_mode                = var.container_app_revision_mode
   tags                         = var.tags
 
+  # Its own identity (AZURE #199): see local.api_uai_id.
   identity {
-    type         = local.identity_type
-    identity_ids = local.uai_ids
+    type         = local.api_identity_type
+    identity_ids = local.api_uai_ids
   }
 
   registry {
     server               = local.registry_server
     username             = local.pull_with_registry_credentials ? var.container_registry_username : null
     password_secret_name = local.pull_with_registry_credentials ? "container-registry-password" : null
-    identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity
+    identity             = local.pull_with_registry_credentials ? null : local.api_registry_pull_identity
   }
 
   dynamic "secret" {
@@ -66,7 +67,7 @@ resource "azurerm_container_app" "api" {
     content {
       name                = secret.value.name
       key_vault_secret_id = secret.value.uri
-      identity            = var.key_vault_reference_identity_id
+      identity            = local.api_uai_id
     }
   }
 

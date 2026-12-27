@@ -446,8 +446,9 @@ def _planned_secrets_match(address: str, change: dict, phase: str, keeps_previou
     planned = _named_blocks((change.get("after") or {}).get("secret"))
     if planned is None:
         return False
-    # In byo-api the API may still hold the cloud secrets (unreferenced)
-    # until api_cloud_keyring_secrets_retired; it never may once deleted.
+    # A deployed API may still hold the cloud secrets (unreferenced) until the
+    # apply that drops them (AZURE #199: every apply from that release on); it
+    # never may once deleted.
     api_may_hold = address == API and phase not in ("deletion", "reset") and PREVIOUS_REF_NAME in planned
     return api_may_hold or (PREVIOUS_REF_NAME in planned) == keeps_previous
 
@@ -543,7 +544,7 @@ def _secret_removal_errors_for(address: str, change: dict | None, label: str) ->
     return [
         f"{label}: this plan removes the keyring secret(s) {', '.join(removed)} from {address} while its "
         "deployed template still references them. Remove the environment variable in one apply (detach, or "
-        "leave CNA_API_CLOUD_KEYRING_SECRETS_RETIRED unset) and the secret in a later one. "
+        "for cna-api, deploy the release before AZURE #199 first) and the secret in a later one. "
         f"Nothing is applied. {BYO_RUNBOOK}"
     ] if removed else []
 

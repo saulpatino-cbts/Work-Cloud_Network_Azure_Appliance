@@ -183,14 +183,14 @@ variable "credential_keyring_previous_detached" {
   nullable    = false
 }
 
-# Second step of removing cna-api's cloud keyring access in byo-api (AZURE
-# #188): true drops the cloud keyring Key Vault references from cna-api. Set
-# (repository variable CNA_API_CLOUD_KEYRING_SECRETS_RETIRED) only after a
-# byo-api apply with it false has rolled cna-api onto a revision without the
-# cloud keyring env vars; the plan guard refuses removing a secret the running
-# template still references. Ignored in saas.
+# Formerly the second step of removing cna-api's cloud keyring access in
+# byo-api (AZURE #188). Since AZURE #199 cna-api runs as its own identity and
+# never carries a cloud keyring Key Vault reference, in any mode, so this has
+# no effect. Kept, and still passed by the deploy and drift workflows as
+# CNA_API_CLOUD_KEYRING_SECRETS_RETIRED, so an environment that set it plans
+# unchanged; remove it together with those workflow lines.
 variable "api_cloud_keyring_secrets_retired" {
-  description = "In byo-api, drop the cloud credential keyring Key Vault references from cna-api (second apply of the README BYO keyring runbook). Ignored in saas."
+  description = "No effect since AZURE #199: cna-api never carries the cloud credential keyring Key Vault references. Formerly the second apply of the README BYO keyring runbook."
   type        = bool
   default     = false
   nullable    = false
