@@ -132,6 +132,10 @@ run "no_scope_grants_nothing" {
     condition     = length(azurerm_role_assignment.managed_identity_acr_pull) == 0
     error_message = "With no image_registry_scope_id the AcrPull grant is the owner's; Terraform must not create one."
   }
+  assert {
+    condition     = time_sleep.wait_for_rbac_propagation.triggers == null
+    error_message = "With no scope the RBAC propagation wait must carry no trigger, so a Docker Hub environment plans no change to it."
+  }
 }
 
 run "a_scope_grants_acr_pull_to_the_identity" {
@@ -152,6 +156,10 @@ run "a_scope_grants_acr_pull_to_the_identity" {
       && azurerm_role_assignment.managed_identity_acr_pull[0].principal_id == "66666666-6666-4666-8666-666666666666"
     )
     error_message = "A supplied scope must grant exactly AcrPull on it to the shared user-assigned identity."
+  }
+  assert {
+    condition     = time_sleep.wait_for_rbac_propagation.triggers["acr_pull_scope"] == var.image_registry_scope_id
+    error_message = "The RBAC propagation wait must be keyed on the AcrPull scope, so a grant added to an existing environment is waited for again."
   }
 }
 

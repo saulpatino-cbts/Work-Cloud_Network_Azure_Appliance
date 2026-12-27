@@ -128,9 +128,6 @@ locals {
       "management.azure.com",
     ],
     local.optional_outbound_fqdns,
-    # The vendor ACR login server, when catalog v2 pulls from it (AZURE #134).
-    # Its data endpoint is region- and registry-specific: an owner action.
-    var.image_repository == "" ? [] : [split("/", var.image_repository)[0]],
   )))
 }
 

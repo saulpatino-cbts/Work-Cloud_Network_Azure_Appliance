@@ -7993,6 +7993,117 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 self.assertEqual(calls.exists(), expected == 0)
 
+    def test_210_platform_plans_open_the_firewall_to_the_verified_registry(self):
+        """The Container Apps pull through the platform root's firewall."""
+        steps = (
+            ("plan", "Terraform plan (platform)", "${{ needs.policy-gates.outputs.image_repository }}"),
+            ("apply_platform", "Terraform plan (platform) — re-plan for apply", "${{ needs.plan.outputs.image_repository }}"),
+        )
+        runs = set()
+        for job, name, source in steps:
+            with self.subTest(job=job):
+                step = workflow_step("210-deploy.yml", job, name)
+                self.assertEqual(step["env"]["TF_VAR_image_repository"], source)
+                self.assertEqual(step["env"]["TF_VAR_image_registry_data_endpoints"], "${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}")
+                runs.add(step["run"])
+        self.assertEqual(len(runs), 1, "the plan job and the apply re-plan must plan the platform the same way")
+
+    def test_drift_platform_plans_use_the_recorded_registry(self):
+        for name, env in (("350-drift-dev.yml", "dev"), ("360-drift-prod.yml", "prod")):
+            with self.subTest(workflow=name):
+                step = workflow_step(name, "drift-detection", "Terraform drift plan (platform)")
+                self.assertEqual(step["env"]["TF_VAR_image_registry_data_endpoints"], "${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}")
+                self.assertIn(f'CATALOG="$GITHUB_WORKSPACE/.deployment-catalog/{env}/latest.json"', step["run"])
+                self.assertIn("TF_VAR_image_repository=$(jq -r '.image_repository // empty' \"$CATALOG\")", step["run"])
+                self.assertIn("export TF_VAR_image_repository", step["run"])
+                self.assertLess(step["run"].index("export TF_VAR_image_repository"), step["run"].index("terraform plan"))
+
+    def test_the_registry_is_opened_by_the_platform_not_the_workload(self):
+        """Only the platform root's firewall list reaches a rule. (The workload
+        root's list of the same name predates #134 and feeds nothing.)"""
+        root = Path(__file__).resolve().parents[2] / "infra" / "terraform" / "environments"
+        for env in ("dev", "prod"):
+            with self.subTest(env=env):
+                self.assertNotIn("image_repository", (root / env / "workload" / "locals.tf").read_text(encoding="utf-8"))
+                platform = (root / env / "platform" / "locals.tf").read_text(encoding="utf-8")
+                self.assertRegex(
+                    platform,
+                    r"firewall_application_rule_fqdns\s*=\s*distinct\(concat\(local\.firewall_application_rule_base_fqdns, local\.image_registry_fqdns\)\)",
+                )
+
+    def test_210_migrates_after_the_workload_apply_on_a_registry_switch(self):
+        """Step order: the deferred migration has a post-apply path to land on."""
+        names = job_step_names("210-deploy.yml", "apply")
+        pre = names.index("Export existing resource IDs for the pre-apply migration")
+        apply = names.index("Terraform apply (workload)")
+        post = names.index("Export resource IDs for a greenfield migration")
+        migrations = [i for i, n in enumerate(names) if n == "Run database migrations"]
+        self.assertEqual(len(migrations), 2)
+        self.assertTrue(pre < migrations[0] < apply < post < migrations[1])
+        export = workflow_step("210-deploy.yml", "apply", "Export existing resource IDs for the pre-apply migration")
+        self.assertEqual(export["env"]["IMAGE_REPOSITORY"], "${{ needs.plan.outputs.image_repository }}")
+        greenfield = workflow_step("210-deploy.yml", "apply", "Export resource IDs for a greenfield migration")
+        self.assertEqual(greenfield["if"], "env.CNA_MIGRATION_DONE != 'true'")
+
+    def pre_apply_export(self, repository, az_body):
+        calls = self.bin / "az.log"
+        calls.unlink(missing_ok=True)
+        self.stub(
+            "terraform",
+            'case "$3" in\n'
+            "  resource_group_name) echo rg-cna-dev-weu ;;\n"
+            "  container_app_environment_id) echo /subscriptions/x/cae ;;\n"
+            "  database_server_name) echo cna-dev-weu-psql ;;\n"
+            "  database_connection_string) echo conn ;;\n"
+            "  web_name) echo cna-dev-weu-ca-web ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        self.stub("az", f'echo "$*" >> "{calls.as_posix()}"\n' + az_body)
+        github_env = self.bin / "github_env"
+        github_env.write_text("", encoding="utf-8")
+        step = workflow_step("210-deploy.yml", "apply", "Export existing resource IDs for the pre-apply migration")
+        result = self.run_script(
+            "set -eo pipefail\n" + step["run"],
+            {"GITHUB_ENV": github_env.as_posix(), "IMAGE_REPOSITORY": repository},
+        )
+        log = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return result, github_env.read_text(encoding="utf-8"), log
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_210_pre_apply_migration_pulls_only_from_the_live_registry(self):
+        """AZURE #134: a pre-apply pull from a registry the environment does not
+        yet pull from fails before the apply that grants it -- on every rerun."""
+        tail = pinned("api", "a").split("/cna:", 1)[1]
+
+        def live(image):
+            return f"printf '[{{\"name\":\"cna-api\",\"image\":\"%s\"}},{{\"name\":\"sidecar\",\"image\":\"x\"}}]' '{image}'\n"
+
+        cases = (
+            ("docker hub mode", "", live("unused"), True, False),
+            ("acr to acr", self.ACR, live(f"{self.ACR}:{tail}"), True, True),
+            ("docker hub to acr", self.ACR, live(pinned("api", "a")), False, True),
+            ("another acr repository", self.ACR, live(f"{self.ACR}-old:{tail}"), False, True),
+            ("live image unreadable", self.ACR, "exit 1\n", False, True),
+        )
+        for label, repository, az_body, ready, az_called in cases:
+            with self.subTest(case=label):
+                result, env, log = self.pre_apply_export(repository, az_body)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("CNA_MIGRATION_READY=true" in env, ready, result.stdout + env)
+                self.assertEqual("MIGRATION_RESOURCE_GROUP_NAME=rg-cna-dev-weu" in env, ready)
+                self.assertEqual(bool(log), az_called)
+                if az_called:
+                    self.assertIn("containerapp show --name cna-dev-weu-ca-api --resource-group rg-cna-dev-weu", log)
+                if not ready:
+                    self.assertIn("runs after the workload apply", result.stdout)
+
+    def test_a_new_acr_pull_grant_waits_for_rbac_propagation_again(self):
+        identity = (Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "identity" / "main.tf").read_text(encoding="utf-8")
+        block = identity[identity.index('resource "time_sleep" "wait_for_rbac_propagation"'):]
+        block = block[: block.index("\n}\n")]
+        self.assertRegex(block, r'triggers\s*=\s*var\.image_registry_scope_id == "" \? null : \{\s*acr_pull_scope = var\.image_registry_scope_id\s*\}')
+
     def test_terraform_pulls_from_acr_as_the_identity_only_when_set(self):
         compute = Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "compute"
         main = (compute / "main.tf").read_text(encoding="utf-8")

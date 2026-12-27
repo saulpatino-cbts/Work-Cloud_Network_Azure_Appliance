@@ -1069,7 +1069,14 @@ jobs:
       #
       # ai_mode is the one app-facing value the platform root does declare: in
       # byo-api it opens firewall egress to the bring-your-own AI providers.
+      # The image registry (AZURE #134) is the other: the Container Apps pull
+      # through this root's firewall, so in ACR mode it allows the login server
+      # and the data endpoints the owner names. It is the registry
+      # policy-gates verified in -- the same value the workload plans receive.
       - name: Terraform plan (platform)
+        env:
+          TF_VAR_image_repository: ${{ needs.policy-gates.outputs.image_repository }}
+          TF_VAR_image_registry_data_endpoints: ${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}
         run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
 
       # Workload = compute, database, identity, AI, Front Door. It owns every app
@@ -1507,9 +1514,14 @@ jobs:
       # The plan job no longer uploads a tfplan artifact — a saved plan file
       # stores every variable value in plaintext (DEVOPS-002). Re-plan the
       # platform here so the apply below has a fresh, in-job plan; the destructive
-      # -plan guard runs on it exactly as before. ai_mode is the only platform
-      # variable; everything else is defaulted or workload-scoped.
+      # -plan guard runs on it exactly as before. ai_mode and the image
+      # registry (AZURE #134, same sources as the plan job's platform plan) are
+      # the platform's app-facing variables; everything else is defaulted or
+      # workload-scoped.
       - name: Terraform plan (platform) — re-plan for apply
+        env:
+          TF_VAR_image_repository: ${{ needs.plan.outputs.image_repository }}
+          TF_VAR_image_registry_data_endpoints: ${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}
         run: terraform plan -out=tfplan -var="ai_mode=${AI_MODE}"
 
       # This job only PLANS the workload, so its token reads where `apply`'s
@@ -2207,21 +2219,51 @@ jobs:
       # stops the run before any app changes. A greenfield environment has no
       # database yet: its migration runs once, after the apply, from the
       # aliased copies of the same two steps below.
+      #
+      # Catalog v2 (AZURE #134). In ACR mode the migration job pulls the
+      # verified ACR copy as the workload's user-assigned identity. Before the
+      # apply that pull can only work if the live environment already pulls from
+      # this repository: on a switch from Docker Hub (or from another ACR
+      # repository) the AcrPull grant Terraform may make, its propagation wait
+      # and the platform's firewall opening for the registry are all part of
+      # this release, so a pre-apply pull would fail -- and, failing before the
+      # apply, fail every rerun the same way. Such a release migrates after the
+      # apply instead, on the post-apply path a greenfield environment takes,
+      # from the same verified reference. The Docker Hub copy is not pulled here
+      # instead: ACR mode never verifies it, and nothing unverified runs.
       - name: Export existing resource IDs for the pre-apply migration
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
         run: |
           RG=$(terraform output -raw resource_group_name 2>/dev/null || true)
           CAE_ID=$(terraform output -raw container_app_environment_id 2>/dev/null || true)
           DB_SERVER=$(terraform output -raw database_server_name 2>/dev/null || true)
           if [ -n "$RG" ] && [ -n "$CAE_ID" ] && [ -n "$DB_SERVER" ] \
             && terraform output -raw database_connection_string > /dev/null 2>&1; then
-            {
-              echo "MIGRATION_RESOURCE_GROUP_NAME=$RG"
-              echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CAE_ID"
-              echo "MIGRATION_DATABASE_SERVER_NAME=$DB_SERVER"
-              echo "CNA_MIGRATION_READY=true"
-            } >> "$GITHUB_ENV"
-            echo "Existing environment: migrating before the workload apply."
+            PRE_APPLY_PULL=true
+            if [ -n "${IMAGE_REPOSITORY:-}" ]; then
+              WEB_APP=$(terraform output -raw web_name 2>/dev/null || true)
+              LIVE_API_IMAGE=""
+              if [ -n "$WEB_APP" ]; then
+                LIVE_API_IMAGE=$(az containerapp show --name "${WEB_APP/-ca-web/-ca-api}" --resource-group "$RG" \
+                  --query properties.template.containers --output json 2>/dev/null \
+                  | jq -r 'map(select(.name == "cna-api")) | if length == 1 then .[0].image else empty end' 2>/dev/null || true)
+              fi
+              if [[ "$LIVE_API_IMAGE" != "${IMAGE_REPOSITORY}:"* ]]; then
+                PRE_APPLY_PULL=false
+                echo "::notice::The live cna-api pulls '${LIVE_API_IMAGE:-unknown}', not from ${IMAGE_REPOSITORY}: this release switches registry, so the workload identity's pull from it is not yet in place. The migration runs after the workload apply, from the same verified ACR reference (AZURE #134)."
+              fi
+            fi
+            if [ "$PRE_APPLY_PULL" = "true" ]; then
+              {
+                echo "MIGRATION_RESOURCE_GROUP_NAME=$RG"
+                echo "MIGRATION_CONTAINER_APP_ENVIRONMENT_ID=$CAE_ID"
+                echo "MIGRATION_DATABASE_SERVER_NAME=$DB_SERVER"
+                echo "CNA_MIGRATION_READY=true"
+              } >> "$GITHUB_ENV"
+              echo "Existing environment: migrating before the workload apply."
+            fi
           else
             echo "::notice::No database in the workload state yet (greenfield): the migration runs after the workload apply."
           fi
@@ -2722,7 +2764,8 @@ jobs:
           fi
           bash ${{ github.workspace }}/scripts/ci/approve_frontdoor_private_link.sh
 
-      # Greenfield only: nothing existed to migrate before the apply.
+      # Greenfield, or a release that switches the workload to an ACR
+      # repository (AZURE #134): nothing was migrated before the apply.
       - name: Export resource IDs for a greenfield migration
         if: env.CNA_MIGRATION_DONE != 'true'
         env:

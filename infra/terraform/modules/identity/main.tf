@@ -82,5 +82,15 @@ resource "time_sleep" "wait_for_rbac_propagation" {
     azurerm_role_assignment.managed_identity_acr_pull,
   ]
 
+  # depends_on orders a create; it never re-runs one. On an environment that
+  # already exists this sleep is in state, so an AcrPull grant added later
+  # (AZURE #134) would otherwise reach the Container Apps without the
+  # propagation wait. A trigger change replaces the sleep, which waits again
+  # after the new assignment. null with no scope leaves existing Docker Hub
+  # environments without a plan change.
+  triggers = var.image_registry_scope_id == "" ? null : {
+    acr_pull_scope = var.image_registry_scope_id
+  }
+
   create_duration = "60s"
 }

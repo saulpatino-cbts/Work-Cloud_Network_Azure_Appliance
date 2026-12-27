@@ -245,3 +245,89 @@ run "byo_without_the_r021_flag_is_rejected" {
   }
   expect_failures = [var.enable_byo_api]
 }
+
+# Catalog v2 (AZURE #134). The Container Apps egress is routed through this
+# root's firewall, so an ACR pull is denied unless the login server -- and the
+# data endpoint the layers come from -- are in the baseline application rule.
+# Offline: a mocked plan proves what the rule names, not that the vendor
+# registry answers.
+run "docker_hub_mode_opens_no_registry" {
+  command = plan
+  variables {
+    image_registry_data_endpoints = "cnavendor.westeurope.data.azurecr.io"
+  }
+  assert {
+    condition     = tolist(local.firewall_application_rule_fqdns) == tolist(local.firewall_application_rule_base_fqdns)
+    error_message = "With no image_repository the baseline rule must be exactly what it was; data endpoints alone open nothing."
+  }
+  assert {
+    condition = length([
+      for fqdn in flatten([
+        for collection in azurerm_firewall_policy_rule_collection_group.egress.application_rule_collection : [
+          for rule in collection.rule : rule.destination_fqdns
+        ]
+      ]) : fqdn if endswith(fqdn, ".azurecr.io")
+    ]) == 0
+    error_message = "Docker Hub mode must not open any ACR host."
+  }
+}
+
+run "acr_mode_opens_the_login_server_and_its_data_endpoints" {
+  command = plan
+  variables {
+    image_repository              = "cnavendor-abc123.azurecr.io/vendor/cna"
+    image_registry_data_endpoints = "cnavendor-abc123.westeurope.data.azurecr.io, cnavendor-abc123.northeurope.data.azurecr.io"
+  }
+  assert {
+    condition = alltrue([
+      for fqdn in ["cnavendor-abc123.azurecr.io", "cnavendor-abc123.westeurope.data.azurecr.io", "cnavendor-abc123.northeurope.data.azurecr.io", "registry-1.docker.io"] :
+      contains(flatten([
+        for collection in azurerm_firewall_policy_rule_collection_group.egress.application_rule_collection : [
+          for rule in collection.rule : rule.destination_fqdns
+        ] if collection.name == "allow-web-outbound-baseline"
+      ]), fqdn)
+    ])
+    error_message = "The Container Apps egress rule must allow the ACR login server and every named data endpoint, and keep Docker Hub."
+  }
+  assert {
+    condition     = !contains(local.firewall_application_rule_fqdns, "*.blob.core.windows.net") && !contains(local.firewall_application_rule_fqdns, "*.azurecr.io")
+    error_message = "ACR egress must name the registry's own hosts, never a storage or registry wildcard."
+  }
+}
+
+run "acr_without_data_endpoints_opens_only_the_login_server" {
+  command = plan
+  variables {
+    image_repository = "cnavendor.azurecr.io/cna"
+  }
+  assert {
+    condition     = tolist(local.firewall_application_rule_fqdns) == tolist(concat(local.firewall_application_rule_base_fqdns, ["cnavendor.azurecr.io"]))
+    error_message = "With no data endpoints only the login server may be added."
+  }
+}
+
+run "an_ecr_repository_is_refused_by_the_platform" {
+  command = plan
+  variables {
+    image_repository = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/cna"
+  }
+  expect_failures = [var.image_repository]
+}
+
+run "a_data_endpoint_of_another_registry_is_refused" {
+  command = plan
+  variables {
+    image_repository              = "cnavendor.azurecr.io/cna"
+    image_registry_data_endpoints = "someoneelse.westeurope.data.azurecr.io"
+  }
+  expect_failures = [var.image_registry_data_endpoints]
+}
+
+run "a_storage_wildcard_is_not_a_data_endpoint" {
+  command = plan
+  variables {
+    image_repository              = "cnavendor.azurecr.io/cna"
+    image_registry_data_endpoints = "*.blob.core.windows.net"
+  }
+  expect_failures = [var.image_registry_data_endpoints]
+}

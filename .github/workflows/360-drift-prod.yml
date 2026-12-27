@@ -124,7 +124,19 @@ jobs:
 
       - name: Terraform drift plan (platform)
         working-directory: infra/terraform/environments/prod/platform
+        env:
+          # AZURE #134: owner-named ACR data endpoints, as 210 passes them.
+          TF_VAR_image_registry_data_endpoints: ${{ vars.VENDOR_ACR_DATA_ENDPOINTS }}
         run: |
+          # AZURE #134: the firewall opens the registry the release was pulled
+          # from, so the platform is measured against the recorded registry too.
+          # A record without one predates catalog v2 (Docker Hub).
+          CATALOG="$GITHUB_WORKSPACE/.deployment-catalog/prod/latest.json"
+          TF_VAR_image_repository=""
+          if [ -f "$CATALOG" ]; then
+            TF_VAR_image_repository=$(jq -r '.image_repository // empty' "$CATALOG")
+          fi
+          export TF_VAR_image_repository
           # -detailed-exitcode: 0 = clean, 2 = drift (warn), anything else = the
           # plan itself failed and must fail the job, never be read as "no drift".
           EXIT=0

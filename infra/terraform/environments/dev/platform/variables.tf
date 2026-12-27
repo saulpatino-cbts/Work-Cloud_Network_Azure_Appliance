@@ -126,3 +126,38 @@ variable "byo_ai_providers" {
     error_message = "byo-api requires one or more explicitly approved providers: anthropic and/or openai."
   }
 }
+
+variable "image_repository" {
+  description = "The core's catalog v2 vendor ACR repository (<registry>[-<hash>].azurecr.io/<name>) the workload pulls its images from, or \"\" for Docker Hub (AZURE #134). The Container Apps egress goes through this root's firewall, so its login server is added to the baseline application rule. Must match the workload root's image_repository: 210 passes both from the registry policy-gates verified in, and 350/360 from the release record."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_repository == "" || can(regex("^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\\.azurecr\\.io/[a-z0-9._/-]+$", var.image_repository))
+    error_message = "image_repository must be \"\" (Docker Hub) or an ACR repository reference: <registry>[-<hash>].azurecr.io/<name>."
+  }
+}
+
+variable "image_registry_data_endpoints" {
+  description = "Comma-separated dedicated data endpoints of the vendor ACR (<registry>.<region>.data.azurecr.io, one per region the registry is replicated to that this environment pulls from), or \"\" (AZURE #134). Image layers are served from the data endpoint, not the login server, so a pull through the firewall needs them; they are an owner input because the region and replication are the vendor's. Opened only while image_repository is set. A registry without dedicated data endpoints serves layers from *.blob.core.windows.net, which this root deliberately never opens. Set by 210 and the drift plans from the VENDOR_ACR_DATA_ENDPOINTS repository variable."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for endpoint in split(",", var.image_registry_data_endpoints) :
+      trimspace(endpoint) == "" || can(regex("^[a-z0-9]{5,50}(-[a-z0-9]{1,16})?\\.[a-z0-9]+\\.data\\.azurecr\\.io$", trimspace(endpoint)))
+    ])
+    error_message = "image_registry_data_endpoints must be \"\" or a comma-separated list of ACR dedicated data endpoints: <registry>.<region>.data.azurecr.io."
+  }
+
+  validation {
+    condition = var.image_repository == "" || alltrue([
+      for endpoint in split(",", var.image_registry_data_endpoints) :
+      trimspace(endpoint) == "" || startswith(trimspace(endpoint), "${split("-", split(".", var.image_repository)[0])[0]}.") || startswith(trimspace(endpoint), "${split("-", split(".", var.image_repository)[0])[0]}-")
+    ])
+    error_message = "Every image_registry_data_endpoints entry must belong to the registry image_repository names (<registry>.<region>.data.azurecr.io)."
+  }
+}
