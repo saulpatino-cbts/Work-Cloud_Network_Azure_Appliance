@@ -538,6 +538,10 @@ Both tiers also carry the same `CNA_AI_CONFIG_EPOCH` (Core #318), the id of
 `terraform_data.ai_config_epoch`: it changes whenever the mode or the provider *set* changes
 (a revert included), never on reordering or an image-only update, and a `210` rollback
 replaces it. A new epoch invalidates the stored BYO data-egress acknowledgement.
+An image built before Core PR #332 (`sha-d7f7688`) ignores the epoch, so in BYO mode `210`
+and `220` refuse any api or web image whose tagged Core commit does not descend from it
+(`scripts/ci/check_ai_epoch_floor.py`, #175); `220` reads `CNA_AI_MODE` from the live
+Container Apps and fails closed when it cannot.
 The coordinator reports that the Core allowlist reader now exists locally; it is not yet
 published or verified in deployed images. Azure's local wiring is implemented, but application
 enforcement in a client deployment remains **unverified**. The required contract is to reject

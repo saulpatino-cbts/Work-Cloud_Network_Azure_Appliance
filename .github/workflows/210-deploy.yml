@@ -501,6 +501,20 @@ jobs:
             "$EFFECTIVE_WEB_IMAGE" \
             "$EFFECTIVE_MIGRATOR_IMAGE"
 
+      # AI configuration epoch floor (AZURE #175, mirror of AWS #210). In
+      # byo-api mode the data-egress acknowledgement is bound to the
+      # CNA_AI_CONFIG_EPOCH this deploy injects (#160); an api or web image
+      # older than Core #332 ignores it and keeps a stale acknowledgement.
+      # Same tag-based ancestry as the schema floor above, same residual risk.
+      - name: Require epoch-aware images in BYO mode
+        if: inputs.ai_mode == 'byo-api'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 scripts/ci/check_ai_epoch_floor.py "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
+
       - name: Set up Terraform
         # The Terraform CLI version is pinned once, in the composite action.
         uses: ./.github/actions/setup-terraform
