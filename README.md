@@ -925,7 +925,83 @@ This check reads committed workload state before applying platform changes, so a
 transition does not first remove the still-BYO API's provider egress. Finish approved
 retirement and reset the detached rollout before switching. The proposed current key must
 match the one recorded in workload state; do not combine this switch with a key change.
-The saved workload plan is checked again before workload apply.
+The saved workload plan is checked again before workload apply. Leaving `byo-api` also needs the
+stored BYO credentials confirmed removed first; see [Leaving `byo-api`](#leaving-byo-api).
+
+#### Leaving `byo-api`
+
+A `byo-api` → `saas` release is itself a board issue and a human decision, and `210` refuses it
+before the platform apply (#198, the owner decision on
+[AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)) whenever
+the workload state's `ai_mode` output or the release catalog's `latest.json` says `byo-api` and
+the run asks for `saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`. In
+`saas`, no job carries the database together with every keyring the Core #346 BYO cutover needs,
+so stored BYO credentials must be removed on **Admin → AI Engine** while the environment is still
+in `byo-api`. Empty or `false` refuses; any other value (`True`, `yes`, `1`) fails every `210` run.
+`230` replays the recorded mode, so it never asks for the exit. The `apply` job runs the same check
+again after its own approval, before the pre-apply database migration and the workload apply. To revoke a confirmation during
+prod's approval wait, set the environment variable to `false` (`gh variable set
+CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body false`): deleting it would expose a repository-scoped
+`true`, if one exists, and the recheck would still allow the exit. The recheck then stops the
+workload apply only: the platform has already been applied with `saas` inputs, which removes the
+BYO provider hosts from the platform's HTTPS egress rules, so the `byo-api` workload loses provider
+access until you either finish the exit or rerun `210` in `byo-api` to restore the egress. To leave:
+
+`GH_ENV` below is the GitHub environment `210`'s `apply_platform` job runs in: `dev` for a dev
+release and **`hub`** for prod (never `prod`; a variable set on `prod` is invisible to the guard
+and the exit stays refused).
+
+1. **Show every provider.** Core's AI Engine page lists only the providers in
+   `CNA_BYO_AI_PROVIDERS`, so a key saved for a provider since removed from it is hidden. If the
+   allowlist ever named a provider it no longer names, put every such provider back in the
+   `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads) and
+   run `210` in `byo-api` (same images) first. That run passes the BYO image floor only with api
+   and web images built from Core PR #357 (`sha-01f7e72`) or later; an environment still on older
+   images or not yet on the BYO keyring finishes the [BYO provider keyring](#byo-provider-keyring)
+   cutover with compatible images before this step. Expected evidence: the page shows every
+   provider the environment ever allowed.
+2. **Freeze BYO credential saves.** Tell every admin of the environment that no BYO credential
+   may be saved from step 3 until the `saas` release in step 5 has finished and the old web
+   revisions are gone, including prod's wait for the `apply` approval. A key saved inside that
+   window makes the confirmation stale and is stranded. Expected evidence: the freeze is recorded
+   on the board issue for the exit.
+3. While the environment is still in `byo-api`, an admin removes every stored BYO AI credential
+   on **Admin → AI Engine** (or the owner records on the board issue that losing them is
+   accepted). Expected evidence: the AI Engine page, with every provider shown, lists no BYO
+   credential.
+4. `gh variable set CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body true`. Prefer the environment
+   variable; a repository variable (`gh variable set CNA_BYO_EXIT_CONFIRMED --body true`) also
+   satisfies the guard but confirms the exit for **every** environment. The switch also deletes
+   the BYO keyring, so the #188 check refuses it until `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED`
+   names the deployed web and api revisions that reference the BYO keys, plus `+jobs-drained`,
+   on the same `GH_ENV` environment: confirm no re-encrypt job execution is running and set it
+   as described under [BYO provider keyring](#byo-provider-keyring) residual risks.
+5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
+   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the run
+   succeeds. A green `210` does not prove the old web replicas are gone, so before lifting the
+   freeze check that the web Container App has a single active revision taking 100% of the
+   traffic, and that it is the revision this `210` just created:
+   `az containerapp revision list -g <rg> -n <web_app> --all --query "[].{name:name,active:properties.active,traffic:properties.trafficWeight,replicas:properties.replicas,state:properties.runningState}" -o table`.
+   No older revision may still be active or hold replicas, including one still deprovisioning
+   or stopping: `az containerapp replica list -g <rg> -n <web_app> --revision <old>` must return
+   none for every older revision. `--all` matters: without it the list omits inactive
+   revisions, including one still stopping with replicas. Deactivate or wait out any older revision. Then lift the
+   freeze.
+6. Delete the confirmation at the scope you set it, once the release has succeeded:
+   `gh variable delete CNA_BYO_EXIT_CONFIRMED --env GH_ENV`, or for a repository variable
+   `gh variable delete CNA_BYO_EXIT_CONFIRMED`. A leftover `true` makes every later `210` log a
+   warning and would approve a later exit unasked. Also delete
+   `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` (`gh variable delete
+   CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED --env GH_ENV`). Expected evidence:
+   `gh variable list --env GH_ENV` and `gh variable list` show neither.
+
+**After `330-teardown`.** The release catalog keeps the last `byo-api` record, so rebuilding a
+torn-down environment in `saas` is refused like any other exit, and steps 1–3 cannot run on an
+environment that no longer exists. Missing workload state alone does not prove the credentials
+are gone. Confirm that the environment's resource group, and with it the PostgreSQL server that
+held the stored credentials, was deleted (`az group exists -n <rg>` prints `false`, and `330`'s
+run succeeded), record that evidence on the board issue, then follow steps 4–6 (the keyring
+confirmation in step 4 does not apply when nothing is deployed).
 
 ### Staying current
 
@@ -1186,8 +1262,8 @@ plan and decides whether the BYO keyring gates run (owner decision, mirroring AW
   the deploy.
 - In `saas` they run only when the plan changes one of the four keyring Key Vault secrets. A saas
   environment holds no BYO ring, so a keyring change there without the
-  `CNA_BYO_KEY_ENCRYPTION_KEY` environment secret skips the gates with a notice (residual, see
-  #198).
+  `CNA_BYO_KEY_ENCRYPTION_KEY` environment secret skips the gates with a notice (residual; #198
+  keeps stored BYO credentials out of `saas`, see [Leaving `byo-api`](#leaving-byo-api)).
 - Whenever they run, the api and web images must be digest-pinned from the same Core build
   (`byo_keyring_gates.py same-build`, also run by the plan job's epoch-floor step), because the
   web image proves the keyrings on the api's behalf.
@@ -1500,6 +1576,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_BYO_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped, `byo-api` only: drops `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` from web and api while keeping the secret, before it is deleted (#188) |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DETACHED` | Optional, environment-scoped: detaches consumers while retaining the final previous-key secret. Do not set while final-key retirement is on hold |
 | Variable | `CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION` | Optional, environment-scoped: confirms drainage before final-key deletion as `<CNA_CREDENTIAL_KEYRING_VERSION>+<CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID>`. Do not set while final-key retirement is on hold |
+| Variable | `CNA_BYO_EXIT_CONFIRMED` | Optional, normally unset (#198); set it on the `dev` environment for dev or `hub` for prod (not `prod`), since a repository variable confirms every environment. Only the literal `true` lets `210` change `ai_mode` from `byo-api` to `saas`, after an admin removed the stored BYO credentials on Admin → AI Engine while still in `byo-api`; empty or `false` refuses that exit, and any other value fails every `210` run. Delete it at the scope it was set after the exit. See [Leaving `byo-api`](#leaving-byo-api) |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `prod`, `hub` | `hub` carries prod's required reviewers and OIDC subject |
