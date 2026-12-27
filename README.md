@@ -1160,7 +1160,10 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   reviewer, so it is the apply approval the summary informs.
   **An image below a schema floor is refused** (AZURE #127): a migration the
   database already has cannot be undone by older images (core `cf4d389` dropped
-  `Account` columns, so any older image stops every sign-in), so
+  `Account` columns, so any older image stops every sign-in; core `9aab3d5`, CORE #304 /
+  core pull request #306, is the v2 credential-ciphertext reader, so any older image cannot
+  decrypt a stored credential or BYO AI key written after #304, and the published `sha-cf4d389`
+  release is no longer a rollback target), so
   `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
   mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
   including when GitHub cannot be asked. A pass also requires GitHub's merge base to be the full
@@ -1173,7 +1176,8 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   migrator; follow with a real `210` release. API swaps work as before. A web swap is refused
   unless its tagged Core commit is `e635c3f` (Core main before the shared rate-limit migration,
   Core #339) or an ancestor (`scripts/ci/check_fast_web_redeploy.py`, AZURE #164); use `210` for
-  any newer web image.
+  any newer web image. With the `9aab3d5` floor, a `220` web swap is possible only for a web
+  image from `9aab3d5` to `e635c3f`.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.

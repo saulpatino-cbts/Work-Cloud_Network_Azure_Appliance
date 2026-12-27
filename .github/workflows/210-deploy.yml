@@ -438,7 +438,9 @@ jobs:
       # Schema floor (AZURE #127, CORE #166). A deploy swaps the images and
       # leaves the database alone, and some core migrations cannot be run
       # backwards: 20261213000017 dropped three Account columns, so every image
-      # built before core cf4d389 fails every sign-in. Nothing above can see
+      # built before core cf4d389 fails every sign-in. Core 9aab3d5 (CORE #304)
+      # is a second floor: the v2 credential-ciphertext reader, without which an
+      # image cannot decrypt credentials the core writes after #304. Nothing above can see
       # that -- the catalog, the tag and the signature are all valid for an old
       # image -- so scripts/ci/check_rollback_schema_floor.py asks the core's
       # history whether each image's tagged commit descends from every recorded

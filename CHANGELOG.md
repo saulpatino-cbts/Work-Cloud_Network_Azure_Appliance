@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Migration floor raised to the CORE #165 keyring reader (CORE #304, mirror of AWS
+  PR #229).** `MIGRATION_FLOORS` in the byte-shared `scripts/ci/check_rollback_schema_floor.py`
+  gains core `9aab3d5` (core pull request #306) after `cf4d389`. Core #304 makes the core write
+  the v2 keyring credential ciphertext, which no earlier image can decrypt, so `210` (release and
+  rollback) and `220` now refuse any image whose tagged core commit does not contain `9aab3d5`,
+  including the published `sha-cf4d389` release. The shared file and its test are copied
+  byte-for-byte from AWS PR #229, and their digests are updated in `sibling_shared_files.py`.
+  `220` web swaps remain possible only for web images from `9aab3d5` to `e635c3f`.
 - **BYO AI images must enforce the configuration epoch** (#175, mirror of AWS
   PR #210's `--ai-epoch`). In `byo-api` mode, `210` (before any plan) and `220`
   (when either live Container App reports `CNA_AI_MODE=byo-api`) refuse an api

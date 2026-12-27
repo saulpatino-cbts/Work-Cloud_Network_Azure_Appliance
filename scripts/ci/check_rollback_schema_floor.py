@@ -37,6 +37,14 @@ check every deploy path calls, before anything is deployed, and it is general:
 MIGRATION_FLOORS is a list, and the next irreversible migration is one more
 row.
 
+A floor need not be a schema migration. CORE #304 makes the core write
+credentials in the v2 keyring ciphertext (`v2:<kid>:iv:tag:ct`), which only
+images built from the CORE #165 reader (core pull request #306, core commit
+9aab3d5) or later can decrypt. Once one value is written that way, an older
+image is as stranded as one facing a dropped column, so the reader commit is a
+floor row too, and no deploy path -- a rollback above all -- can reach an image
+from before it.
+
 HOW ORDER IS DECIDED
 --------------------
 By ANCESTRY in the core repository, never by date. A floor is "contained" by an
@@ -136,6 +144,19 @@ MIGRATION_FLOORS = (
             "the Account table, and an image built before it still selects them "
             "on every sign-in: all sign-in stops; existing sessions survive; "
             "roll forward to restore"
+        ),
+    ),
+    Floor(
+        commit_grouped="9aab3d53-60d1cd86-6d36676d-3b0a1df4-4b472112",
+        committed_at="2026-12-21T15:16:58Z",
+        migration="credential ciphertext v2 reader (no schema migration)",
+        origin="CORE #165 Phase 1 reader (core pull request #306), required by CORE #304",
+        consequence=(
+            "is the first core build that can read the v2 keyring credential "
+            "ciphertext CORE #304 makes the core write, and an image built before "
+            "it cannot decrypt any stored cloud credential or BYO AI key written "
+            "in that form: assessments and BYO chat that need one fail; roll "
+            "forward to restore"
         ),
     ),
 )

@@ -180,7 +180,8 @@ jobs:
       # handed straight onto the live database, so an image built before an
       # irreversible core migration breaks it exactly as a 210 rollback would
       # (20261213000017 dropped three Account columns: every image older than
-      # core cf4d389 fails every sign-in). Same three steps as 210's policy
+      # core cf4d389 fails every sign-in; core 9aab3d5, CORE #304, is a second
+      # floor: the v2 credential-ciphertext reader). Same three steps as 210's policy
       # gates: the shared core-source guard, a core-scoped contents:read
       # token, and scripts/ci/check_rollback_schema_floor.py, which refuses
       # (fail closed) unless the core commit each supplied image's tag names
