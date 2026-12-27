@@ -183,20 +183,44 @@ variable "credential_keyring_previous_detached" {
   nullable    = false
 }
 
+# Second step of removing cna-api's cloud keyring access in byo-api (AZURE
+# #188): true drops the cloud keyring Key Vault references from cna-api. Set
+# (repository variable CNA_API_CLOUD_KEYRING_SECRETS_RETIRED) only after a
+# byo-api apply with it false has rolled cna-api onto a revision without the
+# cloud keyring env vars; the plan guard refuses removing a secret the running
+# template still references. Ignored in saas.
+variable "api_cloud_keyring_secrets_retired" {
+  description = "In byo-api, drop the cloud credential keyring Key Vault references from cna-api (second apply of the README BYO keyring runbook). Ignored in saas."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+# Detach CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS before its secret is deleted
+# (AZURE #188), mirroring credential_keyring_previous_detached: true removes
+# the env var from web and api while the Key Vault secret and the app secret
+# stay, so a following apply may clear the retired BYO list. Ignored in saas.
+variable "byo_keyring_previous_detached" {
+  description = "Detach CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS from web and api while retaining its Key Vault and app secrets, ahead of a separate apply that clears the retired BYO list. Ignored in saas."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # Independent BYO provider keyring (CORE #346, AZURE #188). Source: the GitHub
 # environment secrets CNA_BYO_KEY_ENCRYPTION_KEY and the optional
 # CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS, via TF_VAR_* only. Used only in byo-api,
 # where web and api both receive it; in saas it is ignored and nothing is
 # created. Must share no key with the cloud credential keyring.
 variable "byo_key_encryption_key" {
-  description = "Base64 32-byte AES-256 key that encrypts BYO AI provider API keys (openssl rand -base64 32). Required in byo-api; ignored in saas. See the README BYO keyring runbook."
+  description = "Base64 32-byte AES-256 key that encrypts BYO AI provider API keys (openssl rand -base64 32). Required in byo-api; ignored, and not validated, in saas. See the README BYO keyring runbook."
   type        = string
   sensitive   = true
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.byo_key_encryption_key == "" || can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", var.byo_key_encryption_key))
+    condition     = var.ai_mode != "byo-api" || var.byo_key_encryption_key == "" || can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", var.byo_key_encryption_key))
     error_message = "byo_key_encryption_key must be empty or canonical standard Base64 of exactly 32 bytes, with no trailing newline."
   }
 
@@ -206,35 +230,35 @@ variable "byo_key_encryption_key" {
   }
 
   validation {
-    condition     = var.byo_key_encryption_key == "" || !contains(concat([var.credential_encryption_key], split(",", var.credential_encryption_keys_previous)), var.byo_key_encryption_key)
+    condition     = var.ai_mode != "byo-api" || var.byo_key_encryption_key == "" || !contains(concat([var.credential_encryption_key], split(",", var.credential_encryption_keys_previous)), var.byo_key_encryption_key)
     error_message = "byo_key_encryption_key must not be a key of the cloud credential keyring; the two keyrings must be disjoint."
   }
 }
 
 variable "byo_key_encryption_keys_previous" {
-  description = "Comma-separated retired base64 32-byte BYO keys the app may decrypt with but never encrypts with. Empty for none. Ignored in saas."
+  description = "Comma-separated retired base64 32-byte BYO keys the app may decrypt with but never encrypts with. Empty for none. Ignored, and not validated, in saas."
   type        = string
   sensitive   = true
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.byo_key_encryption_keys_previous == "" || alltrue([for k in split(",", var.byo_key_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", k))])
+    condition     = var.ai_mode != "byo-api" || var.byo_key_encryption_keys_previous == "" || alltrue([for k in split(",", var.byo_key_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", k))])
     error_message = "byo_key_encryption_keys_previous must be empty or a comma-separated list of canonical base64 keys that each decode to 32 bytes, with no spaces or empty entries."
   }
 
   validation {
-    condition     = length(distinct(split(",", var.byo_key_encryption_keys_previous))) == length(split(",", var.byo_key_encryption_keys_previous))
+    condition     = var.ai_mode != "byo-api" || length(distinct(split(",", var.byo_key_encryption_keys_previous))) == length(split(",", var.byo_key_encryption_keys_previous))
     error_message = "byo_key_encryption_keys_previous lists the same key more than once."
   }
 
   validation {
-    condition     = var.byo_key_encryption_keys_previous == "" || !contains(split(",", var.byo_key_encryption_keys_previous), var.byo_key_encryption_key)
+    condition     = var.ai_mode != "byo-api" || var.byo_key_encryption_keys_previous == "" || !contains(split(",", var.byo_key_encryption_keys_previous), var.byo_key_encryption_key)
     error_message = "byo_key_encryption_keys_previous contains the current byo_key_encryption_key. It must hold only retired keys."
   }
 
   validation {
-    condition     = var.byo_key_encryption_keys_previous == "" || length(setintersection(toset(split(",", var.byo_key_encryption_keys_previous)), toset(concat([var.credential_encryption_key], split(",", var.credential_encryption_keys_previous))))) == 0
+    condition     = var.ai_mode != "byo-api" || var.byo_key_encryption_keys_previous == "" || length(setintersection(toset(split(",", var.byo_key_encryption_keys_previous)), toset(concat([var.credential_encryption_key], split(",", var.credential_encryption_keys_previous))))) == 0
     error_message = "byo_key_encryption_keys_previous shares a key with the cloud credential keyring; the two keyrings must be disjoint."
   }
 }

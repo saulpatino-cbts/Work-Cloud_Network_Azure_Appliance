@@ -23,15 +23,24 @@
 locals {
   byo_keys_previous_configured = var.byo_keyring_enabled && nonsensitive(var.byo_key_encryption_keys_previous != "")
   byo_keys_previous            = local.byo_keys_previous_configured ? split(",", var.byo_key_encryption_keys_previous) : []
-  # The vault's live BYO key; "" when not read (no retired BYO keys configured).
+  # Whether the BYO current key exists in the vault, per the metadata listing.
+  byo_key_exists = try(data.azapi_resource_list.credential_key_expiry.output.byo_current_exists, false) == true
+  # The vault's live BYO key; "" when not read (no retired BYO keys configured,
+  # or the secret does not exist yet).
   byo_key_live     = try(data.azurerm_key_vault_secret.byo_key_encryption_key_live[0].value, "")
   byo_key_changing = nonsensitive(local.byo_key_live != "" && local.byo_key_live != var.byo_key_encryption_key)
   # Every key of the cloud ring, current and retired.
   cloud_keyring = concat([var.credential_encryption_key], local.credential_keys_previous)
 }
 
+# Read only while retired BYO keys are configured AND the ARM listing in main.tf
+# shows the secret exists: switching an existing environment to byo-api with
+# CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS already set must not read a secret that
+# this apply creates. When the vault itself is created in the same apply the
+# listing is deferred and this count is unknown, so the plan fails: a first
+# byo-api deploy must leave the retired BYO list unset (README runbook).
 data "azurerm_key_vault_secret" "byo_key_encryption_key_live" {
-  count        = local.byo_keys_previous_configured ? 1 : 0
+  count        = local.byo_keys_previous_configured && local.byo_key_exists ? 1 : 0
   name         = "cna-byo-key-encryption-key"
   key_vault_id = var.key_vault_id
 }

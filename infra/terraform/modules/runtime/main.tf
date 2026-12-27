@@ -119,6 +119,10 @@ data "azapi_resource_list" "credential_key_expiry" {
   response_export_values = {
     current        = "value[?name=='cna-credential-encryption-key'].properties.attributes.exp | [0]"
     current_exists = "length(value[?name=='cna-credential-encryption-key']) > `0`"
+    # Whether the BYO current key exists (byo_keyring.tf): its live read runs
+    # only then, so entering byo-api with retired BYO keys set does not read a
+    # secret this apply has yet to create (AZURE #188).
+    byo_current_exists = "length(value[?name=='cna-byo-key-encryption-key']) > `0`"
   }
 }
 

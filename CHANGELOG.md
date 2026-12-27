@@ -30,7 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `--migrate-byo` cutover and `--verify` stay owner runbook steps
   (README, "BYO provider keyring"). Residual: web and api still share one
   identity with vault-wide Secrets User, so api's identity can still read the
-  cloud secrets.
+  cloud secrets; `byo-api` stays disabled until api has its own identity.
+  Review follow-ups: api's cloud Container Apps secret entries are retired in
+  a later apply (`CNA_API_CLOUD_KEYRING_SECRETS_RETIRED`); the BYO previous
+  key is detached before it is deleted (`CNA_BYO_KEYRING_PREVIOUS_DETACHED`);
+  the plan check refuses a BYO promotion that was not staged and confirmed
+  (`CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION`) and removing any keyring secret
+  the deployed web or api template still references; the BYO live-value
+  check is creation-aware; BYO validations apply only in `byo-api`; the
+  bootstrap script and `bootstrap_preflight.sh` handle the BYO keys per
+  environment. The `--verify` procedure is documented as a trusted one-off
+  job (README).
 - **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
   `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
   session gets the ACR token, `image_registry.sh` verifies the copy (digest,

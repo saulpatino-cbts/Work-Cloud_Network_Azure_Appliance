@@ -45,6 +45,20 @@ Rule 3 - deletion must follow detachment and drainage. The previous-key
   marker and its original versions through deletion and cleanup retries.
   Reattaching the list or finishing retirement removes the marker.
 
+Rule 4 - a keyring secret leaves an app only after its template stops using it
+  (AZURE #188). For cna-web and cna-api, with the AI mode unchanged, a cloud or
+  BYO keyring secret the plan removes from the app must not be referenced by
+  the deployed (before) template: drop the env var in one apply (detach, or
+  the first byo-api apply for cna-api) and the secret in a later one.
+
+Rule 5 - a BYO key is promoted only after it was staged (AZURE #188). When
+  the plan changes the BYO current key
+  (module.runtime.azurerm_key_vault_secret.byo_key_encryption_key[0]), the
+  incoming key must already be in the deployed retired BYO list, both deployed
+  templates must run that staged keyring (CNA_BYO_KEYRING_VERSION
+  "<current version>+<retired version>"), and CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION
+  must equal that version, recorded after older revisions were drained.
+
 Fail closed: a plan that records either secret (in state or in the result)
 without a string value, or with an unknown value, is refused rather than read as
 "no key", which would let either rule pass vacuously.
@@ -63,6 +77,7 @@ Environment:
   CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION   optional; see rule 1.
   CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION  optional; see rule 2.
   CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION  optional; see rule 3.
+  CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION          optional; see rule 5.
 
 Exit status 0 when the plan keeps every key it must keep, 1 otherwise.
 """
@@ -92,6 +107,13 @@ ROLLOUT_ENV = "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID"
 CURRENT_REF_NAME = "credential-encryption-key"
 PREVIOUS_REF_NAME = "credential-encryption-keys-previous"
 RUNBOOK = "See the README credential-key rotation runbook."
+BYO_CURRENT = "module.runtime.azurerm_key_vault_secret.byo_key_encryption_key[0]"
+BYO_PREVIOUS = "module.runtime.azurerm_key_vault_secret.byo_key_encryption_keys_previous[0]"
+BYO_VERSION_ENV = "CNA_BYO_KEYRING_VERSION"
+KEYRING_REF_NAMES = (
+    CURRENT_REF_NAME, PREVIOUS_REF_NAME, "byo-key-encryption-key", "byo-key-encryption-keys-previous",
+)
+BYO_RUNBOOK = "See the README BYO keyring runbook."
 
 
 def _find(plan: dict, address: str) -> dict | None:
@@ -387,7 +409,10 @@ def _check_consumers(
                 return [f"{label}: {address} does not pin the expected prior Key Vault versions for {phase}. Nothing is applied. {RUNBOOK}"]
         planned_secrets = _named_blocks((change.get("after") or {}).get("secret"))
         has_previous_secret = after_uses_keys and phase not in ("deletion", "reset")
-        if planned_secrets is None or (PREVIOUS_REF_NAME in planned_secrets) != has_previous_secret:
+        # In byo-api the API may still hold the cloud secrets (unreferenced)
+        # until api_cloud_keyring_secrets_retired; it never may once deleted.
+        api_may_hold = address == API and phase not in ("deletion", "reset") and (planned_secrets or {}).get(PREVIOUS_REF_NAME)
+        if planned_secrets is None or ((PREVIOUS_REF_NAME in planned_secrets) != has_previous_secret and not api_may_hold):
             return [f"{label}: planned secrets for {address} do not match {phase}. Nothing is applied. {RUNBOOK}"]
         if not _consumer_state(
             change, "after", after_uses_keys, phase in ("promotion", "reattachment"),
@@ -395,6 +420,76 @@ def _check_consumers(
             starting_detach=phase == "detachment",
         ):
             return [f"{label}: planned template for {address} has incorrect or unknown keyring references for {phase}. Nothing is applied. {RUNBOOK}"]
+    return []
+
+
+def _secret_removal_errors(plan: dict, label: str) -> list[str]:
+    """Rule 4: a keyring secret leaves an app only after its template stops using it."""
+    for address in (WEB, API):
+        change = _find(plan, address)
+        if not change or not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
+            continue
+        before_env = _template_env(change, "before")
+        after_env = _template_env(change, "after")
+        if before_env is None or after_env is None:
+            continue
+        before_mode = _plain(before_env, "CNA_AI_MODE")
+        if before_mode is None or before_mode != _plain(after_env, "CNA_AI_MODE"):
+            continue
+        before_secrets = _named_blocks(change["before"].get("secret")) or {}
+        after_secrets = _named_blocks(change["after"].get("secret"))
+        if after_secrets is None:
+            continue
+        referenced = {entry.get("secret_name") for entry in before_env.values()}
+        removed = sorted(name for name in KEYRING_REF_NAMES if name in before_secrets and name not in after_secrets and name in referenced)
+        if removed:
+            return [
+                f"{label}: this plan removes the keyring secret(s) {', '.join(removed)} from {address} while its "
+                "deployed template still references them. Remove the environment variable in one apply (detach, or "
+                "leave CNA_API_CLOUD_KEYRING_SECRETS_RETIRED unset) and the secret in a later one. "
+                f"Nothing is applied. {BYO_RUNBOOK}"
+            ]
+    return []
+
+
+def _byo_promotion_errors(plan: dict, label: str, staged_version: str) -> list[str]:
+    """Rule 5: the BYO current key changes only after the incoming key was staged."""
+    current = _find(plan, BYO_CURRENT)
+    if current is None:
+        return []
+    previous = _find(plan, BYO_PREVIOUS)
+    if _malformed(current.get("before")) or (previous is not None and _malformed(previous.get("before"))):
+        return [f"{label}: the BYO keyring in Key Vault is recorded without a readable value. Nothing is applied. {BYO_RUNBOOK}"]
+    before = _value(current.get("before"))
+    actions = set(current.get("actions") or [])
+    if before is None or ("delete" in actions and "create" not in actions):
+        # Created (first byo-api deploy), or removed with the mode (README).
+        return []
+    if _unknown(current, "value") or _malformed(current.get("after")):
+        return [f"{label}: the BYO key this apply writes is unknown. Nothing is applied. {BYO_RUNBOOK}"]
+    after = _value(current.get("after"))
+    if after == before:
+        return []
+    if after not in _keys(_value((previous or {}).get("before"))):
+        return [
+            f"{label}: this plan promotes a BYO key that is not in the deployed CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS. "
+            f"Stage it there while the current BYO key stays unchanged first. Nothing is applied. {BYO_RUNBOOK}"
+        ]
+    version = _version(current, previous)
+    if version is None:
+        return [f"{label}: the staged BYO Key Vault versions are missing; cannot verify promotion. Nothing is applied. {BYO_RUNBOOK}"]
+    for address in (WEB, API):
+        env = _template_env(_find(plan, address) or {}, "before") or {}
+        if _plain(env, BYO_VERSION_ENV) != version:
+            return [
+                f"{label}: the deployed {address} does not run the staged BYO keyring. Deploy the staged keyring and "
+                f"let both apps roll onto it before promoting. Nothing is applied. {BYO_RUNBOOK}"
+            ]
+    if staged_version.strip() != version:
+        return [
+            f"{label}: BYO promotion requires CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION to match the staged BYO keyring, "
+            f"after verifying both apps run it and older revisions are drained. Nothing is applied. {BYO_RUNBOOK}"
+        ]
     return []
 
 
@@ -510,6 +605,17 @@ def _rule_two(label: str, version: str | None, confirmed_version: str) -> list[s
 
 def check(
     plan: dict, confirmed_version: str, label: str, drained_version: str = "", staged_version: str = "",
+    byo_staged_version: str = "",
+) -> list[str]:
+    return (
+        _cloud_keyring_errors(plan, confirmed_version, label, drained_version, staged_version)
+        or _secret_removal_errors(plan, label)
+        or _byo_promotion_errors(plan, label, byo_staged_version)
+    )
+
+
+def _cloud_keyring_errors(
+    plan: dict, confirmed_version: str, label: str, drained_version: str, staged_version: str,
 ) -> list[str]:
     current = _find(plan, CURRENT)
     previous = _find(plan, PREVIOUS)
@@ -575,6 +681,7 @@ def main() -> int:
     confirmed = os.environ.get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION", "")
     drained = os.environ.get("CNA_CREDENTIAL_KEYRING_PREVIOUS_DRAINED_VERSION", "")
     staged = os.environ.get("CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION", "")
+    byo_staged = os.environ.get("CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION", "")
 
     if args.plan_file:
         with open(args.plan_file, encoding="utf-8") as f:
@@ -588,7 +695,7 @@ def main() -> int:
             current_key=os.environ.get(CURRENT_ENV, ""),
             detach_requested=os.environ.get("TF_VAR_credential_keyring_previous_detached", "false") != "false",
         )
-        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged)
+        if args.platform_ai_mode else check(plan, confirmed, label, drained, staged, byo_staged)
     )
     if errors:
         for error in errors:

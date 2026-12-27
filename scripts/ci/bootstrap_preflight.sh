@@ -240,6 +240,19 @@ check_github() {
     contains "$name" "${env_variables[@]}" "${repo_variables[@]}" ||
       gap "variable ${name} is not visible to environment '${deploy_env}' (210 with ai_mode=${ai_mode} for ${environment} needs it)"
   done
+  # CORE #346 / AZURE #188: byo-api deploys refuse to run without the BYO
+  # keyring, which is environment-scoped (never shared between dev and prod).
+  # Prod plans in `prod` and applies in `hub`, so both must hold it.
+  if [[ "$ai_mode" == byo-api ]]; then
+    contains CNA_BYO_KEY_ENCRYPTION_KEY "${env_secrets[@]}" ||
+      gap "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment '${deploy_env}' (210 with ai_mode=byo-api for ${environment} needs it)"
+    if [[ "$environment" != "$deploy_env" ]] && contains "$environment" "${environments[@]}"; then
+      local -a plan_env_secrets=()
+      list_names plan_env_secrets "secrets of environment '${environment}'" secret list -R "$repo" --env "$environment" || true
+      contains CNA_BYO_KEY_ENCRYPTION_KEY "${plan_env_secrets[@]}" ||
+        gap "secret CNA_BYO_KEY_ENCRYPTION_KEY is not set on environment '${environment}' (210 with ai_mode=byo-api plans ${environment} there)"
+    fi
+  fi
   if ! recorded="$(recorded_ai_mode "$environment")"; then
     gap "cannot read the recorded AI mode in .deployment-catalog/${environment}/latest.json (install jq and verify the catalog record is valid)"
   fi

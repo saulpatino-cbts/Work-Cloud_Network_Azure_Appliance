@@ -1164,11 +1164,22 @@ function Wait-GitHubAppInstallation {
 }
 
 function Get-ExistingGitHubSecretNames {
-    param([string]$RepoName)
+    param(
+        [string]$RepoName,
+        # When set, lists the secrets of that GitHub environment instead.
+        [string]$EnvironmentName = ""
+    )
     $names = @{}
-    $json = & gh secret list --repo $RepoName --json name 2>$null
+    if ([string]::IsNullOrWhiteSpace($EnvironmentName)) {
+        $json = & gh secret list --repo $RepoName --json name 2>$null
+    } else {
+        $json = & gh secret list --repo $RepoName --env $EnvironmentName --json name 2>$null
+    }
     if ($LASTEXITCODE -ne 0) {
-        throw "Could not list GitHub secrets for '$RepoName'; refusing to assume GitHub App credentials are absent."
+        if ([string]::IsNullOrWhiteSpace($EnvironmentName)) {
+            throw "Could not list GitHub secrets for '$RepoName'; refusing to assume GitHub App credentials are absent."
+        }
+        throw "Could not list GitHub secrets for '$RepoName' environment '$EnvironmentName'; refusing to assume its secrets are absent."
     }
     if ([string]::IsNullOrWhiteSpace($json)) { return $names }
     foreach ($item in ($json | ConvertFrom-Json)) {
@@ -3363,12 +3374,6 @@ $secretValues["CNA_ENTRA_CLIENT_SECRET"] = $entraClientSecret
 $secretValues["CNA_POSTGRES_ADMIN_PASSWORD"] = Read-SecretValue -Name "CNA_POSTGRES_ADMIN_PASSWORD" -Description "PostgreSQL admin password" -Exists $existingSecrets.ContainsKey("CNA_POSTGRES_ADMIN_PASSWORD") -GenerateBytes 18 -Required
 $secretValues["CNA_NEXTAUTH_SECRET"] = Read-SecretValue -Name "CNA_NEXTAUTH_SECRET" -Description "Auth.js signing secret" -Exists $existingSecrets.ContainsKey("CNA_NEXTAUTH_SECRET") -GenerateBytes 32 -Required
 $secretValues["CNA_CREDENTIAL_ENCRYPTION_KEY"] = Read-SecretValue -Name "CNA_CREDENTIAL_ENCRYPTION_KEY" -Description "base64 32-byte AES key for stored cloud credentials" -Exists $existingSecrets.ContainsKey("CNA_CREDENTIAL_ENCRYPTION_KEY") -GenerateBytes 32 -Required
-# CORE #346 / AZURE #188: the independent BYO provider keyring. Generated
-# separately from the cloud key above (so the two are disjoint) and harmless in
-# saas, which never reads it; byo-api deploys refuse to run without it. Its
-# optional retired list, CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS, is set by hand
-# only during a BYO rotation (README, BYO keyring).
-$secretValues["CNA_BYO_KEY_ENCRYPTION_KEY"] = Read-SecretValue -Name "CNA_BYO_KEY_ENCRYPTION_KEY" -Description "base64 32-byte AES key for stored BYO AI provider keys" -Exists $existingSecrets.ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY") -GenerateBytes 32
 
 # Break-glass local admin: unlike the other generated secrets above, GitHub
 # never stores the plaintext password — only its PBKDF2 hash. The plaintext
@@ -3569,6 +3574,35 @@ foreach ($subscriptionSecret in (Get-SubscriptionSecretEnvironments `
         $setSecretCount++
         Write-Ok "Set env secret: AZURE_SUBSCRIPTION_ID (env:$($subscriptionSecret.EnvironmentName))"
     }
+}
+
+# CORE #346 / AZURE #188: the independent BYO provider keyring is scoped to the
+# deployment environment (dev, or prod and hub, which must hold the same key
+# because prod plans in `prod` and applies in `hub`), never to the repository,
+# so dev and prod cannot share one. It is generated separately from the cloud
+# key, and only when every target environment lacks it: a rerun never replaces
+# an in-use key, and a partial set is left for the owner to repair by hand.
+$byoKeyTargets = @(Get-SubscriptionSecretEnvironments -EnvironmentName $Environment -SubscriptionId $resolvedSubscriptionId |
+    ForEach-Object { $_.EnvironmentName })
+$byoKeyPresent = @($byoKeyTargets | Where-Object {
+    (Get-ExistingGitHubSecretNames -RepoName $Repo -EnvironmentName $_).ContainsKey("CNA_BYO_KEY_ENCRYPTION_KEY")
+})
+if ($byoKeyPresent.Count -eq $byoKeyTargets.Count) {
+    $keptSecretCount++
+    Write-Host "    [KEEP] CNA_BYO_KEY_ENCRYPTION_KEY (env:$($byoKeyTargets -join ','))"
+} elseif ($byoKeyPresent.Count -gt 0) {
+    Write-Warn ("CNA_BYO_KEY_ENCRYPTION_KEY exists on $($byoKeyPresent -join ',') but not on every target " +
+        "environment ($($byoKeyTargets -join ',')). Not generating a new key: copy the existing key to the " +
+        "missing environment by hand (README, BYO provider keyring).")
+} else {
+    $byoKey = New-RandomBase64 -Bytes 32
+    foreach ($byoKeyEnvironment in $byoKeyTargets) {
+        if (Set-GitHubSecret -Name "CNA_BYO_KEY_ENCRYPTION_KEY" -Value $byoKey -RepoName $Repo -EnvironmentName $byoKeyEnvironment) {
+            $setSecretCount++
+            Write-Ok "Set env secret: CNA_BYO_KEY_ENCRYPTION_KEY (env:$byoKeyEnvironment)"
+        }
+    }
+    $byoKey = $null
 }
 
 Write-Step "Writing GitHub Variables"

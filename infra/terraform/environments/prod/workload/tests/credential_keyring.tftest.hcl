@@ -848,6 +848,37 @@ run "saas_api_carries_no_keyring" {
 # carries no cloud keyring env var and no cloud keyring Key Vault reference.
 run "byo_api_api_carries_only_the_byo_keyring" {
   command = plan
+  # An existing vault (a greenfield vault defers the listing, and a first
+  # byo-api deploy must leave the retired BYO list unset) that holds no BYO key
+  # yet: the live BYO read is skipped.
+  override_module {
+    target = module.identity
+    outputs = {
+      managed_identity_id           = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-cna"
+      managed_identity_client_id    = "55555555-5555-4555-8555-555555555555"
+      managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+      key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+      key_vault_name                = "clienttestvault"
+      key_vault_uri                 = "https://clienttestvault.vault.azure.net/"
+    }
+  }
+  override_data {
+    target = module.runtime.data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current            = 946684800
+        current_exists     = true
+        byo_current_exists = false
+      }
+    }
+  }
+  override_data {
+    target = module.runtime.data.azurerm_key_vault_secret.credential_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
   variables {
     credential_encryption_keys_previous = var.fixture_retired_a
     byo_key_encryption_keys_previous    = var.fixture_byo_retired
@@ -857,8 +888,8 @@ run "byo_api_api_carries_only_the_byo_keyring" {
     error_message = "In byo-api, cna-api must get no cloud keyring environment variable (Core #346 removed its cloud-key fallback)."
   }
   assert {
-    condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
-    error_message = "In byo-api, cna-api must carry no cloud keyring Key Vault reference."
+    condition     = contains(module.compute.api_secret_names, "credential-encryption-key") && contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "Until api_cloud_keyring_secrets_retired, cna-api keeps the cloud keyring secrets its running revision may still reference; only the env vars go in this apply."
   }
   assert {
     condition     = contains(module.compute.api_env_names, "CNA_BYO_KEY_ENCRYPTION_KEY") && contains(module.compute.api_env_names, "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS") && contains(module.compute.api_env_names, "CNA_BYO_KEYRING_VERSION") && contains(module.compute.api_secret_names, "byo-key-encryption-key") && contains(module.compute.api_secret_names, "byo-key-encryption-keys-previous")
@@ -917,6 +948,100 @@ run "saas_has_no_byo_keyring" {
   assert {
     condition     = contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
     error_message = "In saas cna-api keeps exactly its pre-#188 Key Vault references."
+  }
+}
+
+# AZURE #188 review: the second apply drops the cloud keyring references.
+run "byo_api_retired_cloud_secrets_leave_api" {
+  command = plan
+  variables {
+    credential_encryption_keys_previous = var.fixture_retired_a
+    api_cloud_keyring_secrets_retired   = true
+  }
+  assert {
+    condition     = !contains(module.compute.api_secret_names, "credential-encryption-key") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
+    error_message = "With api_cloud_keyring_secrets_retired, cna-api must carry no cloud keyring Key Vault reference."
+  }
+  assert {
+    condition     = contains(module.compute.web_secret_names, "credential-encryption-key") && contains(module.compute.web_secret_names, "credential-encryption-keys-previous")
+    error_message = "Retiring cna-api's cloud references must not touch cna-web."
+  }
+}
+
+# The saas expression does not read api_cloud_keyring_secrets_retired.
+run "saas_ignores_api_cloud_keyring_secrets_retired" {
+  command = plan
+  variables {
+    ai_mode                           = "saas"
+    byo_ai_providers                  = []
+    ai_engine_default                 = "azure-openai"
+    foundry_location                  = "swedencentral"
+    foundry_allow_cross_region        = true
+    foundry_chat_model_name           = "gpt-4o-mini"
+    foundry_chat_model_version        = "2024-07-18"
+    api_cloud_keyring_secrets_retired = true
+  }
+  assert {
+    condition     = contains(module.compute.api_secret_names, "credential-encryption-key")
+    error_message = "In saas cna-api keeps its pre-#188 Key Vault reference whatever api_cloud_keyring_secrets_retired says."
+  }
+}
+
+# AZURE #188 review: invalid BYO values never fail a saas plan.
+run "saas_does_not_validate_byo_values" {
+  command = plan
+  variables {
+    ai_mode                          = "saas"
+    byo_ai_providers                 = []
+    ai_engine_default                = "azure-openai"
+    foundry_location                 = "swedencentral"
+    foundry_allow_cross_region       = true
+    foundry_chat_model_name          = "gpt-4o-mini"
+    foundry_chat_model_version       = "2024-07-18"
+    byo_key_encryption_key           = var.fixture_current
+    byo_key_encryption_keys_previous = "not-a-key,not-a-key"
+  }
+  assert {
+    condition     = length(local.byo_keyring_kv_secrets) == 0
+    error_message = "In saas the BYO values are ignored."
+  }
+}
+
+# Detach before delete (AZURE #188 review): the env var goes, the secret stays.
+run "byo_previous_detach_keeps_the_secret" {
+  command = plan
+  override_module {
+    target = module.identity
+    outputs = {
+      managed_identity_id           = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-cna"
+      managed_identity_client_id    = "55555555-5555-4555-8555-555555555555"
+      managed_identity_principal_id = "44444444-4444-4444-8444-444444444444"
+      key_vault_id                  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+      key_vault_name                = "clienttestvault"
+      key_vault_uri                 = "https://clienttestvault.vault.azure.net/"
+    }
+  }
+  override_data {
+    target = module.runtime.data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current            = 946684800
+        current_exists     = true
+        byo_current_exists = false
+      }
+    }
+  }
+  variables {
+    byo_key_encryption_keys_previous = var.fixture_byo_retired
+    byo_keyring_previous_detached    = true
+  }
+  assert {
+    condition     = !contains(module.compute.web_env_names, "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS") && !contains(module.compute.api_env_names, "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS")
+    error_message = "A detached retired BYO list must leave both templates."
+  }
+  assert {
+    condition     = contains(module.compute.web_secret_names, "byo-key-encryption-keys-previous") && contains(module.compute.api_secret_names, "byo-key-encryption-keys-previous")
+    error_message = "A detached retired BYO list keeps its Key Vault and app secrets until a later apply clears it."
   }
 }
 
@@ -993,6 +1118,16 @@ run "runtime_refuses_overlapping_keyrings" {
 run "runtime_byo_rotation_keeps_the_outgoing_key_as_retired" {
   command = plan
   override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current            = 946684800
+        current_exists     = true
+        byo_current_exists = true
+      }
+    }
+  }
+  override_data {
     target = data.azurerm_key_vault_secret.credential_encryption_key_live
     values = {
       value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
@@ -1030,6 +1165,16 @@ run "runtime_byo_rotation_keeps_the_outgoing_key_as_retired" {
 run "runtime_byo_refuses_dropping_an_unretained_live_key" {
   command = plan
   override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current            = 946684800
+        current_exists     = true
+        byo_current_exists = true
+      }
+    }
+  }
+  override_data {
     target = data.azurerm_key_vault_secret.byo_key_encryption_key_live
     values = {
       value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDU="
@@ -1054,6 +1199,49 @@ run "runtime_byo_refuses_dropping_an_unretained_live_key" {
   expect_failures = [azurerm_key_vault_secret.byo_key_encryption_key]
 }
 
+# AZURE #188 review: entering byo-api on an existing vault with retired BYO
+# keys already set must not read cna-byo-key-encryption-key before this apply
+# creates it. The listing says it is absent, so the live read is skipped.
+run "runtime_byo_live_read_skipped_while_the_secret_is_absent" {
+  command = plan
+  override_data {
+    target = data.azapi_resource_list.credential_key_expiry
+    values = {
+      output = {
+        current            = 946684800
+        current_exists     = true
+        byo_current_exists = false
+      }
+    }
+  }
+  override_data {
+    target = data.azurerm_key_vault_secret.byo_key_encryption_key_live
+    values = {
+      value           = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDU="
+      expiration_date = "2030-01-01T00:00:00Z"
+    }
+  }
+  module {
+    source = "../../../modules/runtime"
+  }
+  variables {
+    resource_group_name              = "rg-cna-dev-weu"
+    storage_account_id               = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.Storage/storageAccounts/clientteststorage"
+    key_vault_id                     = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-dev-weu/providers/Microsoft.KeyVault/vaults/clienttestvault"
+    managed_identity_principal_id    = "44444444-4444-4444-8444-444444444444"
+    database_url                     = var.fixture_value
+    nextauth_secret                  = var.fixture_value
+    entra_client_secret              = var.fixture_value
+    api_token                        = var.fixture_value
+    byo_keyring_enabled              = true
+    byo_key_encryption_keys_previous = var.fixture_byo_retired
+  }
+  assert {
+    condition     = length(data.azurerm_key_vault_secret.byo_key_encryption_key_live) == 0 && length(azurerm_key_vault_secret.byo_key_encryption_key) == 1
+    error_message = "With the BYO secret absent the live read must be skipped and the secret created."
+  }
+}
+
 run "detached_previous_key_is_retained_without_app_references" {
   command = plan
   variables {
@@ -1069,8 +1257,8 @@ run "detached_previous_key_is_retained_without_app_references" {
     error_message = "The staged detach must retain the previous-key Key Vault secret."
   }
   assert {
-    condition     = !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && !contains(module.compute.api_secret_names, "credential-encryption-keys-previous")
-    error_message = "In byo-api mode cna-api is not a cloud keyring consumer (Core #346): no previous-key reference, env or secret."
+    condition     = !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS") && !contains(module.compute.api_env_names, "CREDENTIAL_ENCRYPTION_KEY")
+    error_message = "In byo-api mode cna-api is not a cloud keyring consumer (Core #346): no cloud keyring env var."
   }
   assert {
     condition     = contains(module.compute.web_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID") && !contains(module.compute.api_env_names, "CNA_CREDENTIAL_KEYRING_DETACHED_ROLLOUT_ID")
