@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Release boundary for CORE #341 (Core PR #356): the migrator's break-glass
 # revocation reconciler must not run while an older release can still act on
-# the database. Before `210 · Deploy` runs its migrator this gate requires:
+# the database. Before `210 · Deploy` runs its migrator this gate requires,
+# in the order and with the bounded wait of the AWS appliance's
+# run_ecs_migrator.sh (AWS #235):
 #
-#   (a) web: in every cna-web Container App in the workload resource group,
+#   (a) migrator: no execution of any `job-migrate-*` Container Apps job is
+#       in a non-terminal state. The gate runs before this run creates its own
+#       job, so every such execution belongs to an older run -- or an earlier
+#       attempt of this one -- and all of them block. An older execution is
+#       never stopped here: stop it yourself.
+#   (b) web: every cna-web Container App holds exactly one active revision,
+#       and it is `Provisioned` (the single completed revision). In every cna-web Container App in the workload resource group,
 #       the live cna-web image is the single image of the revisions that
 #       carry traffic (the latest ready revision's image when none does) --
 #       never the desired template, which after a failed rollout names an
@@ -14,25 +22,26 @@
 #       replicas. More than one serving image, or any revision -- serving or
 #       not -- without exactly one non-empty cna-web image, a boolean active
 #       flag and numeric traffic and replica counts, blocks.
-#   (b) migrator: no execution of any `job-migrate-*` Container Apps job is
-#       in a non-terminal state. The gate runs before this run creates its own
-#       job, so every such execution belongs to an older run -- or an earlier
-#       attempt of this one -- and all of them block.
 #
 # A greenfield resource group with no cna-web app and no migrator job passes.
-# Every `az` or `jq` failure fails the gate: nothing here is skipped on an
-# unread answer. The check is polled so a revision or job that is finishing
-# normally is waited for; what is still not drained after the last attempt
-# fails the step with ::error:: lines naming it.
+# Every `az` or `jq` failure fails the gate at once: nothing here is skipped
+# on an unread answer. Otherwise it probes, then polls every
+# MIGRATION_DRAIN_POLL_SECONDS until MIGRATION_DRAIN_TIMEOUT_SECONDS have
+# passed, never sleeping past that deadline; the first probe always counts (a
+# timeout of 0 probes once), and a clean probe that returns after the
+# deadline does not. What is still not drained then fails the step with
+# ::error:: lines naming it.
 #
 # Usage: check_release_drained.sh <resource-group> [web-app-name]
-# Env:   DRAIN_ATTEMPTS (default 30), DRAIN_SLEEP_SECONDS (default 10)
+# Env:   MIGRATION_DRAIN_TIMEOUT_SECONDS (required, whole seconds 0-1800, so the
+#        wait fits 210's 60-minute apply job), MIGRATION_DRAIN_POLL_SECONDS
+#        (default 15)
 set -euo pipefail
 
 RG="${1:-}"
 WEB_APP_NAME="${2:-}"
-ATTEMPTS="${DRAIN_ATTEMPTS:-30}"
-SLEEP_SECONDS="${DRAIN_SLEEP_SECONDS:-10}"
+MIGRATION_DRAIN_TIMEOUT_SECONDS="${MIGRATION_DRAIN_TIMEOUT_SECONDS:-600}"
+MIGRATION_DRAIN_POLL_SECONDS="${MIGRATION_DRAIN_POLL_SECONDS:-15}"
 WEB_CONTAINER="cna-web"
 MIGRATOR_JOB_PREFIX="job-migrate-"
 
@@ -40,10 +49,13 @@ if [[ -z "$RG" ]]; then
   echo "::error::check_release_drained.sh: no resource group given, so the release boundary cannot be checked (CORE #341)."
   exit 1
 fi
-if ! [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ && "$SLEEP_SECONDS" =~ ^[0-9]+$ ]]; then
-  echo "::error::DRAIN_ATTEMPTS must be a positive integer and DRAIN_SLEEP_SECONDS a non-negative integer."
+if [[ ! "$MIGRATION_DRAIN_TIMEOUT_SECONDS" =~ ^[0-9]+$ || ! "$MIGRATION_DRAIN_POLL_SECONDS" =~ ^[0-9]+$ ]] ||
+   (( 10#$MIGRATION_DRAIN_TIMEOUT_SECONDS > 1800 )); then
+  echo "::error::MIGRATION_DRAIN_TIMEOUT_SECONDS must be whole seconds from 0 to 1800 and MIGRATION_DRAIN_POLL_SECONDS whole seconds."
   exit 1
 fi
+MIGRATION_DRAIN_TIMEOUT_SECONDS=$((10#$MIGRATION_DRAIN_TIMEOUT_SECONDS))
+MIGRATION_DRAIN_POLL_SECONDS=$((10#$MIGRATION_DRAIN_POLL_SECONDS))
 
 BLOCKERS=()
 
@@ -54,12 +66,40 @@ is_one_array() {
   jq -se 'length == 1 and (.[0] | type) == "array"' > /dev/null 2>&1 <<< "$1"
 }
 
-# One pass. Returns 0 when drained, 1 when something blocks (listed in
-# BLOCKERS), 2 when a read failed.
-check_once() {
-  BLOCKERS=()
-  local apps webs app shown ready live serving revisions bad jobs job executions running
+# Each check appends what still blocks to BLOCKERS and returns 0 when
+# nothing blocks, 1 when something does, 2 when a read failed.
+check_prior_migrators() {
+  local jobs job executions running
+  if ! jobs=$(az containerapp job list --resource-group "$RG" --output json); then
+    echo "::error::az containerapp job list failed for ${RG}; older migrator jobs cannot be ruled out (CORE #341)."
+    return 2
+  fi
+  if ! is_one_array "$jobs" || ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
+    echo "::error::The job list for ${RG} is not the JSON array az returns (CORE #341)."
+    return 2
+  fi
+  for job in $jobs; do
+    if ! executions=$(az containerapp job execution list --name "$job" --resource-group "$RG" --output json); then
+      echo "::error::az containerapp job execution list failed for ${job}; it may still be running (CORE #341)."
+      return 2
+    fi
+    if ! is_one_array "$executions" || ! running=$(jq -r '
+        if type != "array" then error("not an array") else . end
+        | map(select((.properties.status // "") | IN("Succeeded", "Failed", "Stopped") | not))
+        | .[] | "\(.name // "<unnamed>") (status=\(.properties.status // "unknown"))"' <<< "$executions"); then
+      echo "::error::The execution list for ${job} is not the JSON array az returns (CORE #341)."
+      return 2
+    fi
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && BLOCKERS+=("migrator ${job}: execution ${line} has not finished")
+    done <<< "$running"
+  done
 
+  return 0
+}
+
+check_web_drained() {
+  local apps webs app shown ready live serving revisions bad single
   if ! apps=$(az containerapp list --resource-group "$RG" --output json); then
     echo "::error::az containerapp list failed for ${RG}; the live cna-web revisions cannot be read (CORE #341)."
     return 2
@@ -134,55 +174,69 @@ check_once() {
         S\|*) BLOCKERS+=("web ${app}: revision ${line#S|} is superseded and not drained; only an active revision running the live (serving) image ${live} may be active or have traffic or replicas") ;;
       esac
     done <<< "$bad"
-  done
-
-  if ! jobs=$(az containerapp job list --resource-group "$RG" --output json); then
-    echo "::error::az containerapp job list failed for ${RG}; older migrator jobs cannot be ruled out (CORE #341)."
-    return 2
-  fi
-  if ! is_one_array "$jobs" || ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
-    echo "::error::The job list for ${RG} is not the JSON array az returns (CORE #341)."
-    return 2
-  fi
-  for job in $jobs; do
-    if ! executions=$(az containerapp job execution list --name "$job" --resource-group "$RG" --output json); then
-      echo "::error::az containerapp job execution list failed for ${job}; it may still be running (CORE #341)."
+    # The single completed revision: exactly one active revision, and it is
+    # Provisioned. Two active revisions -- even of one image -- or one still
+    # provisioning mean a rollout is not finished.
+    if ! single=$(jq -r '
+        [.[] | select(.properties.active == true)]
+        | if length == 1 and .[0].properties.provisioningState == "Provisioned" then ""
+          else "\(length) active revision(s): " + (map("\(.name // "<unnamed>") provisioningState=\(.properties.provisioningState // "unknown")") | join("; "))
+          end' <<< "$revisions"); then
+      echo "::error::The revision list for ${app} could not be evaluated (CORE #341)."
       return 2
     fi
-    if ! is_one_array "$executions" || ! running=$(jq -r '
-        if type != "array" then error("not an array") else . end
-        | map(select((.properties.status // "") | IN("Succeeded", "Failed", "Stopped") | not))
-        | .[] | "\(.name // "<unnamed>") (status=\(.properties.status // "unknown"))"' <<< "$executions"); then
-      echo "::error::The execution list for ${job} is not the JSON array az returns (CORE #341)."
-      return 2
-    fi
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && BLOCKERS+=("migrator ${job}: execution ${line} has not finished")
-    done <<< "$running"
+    [[ -z "$single" ]] || BLOCKERS+=("web ${app}: not on a single completed revision; ${single}. Let the rollout finish, or deactivate a revision only once it is named as superseded and not drained")
   done
 
+  return 0
+}
+
+# One pass, migrators first (as on AWS). Returns 0 when drained, 1 when
+# something blocks (listed in BLOCKERS), 2 when a read failed.
+check_release_drained() {
+  BLOCKERS=()
+  check_prior_migrators || return 2
+  check_web_drained || return 2
   [[ ${#BLOCKERS[@]} -eq 0 ]]
 }
 
-for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
-  rc=0
-  check_once || rc=$?
-  if [[ $rc -eq 0 ]]; then
-    echo "Release boundary holds in ${RG}: no older cna-web revision serves and no migrator job is running (CORE #341)."
-    exit 0
-  fi
-  if [[ $rc -eq 2 ]]; then
-    exit 1
-  fi
-  echo "[${attempt}/${ATTEMPTS}] Waiting for older releases to drain:"
-  printf '  %s\n' "${BLOCKERS[@]}"
-  if [[ $attempt -lt $ATTEMPTS ]]; then
-    sleep "$SLEEP_SECONDS"
-  fi
-done
+# Timed in microseconds: bash's SECONDS is too coarse.
+now_us() { local t="${EPOCHREALTIME:?bash 5 or later is required}"; echo "$((10#${t//[!0-9]/}))"; }
+
+wait_for_release_drained() {
+  local start deadline rc remaining first=1
+  start=$(now_us)
+  deadline=$((start + MIGRATION_DRAIN_TIMEOUT_SECONDS * 1000000))
+  while :; do
+    rc=0
+    check_release_drained || rc=$?
+    remaining=$((deadline - $(now_us)))
+    case "$rc" in
+      0)
+        if (( first || remaining >= 0 )); then return 0; fi
+        echo "Older releases were confirmed drained only after the ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s deadline." ;;
+      2) exit 1 ;;
+      *)
+        echo "Waiting for older releases to drain:"
+        printf '  %s\n' "${BLOCKERS[@]}" ;;
+    esac
+    first=0
+    if (( remaining <= 0 )); then return 1; fi
+    if (( MIGRATION_DRAIN_POLL_SECONDS * 1000000 < remaining )); then
+      sleep "$MIGRATION_DRAIN_POLL_SECONDS"
+    else
+      sleep "$((remaining / 1000000)).$(printf '%06d' $((remaining % 1000000)))"
+    fi
+  done
+}
+
+if wait_for_release_drained; then
+  echo "Release boundary holds in ${RG}: no older migrator is running and every cna-web app is on a single completed revision with no older revision serving (CORE #341)."
+  exit 0
+fi
 
 for blocker in "${BLOCKERS[@]}"; do
   echo "::error::${blocker}."
 done
-echo "::error::Older releases are not drained in ${RG}; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; where a revision reports unknown or malformed state, establish its real state and never deactivate it on that basis alone; then deactivate only revisions named as superseded and not drained, which are never an active revision of the live image, or stop the listed executions, and rerun."
+echo "::error::Older releases are not drained in ${RG} after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; where a revision reports unknown or malformed state, establish its real state and never deactivate it on that basis alone; then deactivate only revisions named as superseded and not drained, which are never an active revision of the live image, or stop the listed executions; then run a fresh 210 (220 does not help: it neither runs this gate nor the migrator), or raise MIGRATION_DRAIN_TIMEOUT_SECONDS if the release was only slow to settle."
 exit 1

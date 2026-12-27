@@ -172,7 +172,7 @@ SHARED_WITH_SIBLING = {
     # Added once AWS #193 (`fdaf52f`) and AZURE #151 (`3797127`) had both merged
     # with the same bytes: the rollback schema-floor guard and its test.
     "scripts/ci/check_rollback_schema_floor.py": (
-        "5e05-612d-22ff-41fd-bdd4-e9f8-90a6-0bec-0854-bfa4-d44e-9337-e945-d8ea-9a13-6768",
+        "182b-8e1d-9d27-efe7-06b4-7b65-18e1-9a86-10f8-7c46-53d0-8da7-bc45-fb53-02a9-7d73",
         "Rollback schema-floor guard: AWS #187/#193 and AZURE #151 hold the same bytes.",
     ),
     "scripts/ci/evaluate_deployment_evidence.py": (
@@ -188,7 +188,7 @@ SHARED_WITH_SIBLING = {
         "Its own closing line: keep byte-identical across both (AWS #159).",
     ),
     "scripts/ci/test_check_rollback_schema_floor.py": (
-        "f01b-c42a-ef56-b848-2fa2-4746-2f0c-9ec1-dfa7-9f29-d48c-24d7-4b63-1be7-a435-18e4",
+        "e479-2eaf-51c3-17bc-fc9f-2bbd-eb4a-3d51-aa56-12b4-a68e-3a2d-9e23-f1d3-dd77-8332",
         "The test of the shared rollback schema-floor guard above.",
     ),
     "scripts/ci/test_validate_documentation_model.py": (

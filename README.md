@@ -1141,17 +1141,22 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   carries the reconciler that keeps a revoked local-admin login revoked, and it must not run
   while an older release can still act on the database. Directly before each copy of
   `Run database migrations`, `210` runs `scripts/ci/check_release_drained.sh` against the
-  workload resource group and **fails closed** unless (a) in every `*-ca-web` Container App
-  every revision that is not running the live `cna-web` image is explicitly inactive with zero
+  workload resource group and **fails closed** unless (a) no execution of any `job-migrate-*`
+  job is in a state other than `Succeeded`, `Failed` or `Stopped` — checked first, as on the
+  AWS appliance — and (b) every `*-ca-web` Container App is on a single completed revision
+  (exactly one active revision, `Provisioned`), and every revision that is not running the live `cna-web` image is explicitly inactive with zero
   traffic and zero replicas (an active one could still be reached through a revision label),
   and no inactive revision has traffic or replicas. The live image is the single image of
   the revisions that carry traffic, or of the latest ready revision when none does; it is
   never read from the desired template, so after a failed rollout the gate never names the
   serving revision for deactivation, only the failed one. More than one serving image, or a
-  traffic or replica count that is not reported, blocks — and (b) no execution of any `job-migrate-*` job is in a state other than `Succeeded`,
-  `Failed` or `Stopped`. The gate runs before this run creates its own job, so a still-running
-  execution from an earlier attempt of the same run blocks too. It polls (30 × 10 s by default)
-  so a normal drain is waited for; any `az` or JSON read failure stops the run with `::error::`
+  traffic or replica count that is not reported, blocks. The gate runs before this run creates
+  its own job, so a still-running execution from an earlier attempt of the same run blocks too.
+  It polls every 15 s for up to `MIGRATION_DRAIN_TIMEOUT_SECONDS` (repository variable, whole
+  seconds 0–1800, default 600) so a normal rollout or drain is waited for; a clean answer that
+  arrives after that deadline does not count. On a timeout, settle the web app or stop the
+  execution and run a fresh `210` — `220` cannot help, it runs neither the gate nor the
+  migrator. Any `az` or JSON read failure stops the run with `::error::`
   and is never skipped. A resource group with no web app and no migrator job (greenfield)
   passes. **The gate does not drain the live web revision.** Because the migrator runs before
   the apply, on the first release that carries #356 the live revision is still a pre-#356 image
@@ -1166,9 +1171,9 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   Core PR #356 merge**, by `210` rollback or a `220` web swap: an older migrator would re-seed the
   revoked login and an older web image would honour it. `220` accepts only web images at or
   below `e635c3f`, which are all pre-#356, so **no `220` web swap is safe** after that point.
-  Nothing enforces this yet. The floor will be raised through the byte-shared
-  `scripts/ci/check_rollback_schema_floor.py`, which comes from the AWS appliance (AZURE #191).
-  Until then, choose `210` rollback targets by hand and use `210`, not `220`, for web images.
+  This is enforced: core `44003d0` is a schema floor in the byte-shared
+  `scripts/ci/check_rollback_schema_floor.py` (copied from the AWS appliance, AWS #235), so
+  `210` and `220` refuse any image built before it; use `210` for web images.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release
@@ -1195,7 +1200,10 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   `Account` columns, so any older image stops every sign-in; core `9aab3d5`, CORE #304 /
   core pull request #306, is the v2 credential-ciphertext reader, so any older image cannot
   decrypt a stored credential or BYO AI key written after #304, and the published `sha-cf4d389`
-  release is no longer a rollback target), so
+  release is no longer a rollback target; core `44003d0`, CORE #341 / core pull request #356,
+  is the break-glass revocation reconciler with no schema migration, but an older web/migrator
+  pair would re-seed or honour a revoked local-admin login, so `sha-9aab3d5` is no longer a
+  rollback target either), so
   `scripts/ci/check_rollback_schema_floor.py` refuses any image — in `210` rollback **and** release
   mode, and in `220` — whose tagged core commit does not descend from every recorded floor,
   including when GitHub cannot be asked. A pass also requires GitHub's merge base to be the full
@@ -1208,8 +1216,8 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   migrator; follow with a real `210` release. API swaps work as before. A web swap is refused
   unless its tagged Core commit is `e635c3f` (Core main before the shared rate-limit migration,
   Core #339) or an ancestor (`scripts/ci/check_fast_web_redeploy.py`, AZURE #164); use `210` for
-  any newer web image. With the `9aab3d5` floor, a `220` web swap is possible only for a web
-  image from `9aab3d5` to `e635c3f`.
+  any newer web image. Every such image predates the `44003d0` floor, so `220` can no longer
+  swap web at all; it remains for API swaps.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
@@ -1289,6 +1297,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_REGISTRY_SCOPE_ID` | Optional. Resource ID of the vendor ACR (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>`, or a narrower scope within it). Set, Terraform grants the workload's user-assigned identity `AcrPull` there (`image_registry_scope_id`); unset, that grant is an owner action. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `VENDOR_ACR_DATA_ENDPOINTS` | Optional. Comma-separated dedicated data endpoints of the vendor ACR (`<name>.<region>.data.azurecr.io`, one per region or geo-replica). Only used while `VENDOR_ACR_REPOSITORY` is set: the platform's egress firewall then allows them next to the login server (`image_registry_data_endpoints`). Each must belong to that registry. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: maximum requested lifetime of `320`'s direct Blob SAS, whole hours 1–168, default 1. Invalid values stop the run before publishing. The job summary reports the effective expiry, which can be earlier. |
+| Variable | `MIGRATION_DRAIN_TIMEOUT_SECONDS` | Optional; whole seconds 0–1800, default 600. How long `210`'s release-drain gate waits for older web revisions and migrator executions to settle before it refuses to run the migrator (CORE #341) |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER`, `AZURE_LOCATION`, `AZURE_REGION_SHORT` | Client state backend and region |
 | Variable | `AZURE_TARGET_SUBSCRIPTION_NAME` | Optional name check, set by the installer per `dev` or `prod`/`hub`. The installer sets the repository fallback to `none`, disabling the name check in repository-only preflight and for environments without an override; subscription-ID checks still apply. |

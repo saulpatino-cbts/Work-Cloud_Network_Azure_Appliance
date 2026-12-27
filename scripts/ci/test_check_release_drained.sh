@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GATE="$ROOT/scripts/ci/check_release_drained.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
-export MOCK_DIR="$TMP" PATH="$TMP:$PATH" DRAIN_ATTEMPTS=2 DRAIN_SLEEP_SECONDS=0
+export MOCK_DIR="$TMP" PATH="$TMP:$PATH" MIGRATION_DRAIN_TIMEOUT_SECONDS=0 MIGRATION_DRAIN_POLL_SECONDS=0
 cat > "$TMP/az" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -31,8 +31,8 @@ WEB=cna-dev-eus2-ca-web
 NEW=docker.io/ns/cna:web-sha-bbbbbbb
 OLD=docker.io/ns/cna:web-sha-aaaaaaa
 
-revision() { # name active traffic replicas image
-  printf '{"name":"%s","properties":{"active":%s,"trafficWeight":%s,"replicas":%s,"template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$@"
+revision() { # name active traffic replicas image [provisioning-state]
+  printf '{"name":"%s","properties":{"active":%s,"trafficWeight":%s,"replicas":%s,"provisioningState":"%s","template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$1" "$2" "$3" "$4" "${6-Provisioned}" "$5"
 }
 show() { # latest-ready-revision template-image
   printf '{"name":"%s","properties":{"latestReadyRevisionName":"%s","template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$WEB" "$@" > "$TMP/show-$WEB"
@@ -72,6 +72,9 @@ fi
 
 CASE="greenfield: no web app, no jobs"; reset; printf '[]' > "$TMP/apps"; printf '[]' > "$TMP/jobs"; pass "$RG" "$WEB"
 
+CASE="prior migrators are checked before the web app"; reset; pass "$RG" "$WEB"
+[[ "$(head -n 1 "$TMP/calls")" == "containerapp job list --resource-group $RG --output json" ]]
+
 CASE="web app discovered by suffix without a name"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" true 0 1 "$OLD")" > "$TMP/revisions-$WEB"
 fail "$WEB--old" "$RG"
@@ -79,7 +82,7 @@ fail "$WEB--old" "$RG"
 CASE="older revision still has replicas"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 2 "$OLD")" > "$TMP/revisions-$WEB"
 fail "$WEB--old" "$RG" "$WEB"
-[[ "$(grep -c 'revision list' "$TMP/calls")" == 2 ]]
+[[ "$(grep -c 'revision list' "$TMP/calls")" == 1 ]] # a timeout of 0 probes exactly once
 
 CASE="older revision still has traffic"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 50 1 "$NEW")" "$(revision "$WEB--old" true 50 0 "$OLD")" > "$TMP/revisions-$WEB"
@@ -135,13 +138,68 @@ printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--
 fail "$WEB--old" "$RG" "$WEB"
 
 CASE="older revision drains while waiting"; reset
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=30
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 1 "$OLD")" > "$TMP/revisions-$WEB"
 cat > "$TMP/sleep" <<SLEEP
 #!/usr/bin/env bash
 printf '[%s,%s]' '$(revision "$WEB--new" true 100 1 "$NEW")' '$(revision "$WEB--old" false 0 0 "$OLD")' > "$TMP/revisions-$WEB"
 SLEEP
 pass "$RG" "$WEB"
+[[ "$(grep -c 'revision list' "$TMP/calls")" == 2 ]]
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=0
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+
+CASE="drain gate gives up at the deadline"
+reset
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=1
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 1 "$OLD")" > "$TMP/revisions-$WEB"
+printf '#!/usr/bin/env bash\nexec /bin/sleep "$@"\n' > "$TMP/sleep"
+export MIGRATION_DRAIN_POLL_SECONDS=5
+fail "after 1s" "$RG" "$WEB"
+[[ "$(grep -c 'revision list' "$TMP/calls")" == 2 ]]
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=0 MIGRATION_DRAIN_POLL_SECONDS=0
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+
+CASE="a clean probe after the deadline does not count"
+reset
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=1
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 1 "$OLD")" > "$TMP/revisions-$WEB"
+cat > "$TMP/sleep" <<SLEEP
+#!/usr/bin/env bash
+printf '[%s,%s]' '$(revision "$WEB--new" true 100 1 "$NEW")' '$(revision "$WEB--old" false 0 0 "$OLD")' > "$TMP/revisions-$WEB"
+/bin/sleep 1.2
+SLEEP
+fail "after 1s" "$RG" "$WEB"
+grep -qF "confirmed drained only after the 1s deadline" "$TMP/output"
+export MIGRATION_DRAIN_TIMEOUT_SECONDS=0
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
+
+for bad in 1801 abc -1 "1.5" " "; do
+  CASE="drain timeout '${bad}' is rejected"; reset
+  MIGRATION_DRAIN_TIMEOUT_SECONDS="$bad" fail "from 0 to 1800" "$RG" "$WEB"
+  [[ ! -s "$TMP/calls" ]]
+done
+CASE="drain poll 'x' is rejected"; reset
+MIGRATION_DRAIN_POLL_SECONDS=x fail "from 0 to 1800" "$RG" "$WEB"
+CASE="unset drain timeout defaults to 600 and passes a drained environment"; reset
+env -u MIGRATION_DRAIN_TIMEOUT_SECONDS bash "$GATE" "$RG" "$WEB" > "$TMP/output" 2>&1
+CASE="maximum drain timeout 1800 is accepted"; reset
+MIGRATION_DRAIN_TIMEOUT_SECONDS=1800 pass "$RG" "$WEB"
+
+CASE="two active revisions of the live image: not a single completed revision"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--new2" true 0 0 "$NEW")" > "$TMP/revisions-$WEB"
+fail "not on a single completed revision" "$RG" "$WEB"
+grep -qF "2 active revision(s)" "$TMP/output"
+
+for state in Provisioning Failed ""; do
+  CASE="active revision in provisioningState '${state}'"; reset
+  printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW" "$state")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+  fail "not on a single completed revision" "$RG" "$WEB"
+done
+
+CASE="an inactive revision need not be Provisioned"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD" Deprovisioned)" > "$TMP/revisions-$WEB"
+pass "$RG" "$WEB"
 
 for status in Succeeded Failed Stopped; do
   CASE="migrator execution in terminal status '${status}'"; reset
@@ -184,7 +242,7 @@ printf '[{"name":"%s","properties":{"active":true,"trafficWeight":100,"replicas"
 fail "no single live cna-web image" "$RG" "$WEB"
 
 calls=1
-for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
+for key in jobs executions-job-migrate-100 apps "show-$WEB" "revisions-$WEB"; do
   CASE="az read failure: $key"; reset; : > "$TMP/fail-$key"
   fail "failed" "$RG" "$WEB"
   if [[ "$(grep -c "" "$TMP/calls")" != "$calls" ]]; then
