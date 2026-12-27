@@ -34,7 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then, so BYO provider egress is gone until the exit finishes or `210` reruns
   in `byo-api`. `230` replays the recorded mode and is unchanged. Tests:
   `test_refuse_byo_api_exit.py` (run by `300`) and `ByoExitGuardWiringTests`.
-  README: [Leaving `byo-api`](README.md#leaving-byo-api).
+  README: [Leaving `byo-api`](README.md#leaving-byo-api), whose step 5 also
+  has the owner confirm, before lifting the BYO freeze, that the web
+  Container App runs only the revision `210` just created and no older
+  revision is still active or holds replicas, since a green `210` does not
+  prove that (mirroring
+  [AWS PR #246](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/246)).
 - **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
   runs the new `scripts/ci/check_release_drained.sh` directly before both
   copies of `Run database migrations` (pre-apply and post-apply), mirroring the
