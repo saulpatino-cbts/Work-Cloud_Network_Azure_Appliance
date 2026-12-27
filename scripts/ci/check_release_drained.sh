@@ -10,7 +10,9 @@
 #       job, so every such execution belongs to an older run -- or an earlier
 #       attempt of this one -- and all of them block. An older execution is
 #       never stopped here: stop it yourself.
-#   (b) web: every cna-web Container App holds exactly one active revision,
+#   (b) web: every cna-web Container App is fully drained (every revision
+#       inactive with zero traffic and replicas, as a drain-first cutover
+#       leaves it) or holds exactly one active revision,
 #       and it is `Provisioned` (the single completed revision). In every cna-web Container App in the workload resource group,
 #       the live cna-web image is the single image of the revisions that
 #       carry traffic (the latest ready revision's image when none does) --
@@ -132,10 +134,23 @@ check_web_drained() {
       echo "::error::az containerapp revision list failed for ${app}; older web revisions cannot be ruled out (CORE #341)."
       return 2
     fi
+    if ! is_one_array "$revisions"; then
+      echo "::error::The revision list for ${app} is not the JSON array az returns (CORE #341)."
+      return 2
+    fi
+    # Fully drained: every revision explicitly inactive with zero traffic and
+    # zero replicas, so nothing of this app can serve or be reached by a
+    # label. This is the state a drain-first cutover (AZURE #191) leaves, and
+    # it must not need an active revision that only the apply can create.
+    if jq -e 'all(.[]; .properties.active == false
+        and .properties.trafficWeight == 0 and .properties.replicas == 0)' > /dev/null 2>&1 <<< "$revisions"; then
+      echo "web ${app}: fully drained (no active revision, no traffic, no replicas)."
+      continue
+    fi
     # The live image is what serves: the single image of the revisions with
     # traffic, else the latest ready revision's. Empty when that is ambiguous,
     # including when any revision's traffic weight is not reported.
-    if ! is_one_array "$revisions" || ! live=$(jq -r --arg c "$WEB_CONTAINER" --arg ready "$ready" '
+    if ! live=$(jq -r --arg c "$WEB_CONTAINER" --arg ready "$ready" '
         def image: [.properties.template.containers[]? | select(.name == $c) | .image]
           | if length == 1 and (.[0] | type) == "string" and .[0] != "" then .[0] else "" end;
         if type != "array" then error("not an array") else . end

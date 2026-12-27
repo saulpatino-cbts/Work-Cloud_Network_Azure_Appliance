@@ -220,6 +220,17 @@ for list in jobs apps; do
   fail "$want" "$RG" "$WEB"
 done
 
+CASE="fully drained web app (no active revision) passes"; reset
+printf '[%s,%s]' "$(revision "$WEB--live" false 0 0 "$NEW" Deprovisioned)" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+pass "$RG" "$WEB"
+grep -qF "fully drained" "$TMP/output"
+
+CASE="no active revision but replicas or unknown counts remain"; reset
+printf '[%s,%s]' "$(revision "$WEB--live" false 0 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+printf '[%s]' "$(revision "$WEB--live" false 0 null "$NEW")" > "$TMP/revisions-$WEB"
+fail "Older releases are not drained" "$RG" "$WEB"
+
 CASE="an inactive revision need not be Provisioned"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD" Deprovisioned)" > "$TMP/revisions-$WEB"
 pass "$RG" "$WEB"

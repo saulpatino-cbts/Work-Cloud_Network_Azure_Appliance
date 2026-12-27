@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copies of `Run database migrations` (pre-apply and post-apply), mirroring the
   AWS appliance's migration drain gate (AWS #235). It checks migrators first
   and fails closed unless no `job-migrate-*` execution is still running, every
-  `cna-web` app is on a single completed revision (one active revision,
-  `Provisioned`), and every `cna-web` revision not running the serving image (read
+  `cna-web` app is fully drained (no active revision, no traffic or replicas)
+  or on a single completed revision (one active revision, `Provisioned`), and every `cna-web` revision not running the serving image (read
   from the revisions that carry traffic, not from the desired template) is
   inactive with no traffic or replicas. It waits up to the
   `MIGRATION_DRAIN_TIMEOUT_SECONDS` repository variable (whole seconds 0–1800,

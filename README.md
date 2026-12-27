@@ -1143,8 +1143,9 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   `Run database migrations`, `210` runs `scripts/ci/check_release_drained.sh` against the
   workload resource group and **fails closed** unless (a) no execution of any `job-migrate-*`
   job is in a state other than `Succeeded`, `Failed` or `Stopped` — checked first, as on the
-  AWS appliance — and (b) every `*-ca-web` Container App is on a single completed revision
-  (exactly one active revision, `Provisioned`), and every revision that is not running the live `cna-web` image is explicitly inactive with zero
+  AWS appliance — and (b) every `*-ca-web` Container App is either fully drained (every
+  revision inactive with zero traffic and zero replicas, the state a drain-first cutover leaves)
+  or on a single completed revision (exactly one active revision, `Provisioned`), and every revision that is not running the live `cna-web` image is explicitly inactive with zero
   traffic and zero replicas (an active one could still be reached through a revision label),
   and no inactive revision has traffic or replicas. The live image is the single image of
   the revisions that carry traffic, or of the latest ready revision when none does; it is
