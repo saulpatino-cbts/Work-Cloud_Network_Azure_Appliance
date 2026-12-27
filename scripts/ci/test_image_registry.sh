@@ -52,6 +52,21 @@ ATT_SBOM_ARM="$(digest_of "$WORK/registry/att-sbom-arm")"
 cp "$WORK/registry/att-sbom-arm" "$WORK/registry/$ATT_SBOM_ARM"
 make_multi multi "$ATT_SBOM_ARM"
 make_multi multi-armnosbom "$ATT_NOSBOM"
+# Both SPDX attestations name the amd64 image; arm64 has none of its own.
+printf '{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"amd64"}},{"digest":"%s","platform":{"os":"linux","architecture":"arm64","variant":"v8"}},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}}]}' \
+  "$IMG_AMD" "$IMG_ARM" "$ATT_SBOM" "$IMG_AMD" "$ATT_SBOM_ARM" "$IMG_AMD" > "$WORK/registry/multi-samelink"
+# Attestations only: no runnable image.
+printf '{"manifests":[{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}}]}' \
+  "$ATT_SBOM" "$IMG_AMD" > "$WORK/registry/attonly"
+# Two runnable images, one with no platform, both with a linked SPDX attestation.
+printf '{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"amd64"}},{"digest":"%s"},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}}]}' \
+  "$IMG_AMD" "$IMG_ARM" "$ATT_SBOM" "$IMG_AMD" "$ATT_SBOM_ARM" "$IMG_ARM" > "$WORK/registry/multi-noplatform"
+for fixture in multi-samelink attonly multi-noplatform; do
+  cp "$WORK/registry/$fixture" "$WORK/registry/$(digest_of "$WORK/registry/$fixture")"
+done
+SAMELINK="$(digest_of "$WORK/registry/multi-samelink")"
+ATTONLY="$(digest_of "$WORK/registry/attonly")"
+NOPLATFORM="$(digest_of "$WORK/registry/multi-noplatform")"
 MULTI="$(digest_of "$WORK/registry/multi")"
 MULTI_ARMNOSBOM="$(digest_of "$WORK/registry/multi-armnosbom")"
 cp "$WORK/registry/multi" "$WORK/registry/$MULTI"
@@ -160,12 +175,21 @@ grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after digest mismatch" 
 run verify api "$(canonical api "$NOSBOM")" "$REPO" > /dev/null && bad "missing SBOM accepted" || pass "missing SBOM refused"
 MOCK_SBOM_PAYLOAD='{"linux/amd64":{}}' run verify api "$API" "$REPO" > /dev/null && bad "annotated SBOM with no SPDX payload accepted" || pass "annotated SBOM with no SPDX payload refused"
 grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after an empty SBOM payload" || pass "nothing verified after an empty SBOM payload"
-TWO_SPDX='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm64/v8":{"SPDX":{"spdxVersion":"SPDX-2.3"}}}'
+TWO_SPDX='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm64":{"SPDX":{"spdxVersion":"SPDX-2.3"}}}'
 MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$MULTI")" "$REPO" > /dev/null && pass "every platform with its own SBOM accepted" || bad "multi-platform with every SBOM"
 MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$MULTI_ARMNOSBOM")" "$REPO" > /dev/null && bad "a platform without an SBOM attestation accepted" || pass "a platform without an SBOM attestation refused"
 grep -q '^verify ' "$MOCK_LOG" && bad "signature checked with a platform missing its SBOM" || pass "nothing verified with a platform missing its SBOM"
-MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm64/v8":{}}' run verify api "$(canonical api "$MULTI")" "$REPO" > /dev/null && bad "a platform without an SPDX payload accepted" || pass "a platform without an SPDX payload refused"
+MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm64":{}}' run verify api "$(canonical api "$MULTI")" "$REPO" > /dev/null && bad "a platform without an SPDX payload accepted" || pass "a platform without an SPDX payload refused"
 MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$MULTI_ARMNOSBOM")" "" > /dev/null && bad "Docker Hub: a platform without an SBOM accepted" || pass "Docker Hub: a platform without an SBOM refused"
+for mode in "$REPO" ""; do
+  label="${mode:+ACR}"; label="${label:-Docker Hub}"
+  for case in "$SAMELINK:two SBOMs linked to one image" "$ATTONLY:an attestation-only index" "$NOPLATFORM:a runnable image with no platform"; do
+    fixture="${case%%:*}" what="${case#*:}"
+    MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$fixture")" "$mode" > /dev/null \
+      && bad "${label}: ${what} accepted" || pass "${label}: ${what} refused"
+    grep -q '^verify ' "$MOCK_LOG" && bad "${label}: signature checked for ${what}" || pass "${label}: nothing verified for ${what}"
+  done
+done
 MOCK_SBOM_PAYLOAD=fail run verify api "$API" "$REPO" > /dev/null && bad "unreadable SBOM blob accepted" || pass "unreadable SBOM blob refused"
 MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":3}}}' run verify api "$API" "$REPO" > /dev/null && bad "non-SPDX payload accepted" || pass "non-SPDX payload refused"
 run verify api "$API" "$REPO" > /dev/null && grep -qx "buildx imagetools inspect $REPO:api-sha-abc1234@$GOOD --format {{json .SBOM}}" "$MOCK_LOG" \

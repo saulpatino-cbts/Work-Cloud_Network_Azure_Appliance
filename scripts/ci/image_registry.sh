@@ -194,13 +194,28 @@ verify() {
   # one per platform when the index has several (buildx keys them by platform).
   "$DOCKER_BIN" buildx imagetools inspect "$reference" --format '{{json .SBOM}}' > "$work/sbom.json" \
     || fail "${role}: could not read the SBOM payload of ${reference}."
-  platforms="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown") | .platform | select(. != null) | [.os, .architecture, .variant] | map(select(. != null and . != "")) | join("/")] | .[]' "$index")"
   if [ "$(grep -c . <<< "$runnable")" -gt 1 ]; then
+    # buildx keys the payload by the normalised platform (containerd's
+    # platforms.Normalize: arm64/v8 -> arm64, amd64/v1 -> amd64, arm -> arm/v7),
+    # so the same normalisation is applied here. A runnable image with no
+    # platform cannot be matched to its payload: fail closed.
+    jq -e '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown") | select((.platform.os // "") == "" or (.platform.architecture // "") == "")] | length == 0' \
+      "$index" > /dev/null \
+      || fail "${role}: ${reference} lists an image manifest with no platform, so its SBOM payload cannot be matched; refusing."
+    platforms="$(jq -r '
+      def arch: {"aarch64": "arm64", "x86_64": "amd64", "x86-64": "amd64"}[.] // .;
+      [.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown")
+       | .platform | (.architecture | arch) as $a | (.variant // "") as $v
+       | (if $a == "arm64" and $v == "v8" then ""
+          elif $a == "amd64" and $v == "v1" then ""
+          elif $a == "arm" and $v == "" then "v7"
+          else $v end) as $nv
+       | [.os, $a, $nv] | map(select(. != "")) | join("/")] | .[]' "$index")"
     while IFS= read -r one; do
       jq -e --arg p "$one" '.[$p] // null | any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
         "$work/sbom.json" > /dev/null 2>&1 \
         || fail "${role}: ${reference}'s SBOM payload has no readable SPDX document for platform ${one:-unknown}."
-    done <<< "${platforms:-?}"
+    done <<< "$platforms"
   else
     jq -e 'any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
       "$work/sbom.json" > /dev/null 2>&1 \
