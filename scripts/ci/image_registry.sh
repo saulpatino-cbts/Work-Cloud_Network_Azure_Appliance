@@ -11,7 +11,8 @@
 # image, its cosign signature bundles and its attestations (OCI referrers)
 # into the vendor Azure Container Registry byte for byte and never re-signs.
 # So the ACR reference is the same tag and digest under another repository,
-# and it is verified there, against the copy the Container Apps will pull:
+# and it is verified there, against the copy the Container Apps will pull
+# (in Docker Hub mode the same checks run on the canonical reference):
 #   1. the manifest bytes the registry returns hash to the pinned digest
 #      (compared, not assumed);
 #   2. the index carries a BuildKit SPDX SBOM attestation (required from v2);
@@ -27,6 +28,9 @@
 #                              repository, <login server>/<repository>, where
 #                              the login server is <name>.azurecr.io or a
 #                              domain-name-label one, <name>-<hash>.azurecr.io.
+#       REGISTRY_FALLBACK_INPUT  the run's `registry_fallback` input: `dockerhub`
+#                                forces Docker Hub for this run; `none` or
+#                                empty defers to IMAGE_REGISTRY_FALLBACK.
 #       IMAGE_REGISTRY_FALLBACK  only the literal `dockerhub` forces Docker
 #                                Hub (the contract's explicit fallback);
 #                                empty = off; anything else fails.
@@ -67,6 +71,13 @@ check_repository() {
 resolve_repository() {
   local configured="${VENDOR_ACR_REPOSITORY:-}" fallback="${IMAGE_REGISTRY_FALLBACK:-}"
   check_repository "$configured"
+  # The per-run choice (dispatch input `registry_fallback`) wins over the
+  # standing variable; `none` or empty defers to it.
+  case "${REGISTRY_FALLBACK_INPUT:-}" in
+    dockerhub) echo "::warning::registry_fallback=dockerhub: this run deploys from Docker Hub by explicit choice." >&2; return 0 ;;
+    ""|none) ;;
+    *) fail "registry_fallback is '${REGISTRY_FALLBACK_INPUT}': expected 'none' or 'dockerhub'." ;;
+  esac
   case "$fallback" in
     dockerhub) echo "::warning::IMAGE_REGISTRY_FALLBACK=dockerhub: deploying from Docker Hub by explicit choice." >&2; return 0 ;;
     "") ;;
@@ -127,28 +138,35 @@ fetch_verified() {
   [ "$actual" = "$digest" ] || fail "${reference}: the registry returned content with digest ${actual}, not the pinned ${digest}."
 }
 
+# The same three checks in both modes (AZURE #134 follow-up): the digest the
+# registry serves is compared, the SPDX SBOM is required and the signature is
+# verified, on the reference that will be pulled -- the ACR copy, or the
+# canonical Docker Hub image. Core has attached the SBOM (`--sbom true`) since
+# before every schema floor, so no rollback-reachable image lacks one.
 verify() {
-  local role="$1" canonical="$2" repository="$3" reference digest index attestation
+  local role="$1" canonical="$2" repository="$3" reference source digest index attestation where
   reference="$(effective_ref "$canonical" "$repository")"
-  if [ -n "$repository" ]; then
-    digest="${reference##*@}"
-    work="$(mktemp -d)"
-    trap 'rm -rf "$work"' EXIT
-    echo "${role}: comparing the ACR copy's digest with ${digest}"
-    fetch_verified "$reference" "$digest" "$work/index.json"
-    index="$work/index.json"
-    attestation="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest] | .[]' "$index")"
-    [ -n "$attestation" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; catalog v2 requires one."
-    local found_sbom="" one
-    while IFS= read -r one; do
-      [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
-      fetch_verified "${repository}@${one}" "$one" "$work/attestation.json"
-      if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
-        found_sbom=1
-      fi
-    done <<< "$attestation"
-    [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); catalog v2 requires one."
-  fi
+  digest="${reference##*@}"
+  source="${reference%@*}"
+  source="${source%:*}"
+  where="${repository:+ACR copy}"
+  where="${where:-Docker Hub image}"
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  echo "${role}: comparing the ${where}'s digest with ${digest}"
+  fetch_verified "$reference" "$digest" "$work/index.json"
+  index="$work/index.json"
+  attestation="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest] | .[]' "$index")"
+  [ -n "$attestation" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; one is required."
+  local found_sbom="" one
+  while IFS= read -r one; do
+    [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
+    fetch_verified "${source}@${one}" "$one" "$work/attestation.json"
+    if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
+      found_sbom=1
+    fi
+  done <<< "$attestation"
+  [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); one is required."
   "$VERIFY_SIGNATURE_BIN" "$role" "$reference"
 }
 

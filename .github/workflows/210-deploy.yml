@@ -42,7 +42,7 @@ on:
       # cap is 25 top-level properties, not 10 ("The maximum number of
       # top-level properties for `inputs` is 25.",
       # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputs,
-      # checked 2026-12-12), and this trigger declares eight. The input is
+      # checked 2026-12-12), and this trigger declares nine. The input is
       # still call-only because the dispatch dialog is an incident-time
       # surface and a third pinned reference to transcribe is the wrong thing
       # to ask for; adding one would also change an input contract both
@@ -89,6 +89,19 @@ on:
         options:
           - saas
           - byo-api
+      # Registry catalog v2 (core #355, AZURE #134): the contract's explicit,
+      # per-run Docker Hub fallback. `dockerhub` deploys this run from Docker
+      # Hub even when VENDOR_ACR_REPOSITORY is set; `none` defers to the
+      # standing IMAGE_REGISTRY_FALLBACK variable. Never automatic. Shared
+      # with the AWS appliance (AWS #174), as are 220's and 320's.
+      registry_fallback:
+        description: "Image registry fallback for this run: none = the configured vendor registry (or Docker Hub when none is set); dockerhub = Docker Hub by explicit choice"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - dockerhub
   # Same contract as workflow_dispatch so the appliance image-update workflow
   # (230) can run a full release without a human in the dialog. Booleans and
   # choices arrive as strings either way; every job reads `inputs.*`.
@@ -130,6 +143,10 @@ on:
       ai_mode:
         required: false
         default: saas
+        type: string
+      registry_fallback:
+        required: false
+        default: none
         type: string
       source_repo:
         description: Repository that published the build manifest (recorded in the deployment manifest)
@@ -417,7 +434,8 @@ jobs:
       # which registry the Container Apps pull the same tag and digest from.
       # The vendor ACR repository (repository variable VENDOR_ACR_REPOSITORY,
       # the core's `registries.acr`) wins when it is set; Docker Hub is used
-      # when it is unset or when IMAGE_REGISTRY_FALLBACK is the literal
+      # when it is unset, when this run's registry_fallback input is
+      # `dockerhub`, or when IMAGE_REGISTRY_FALLBACK is the literal
       # `dockerhub` -- the contract's explicit, bounded fallback; there is no
       # automatic one. A rollback deploys from the registry its release record
       # names, and a record from before catalog v2 names none, so it comes
@@ -428,6 +446,7 @@ jobs:
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           VENDOR_ACR_REPOSITORY: ${{ vars.VENDOR_ACR_REPOSITORY }}
           IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          REGISTRY_FALLBACK_INPUT: ${{ inputs.registry_fallback }}
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: |
           set -euo pipefail
@@ -600,14 +619,17 @@ jobs:
       # must carry a keyless signature and a SLSA provenance attestation from the
       # core's 200-build-images identity (IMAGE_SIGNING_IDENTITY); an unsigned or
       # foreign image stops the release here, before any plan. Runs right after
-      # the pull-access step so cosign reuses its `docker login`.
+      # the pull-access step so cosign reuses its `docker login`. Through
+      # image_registry.sh, as in ACR mode (AZURE #134): the digest Docker Hub
+      # serves is compared and the SPDX SBOM is required before the signature.
       - name: Verify image signatures and provenance
         if: steps.image_registry.outputs.repository == ''
         run: |
           set -euo pipefail
-          "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
-          "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh web      "$EFFECTIVE_WEB_IMAGE"
-          "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      ""
+          "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      ""
+          "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" ""
 
       # Catalog v2, ACR (AZURE #134). The copy in the vendor registry is
       # checked where the Container Apps will pull it: each manifest's digest

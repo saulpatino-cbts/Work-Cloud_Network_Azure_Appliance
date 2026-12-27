@@ -2939,7 +2939,7 @@ class PortalPublishImagePinningTests(unittest.TestCase):
         self.assertIsNone(spec.get("default"), "cli_image must have no default")
 
     def test_the_workflow_verifies_the_signature_before_it_runs_the_image(self):
-        verify = self.text.find("verify_image_signature.sh cli")
+        verify = self.text.find('"$REGISTRY_SCRIPT" verify cli')
         self.assertNotEqual(verify, -1, "320 must verify the CLI image signature")
         run = self.text.find("docker run")
         self.assertNotEqual(run, -1, "320 must still run the image")
@@ -3239,7 +3239,8 @@ class PortalBundleTrustTests(unittest.TestCase):
             self.index(lambda s: s.get("id") == "bundle_run"),
             self.index(lambda s: s.get("name") == "Download the engagement bundle"),
             self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
-            self.index(lambda s: "verify_image_signature.sh cli" in str(s.get("run", ""))),
+            self.index(lambda s: '"$REGISTRY_SCRIPT" verify cli' in str(s.get("run", ""))),
+            self.index(lambda s: s.get("name") == "End the ACR pull session"),
             self.index(lambda s: s.get("name") == "Extract the verified bundle"),
             self.index(lambda s: s.get("id") == "azure_login"),
             self.index(lambda s: s.get("name") == "Run cna publish"),
@@ -8057,42 +8058,126 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("api_image=", out)
 
-    def test_320_refuses_a_silent_docker_hub_fallback(self):
-        """320 takes the CLI as a docker.io input and has no ACR pull yet."""
+    def test_registry_fallback_is_a_shared_per_run_input(self):
+        """The contract's explicit per-run fallback (AZURE #134, AWS #174): the
+        same input on 210 (dispatch and call), 220 and 320, wired into every
+        registry resolution next to the standing variable."""
+        expected = {"none", "dockerhub"}
+        for file in ("210-deploy.yml", "220-fast-redeploy.yml", "320-publish-portal.yml"):
+            workflow = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))
+            spec = workflow[True]["workflow_dispatch"]["inputs"]["registry_fallback"]
+            with self.subTest(workflow=file):
+                self.assertEqual(spec["type"], "choice")
+                self.assertEqual(set(spec["options"]), expected)
+                self.assertEqual(spec["default"], "none")
+                resolves = [
+                    s for j in workflow["jobs"].values() for s in j.get("steps", [])
+                    if "image_registry.sh resolve-repository" in str(s.get("run", ""))
+                ]
+                self.assertEqual(len(resolves), 1)
+                self.assertEqual(resolves[0]["env"]["REGISTRY_FALLBACK_INPUT"], "${{ inputs.registry_fallback }}")
+                self.assertEqual(resolves[0]["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True]["workflow_call"]["inputs"]["registry_fallback"]["default"], "none")
+
+    def test_docker_hub_mode_checks_digest_and_sbom_too(self):
+        """Docker Hub mode goes through image_registry.sh verify, never straight
+        to the signature verifier, so the SBOM is required in both modes."""
+        for file, job in (("210-deploy.yml", "policy-gates"), ("220-fast-redeploy.yml", "refresh")):
+            with self.subTest(workflow=file):
+                step = workflow_step(file, job, "Verify image signatures and provenance")
+                self.assertNotIn("verify_image_signature.sh", step["run"])
+                self.assertIn("image_registry.sh", step["run"])
+                self.assertRegex(step["run"], r'verify (api|web) +"\$[A-Z_]+_IMAGE" +""')
+
+    def test_320_pulls_the_cli_from_the_resolved_registry(self):
+        """320 runs the CLI from the vendor ACR (AZURE #134), behind a short
+        Azure session that ends before the bundle is extracted (AZURE #167)."""
+        file = "320-publish-portal.yml"
+        names = job_step_names(file, "publish")
+        resolve = workflow_step(file, "publish", "Resolve the image registry (catalog v2)")
+        self.assertEqual(resolve["env"]["VENDOR_ACR_REPOSITORY"], "${{ vars.VENDOR_ACR_REPOSITORY }}")
+        hub = workflow_step(file, "publish", "Log in to Docker Hub")
+        self.assertEqual(hub["if"], "steps.image_registry.outputs.repository == ''")
+        acr_login = workflow_step(file, "publish", "Azure login for the vendor ACR pull")
+        self.assertEqual(acr_login["if"], "steps.image_registry.outputs.repository != ''")
+        end = workflow_step(file, "publish", "End the ACR pull session")
+        self.assertEqual(end["if"], "always() && steps.image_registry.outputs.repository != ''")
+        self.assertIn("az logout", end["run"])
+        self.assertIn("az account show", end["run"])
+        order = [
+            "Resolve the image registry (catalog v2)",
+            "Azure login for the vendor ACR pull",
+            "Validate and verify the CLI image",
+            "Pull CNA image",
+            "End the ACR pull session",
+            "Extract the verified bundle",
+            "Configure Azure credentials (OIDC)",
+            "Run cna publish",
+        ]
+        self.assertEqual([names.index(n) for n in order], sorted(names.index(n) for n in order))
+        for name in ("Pull CNA image", "Extract the verified bundle", "Run cna publish"):
+            with self.subTest(step=name):
+                self.assertEqual(workflow_step(file, "publish", name)["env"]["CLI_IMAGE"], "${{ steps.cli.outputs.image }}")
+
+    def test_320_verifies_and_pulls_the_cli_from_the_resolved_registry(self):
         workspace = self.bin / "ws320"
         (workspace / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
-        calls = self.bin / "verify320.log"
-        verifier = workspace / "scripts" / "ci" / "verify_image_signature.sh"
-        verifier.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls.as_posix()}"\n', encoding="utf-8", newline="\n")
-        verifier.chmod(0o755)
-        step = workflow_step("320-publish-portal.yml", "publish", "Validate and verify the CLI image")
-        self.assertEqual(step["env"]["VENDOR_ACR_REPOSITORY"], "${{ vars.VENDOR_ACR_REPOSITORY }}")
-        self.assertEqual(step["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
-        cli = f"docker.io/{FIXTURE_NAMESPACE}/cna:sha-abcdef1@sha256:" + "1" * 64
-        cases = (
-            ("no acr", {}, 0),
-            ("acr configured, no fallback", {"VENDOR_ACR_REPOSITORY": self.ACR}, 1),
-            ("acr configured, other fallback", {"VENDOR_ACR_REPOSITORY": self.ACR, "IMAGE_REGISTRY_FALLBACK": "acr"}, 1),
-            ("acr configured, explicit fallback", {"VENDOR_ACR_REPOSITORY": self.ACR, "IMAGE_REGISTRY_FALLBACK": "dockerhub"}, 0),
+        calls = self.bin / "registry320.log"
+        registry = workspace / "scripts" / "ci" / "image_registry.sh"
+        registry.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{calls.as_posix()}"\n'
+            'if [ "$1" = effective-ref ]; then\n'
+            '  if [ -n "$3" ]; then echo "$3:${2#*/cna:}"; else echo "$2"; fi\n'
+            "fi\n",
+            encoding="utf-8",
+            newline="\n",
         )
-        for label, extra, expected in cases:
+        registry.chmod(0o755)
+        step = workflow_step("320-publish-portal.yml", "publish", "Validate and verify the CLI image")
+        cli = f"docker.io/{FIXTURE_NAMESPACE}/cna:sha-abcdef1@sha256:" + "1" * 64
+        tail = cli.split("/cna:", 1)[1]
+        cases = (
+            ("docker hub", "", cli),
+            ("acr", self.ACR, f"{self.ACR}:{tail}"),
+        )
+        for label, repository, pulled in cases:
             with self.subTest(case=label):
                 calls.unlink(missing_ok=True)
+                output = self.bin / "out320"
+                output.write_text("", encoding="utf-8")
                 result = self.run_script(
                     step["run"],
                     {
                         "GITHUB_WORKSPACE": workspace.as_posix(),
+                        "GITHUB_OUTPUT": output.as_posix(),
                         "CLI_IMAGE": cli,
+                        "CLI_REPOSITORY": repository,
                         "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
                         "IMAGE_REPOSITORY": "cna",
-                        "VENDOR_ACR_REPOSITORY": "",
-                        "IMAGE_REGISTRY_FALLBACK": "",
-                        **extra,
                     },
                 )
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                self.assertEqual(calls.exists(), expected == 0)
-
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                log = calls.read_text(encoding="utf-8")
+                self.assertIn(f"login {repository}".rstrip(), log)
+                self.assertIn(f"verify cli {cli} {repository}".rstrip(), log)
+                self.assertIn(f"image={pulled}", output.read_text(encoding="utf-8"))
+        with self.subTest(case="floating tag refused before any registry call"):
+            calls.unlink(missing_ok=True)
+            result = self.run_script(
+                step["run"],
+                {
+                    "GITHUB_WORKSPACE": workspace.as_posix(),
+                    "GITHUB_OUTPUT": (self.bin / "out320").as_posix(),
+                    "CLI_IMAGE": f"docker.io/{FIXTURE_NAMESPACE}/cna:latest",
+                    "CLI_REPOSITORY": self.ACR,
+                    "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
+                    "IMAGE_REPOSITORY": "cna",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(calls.exists())
     def test_210_platform_plans_open_the_firewall_to_the_verified_registry(self):
         """The Container Apps pull through the platform root's firewall."""
         steps = (

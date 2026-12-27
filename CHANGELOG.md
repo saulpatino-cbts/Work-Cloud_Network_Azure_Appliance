@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Registry catalog v2 follow-ups** (#134, mirror of AWS #174; closes #134).
+  `320` now runs the CLI from the resolved registry: in ACR mode a short Azure
+  session gets the ACR token, `image_registry.sh` verifies the copy (digest,
+  SPDX SBOM, signature) and the CLI is pulled from ACR, and the session and
+  registry credential end before the bundle is extracted (AZURE #167); it no
+  longer requires `IMAGE_REGISTRY_FALLBACK=dockerhub`. `210`, `220` and `320`
+  take a shared per-run `registry_fallback` input (`none` | `dockerhub`), which
+  wins over the standing variable when it is `dockerhub`. Docker Hub mode now
+  also compares the served digest and requires the SPDX SBOM before the
+  signature check. The prod workload root gains the dev root's
+  `image_registry` tftest, and the dead workload `firewall_application_rule_fqdns`
+  local and its helpers are removed (no plan change). Owner registry setup moved
+  to runbook #171 section I.
 - **Migration floor raised to the CORE #165 keyring reader (CORE #304, mirror of AWS
   PR #229).** `MIGRATION_FLOORS` in the byte-shared `scripts/ci/check_rollback_schema_floor.py`
   gains core `9aab3d5` (core pull request #306) after `cf4d389`. Core #304 makes the core write

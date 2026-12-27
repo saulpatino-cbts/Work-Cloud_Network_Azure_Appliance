@@ -32,6 +32,17 @@ on:
         required: false
         default: ""
         type: string
+      # Registry catalog v2 (AZURE #134): the per-run Docker Hub fallback, the
+      # same input 210 and 320 take. It cannot move a live Container App to
+      # another registry; the step before the swap still refuses that.
+      registry_fallback:
+        description: "Image registry fallback for this run: none = the configured vendor registry (or Docker Hub when none is set); dockerhub = Docker Hub by explicit choice"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - dockerhub
 
 env:
   # Image signing (core TODO.md T-703): the exact Sigstore identity the core's
@@ -115,7 +126,8 @@ jobs:
 
       # Registry catalog v2 (core CORE #355, AZURE #134): the same choice 210
       # makes -- the vendor ACR repository when VENDOR_ACR_REPOSITORY is set,
-      # Docker Hub when it is unset or IMAGE_REGISTRY_FALLBACK is `dockerhub`.
+      # Docker Hub when it is unset, when registry_fallback is `dockerhub` or
+      # when IMAGE_REGISTRY_FALLBACK is `dockerhub`.
       # The inputs stay the canonical docker.io references; in ACR mode the
       # copy is verified after the Azure login below, and the step before the
       # swap refuses to change the registry a live Container App pulls from
@@ -125,6 +137,7 @@ jobs:
         env:
           VENDOR_ACR_REPOSITORY: ${{ vars.VENDOR_ACR_REPOSITORY }}
           IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          REGISTRY_FALLBACK_INPUT: ${{ inputs.registry_fallback }}
         run: |
           set -euo pipefail
           REPOSITORY="$(scripts/ci/image_registry.sh resolve-repository)"
@@ -172,8 +185,9 @@ jobs:
             exit 1
           fi
           echo "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_NAMESPACE" --password-stdin
-          [ -n "$INPUT_API_IMAGE" ] && scripts/ci/verify_image_signature.sh api "$INPUT_API_IMAGE"
-          [ -n "$INPUT_WEB_IMAGE" ] && scripts/ci/verify_image_signature.sh web "$INPUT_WEB_IMAGE"
+          # Digest, SPDX SBOM and signature, as in ACR mode (AZURE #134).
+          [ -n "$INPUT_API_IMAGE" ] && scripts/ci/image_registry.sh verify api "$INPUT_API_IMAGE" ""
+          [ -n "$INPUT_WEB_IMAGE" ] && scripts/ci/image_registry.sh verify web "$INPUT_WEB_IMAGE" ""
           true
 
       # Schema floor (AZURE #127, CORE #166). 220 rolls whatever image it is
