@@ -202,15 +202,24 @@ verify() {
     jq -e '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown") | select((.platform.os // "") == "" or (.platform.architecture // "") == "")] | length == 0' \
       "$index" > /dev/null \
       || fail "${role}: ${reference} lists an image manifest with no platform, so its SBOM payload cannot be matched; refusing."
+    # containerd's normalizeArch (platforms/database.go), which buildx's loader
+    # applies before keying the payload.
     platforms="$(jq -r '
-      def arch: {"aarch64": "arm64", "x86_64": "amd64", "x86-64": "amd64"}[.] // .;
+      def norm($a; $v):
+        if $a == "i386" then ["386", ""]
+        elif $a == "x86_64" or $a == "x86-64" or $a == "amd64" then ["amd64", (if $v == "v1" then "" else $v end)]
+        elif $a == "aarch64" or $a == "arm64" then ["arm64", (if ($v == "8" or $v == "v8" or $v == "8.0" or $v == "v8.0") then "" else $v end)]
+        elif $a == "armhf" then ["arm", "v7"]
+        elif $a == "armel" then ["arm", "v6"]
+        elif $a == "arm" then ["arm", (if $v == "" or $v == "7" then "v7" elif $v == "5" or $v == "6" or $v == "8" then "v" + $v else $v end)]
+        else [$a, $v] end;
       [.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown")
-       | .platform | (.architecture | arch) as $a | (.variant // "") as $v
-       | (if $a == "arm64" and $v == "v8" then ""
-          elif $a == "amd64" and $v == "v1" then ""
-          elif $a == "arm" and $v == "" then "v7"
-          else $v end) as $nv
-       | [.os, $a, $nv] | map(select(. != "")) | join("/")] | .[]' "$index")"
+       | .platform | norm(.architecture; (.variant // "")) as [$na, $nv]
+       | [(.os | ascii_downcase), $na, $nv] | map(select(. != "")) | join("/")] | .[]' "$index")"
+    # buildx keeps one payload per normalised key, so two images sharing a key
+    # would leave one of them unchecked: refuse.
+    [ -z "$(sort <<< "$platforms" | uniq -d)" ] \
+      || fail "${role}: ${reference} lists more than one image manifest for platform $(sort <<< "$platforms" | uniq -d | head -1); its SBOM payloads cannot be told apart."
     while IFS= read -r one; do
       jq -e --arg p "$one" '.[$p] // null | any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
         "$work/sbom.json" > /dev/null 2>&1 \

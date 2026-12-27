@@ -67,6 +67,17 @@ done
 SAMELINK="$(digest_of "$WORK/registry/multi-samelink")"
 ATTONLY="$(digest_of "$WORK/registry/attonly")"
 NOPLATFORM="$(digest_of "$WORK/registry/multi-noplatform")"
+# Two images whose platforms normalise alike (arm64 vs arm64/v8.0), and an
+# index with buildx-normalised keys (arm/7 -> arm/v7, x86_64 -> amd64).
+make_pair() { # <name> <first platform json> <second platform json>
+  printf '{"manifests":[{"digest":"%s","platform":%s},{"digest":"%s","platform":%s},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}},{"digest":"%s","platform":{"os":"unknown","architecture":"unknown"},"annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}}]}' \
+    "$IMG_AMD" "$2" "$IMG_ARM" "$3" "$ATT_SBOM" "$IMG_AMD" "$ATT_SBOM_ARM" "$IMG_ARM" > "$WORK/registry/$1"
+  cp "$WORK/registry/$1" "$WORK/registry/$(digest_of "$WORK/registry/$1")"
+}
+make_pair dupkey '{"os":"linux","architecture":"arm64"}' '{"os":"linux","architecture":"arm64","variant":"v8.0"}'
+make_pair aliases '{"os":"linux","architecture":"x86_64"}' '{"os":"linux","architecture":"arm","variant":"7"}'
+DUPKEY="$(digest_of "$WORK/registry/dupkey")"
+ALIASES="$(digest_of "$WORK/registry/aliases")"
 MULTI="$(digest_of "$WORK/registry/multi")"
 MULTI_ARMNOSBOM="$(digest_of "$WORK/registry/multi-armnosbom")"
 cp "$WORK/registry/multi" "$WORK/registry/$MULTI"
@@ -192,6 +203,11 @@ for mode in "$REPO" ""; do
   MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$NOPLATFORM")" "$mode" > /dev/null || true
   grep -q "with no platform" "$WORK/err" && pass "${label}: the unplatformed image is named as the reason" || bad "${label}: unplatformed image refused for another reason"
 done
+MOCK_SBOM_PAYLOAD='{"linux/arm64":{"SPDX":{"spdxVersion":"SPDX-2.3"}}}' run verify api "$(canonical api "$DUPKEY")" "$REPO" > /dev/null \
+  && bad "two images under one normalised platform accepted" || pass "two images under one normalised platform refused"
+grep -q "more than one image manifest for platform linux/arm64" "$WORK/err" && pass "the shared platform key is named" || bad "duplicate key refused for another reason"
+MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm/v7":{"SPDX":{"spdxVersion":"SPDX-2.3"}}}' run verify api "$(canonical api "$ALIASES")" "$REPO" > /dev/null \
+  && pass "x86_64 and arm/7 matched to buildx's amd64 and arm/v7 keys" || bad "normalised aliases"
 MOCK_SBOM_PAYLOAD=fail run verify api "$API" "$REPO" > /dev/null && bad "unreadable SBOM blob accepted" || pass "unreadable SBOM blob refused"
 MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":3}}}' run verify api "$API" "$REPO" > /dev/null && bad "non-SPDX payload accepted" || pass "non-SPDX payload refused"
 run verify api "$API" "$REPO" > /dev/null && grep -qx "buildx imagetools inspect $REPO:api-sha-abc1234@$GOOD --format {{json .SBOM}}" "$MOCK_LOG" \
