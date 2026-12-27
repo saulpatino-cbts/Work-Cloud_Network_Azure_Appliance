@@ -29,9 +29,10 @@
 # Every `az` or `jq` failure fails the gate at once: nothing here is skipped
 # on an unread answer. Otherwise it probes, then polls every
 # MIGRATION_DRAIN_POLL_SECONDS until MIGRATION_DRAIN_TIMEOUT_SECONDS have
-# passed, never sleeping past that deadline; the first probe always counts (a
-# timeout of 0 probes once), and a clean probe that returns after the
-# deadline does not. What is still not drained then fails the step with
+# passed, never sleeping past that deadline. A probe only counts as clean if
+# it finished by the deadline, so a slow `az` answer cannot carry a pass past
+# it -- not even the first probe's. Only a timeout of 0 is a single probe that
+# counts however long it takes (as in the AWS appliance, AWS #241). What is still not drained then fails the step with
 # ::error:: lines naming it.
 #
 # Usage: check_release_drained.sh <resource-group> [web-app-name]
@@ -257,7 +258,7 @@ wait_for_release_drained() {
     remaining=$((deadline - $(now_us)))
     case "$rc" in
       0)
-        if (( first || remaining >= 0 )); then return 0; fi
+        if (( (first && MIGRATION_DRAIN_TIMEOUT_SECONDS == 0) || remaining >= 0 )); then return 0; fi
         echo "Older releases were confirmed drained only after the ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s deadline." ;;
       2) exit 1 ;;
       *)

@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the revisions that carry traffic, not from the desired template) is
   inactive with no traffic or replicas. It waits up to the
   `MIGRATION_DRAIN_TIMEOUT_SECONDS` repository variable (whole seconds 0–1800,
-  default 600, polled every 15 s; an out-of-range or overflowing value fails);
+  default 600, polled every 15 s; an out-of-range or overflowing value fails;
+  a clean answer that arrives after the deadline does not count, not even the
+  first probe's, unless the timeout is 0 — as in AWS #241);
   every read failure, including an empty or multi-document `az` answer or an
   app or job without a name, stops the run. An extra active `Failed` revision
   with no traffic or replicas is named as safe to deactivate. It does not drain the

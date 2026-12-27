@@ -1155,7 +1155,8 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   its own job, so a still-running execution from an earlier attempt of the same run blocks too.
   It polls every 15 s for up to `MIGRATION_DRAIN_TIMEOUT_SECONDS` (repository variable, whole
   seconds 0–1800, default 600) so a normal rollout or drain is waited for; a clean answer that
-  arrives after that deadline does not count. An extra active revision left `Failed` with no
+  arrives after that deadline does not count, not even the first one's (only a timeout of 0
+  is a single probe that counts however slow, AWS #241). An extra active revision left `Failed` with no
   traffic and no replicas by a failed rollout is named as confirmed non-serving and safe to
   deactivate. On a timeout, settle the web app or stop the
   execution and run a fresh `210` — `220` cannot help, it runs neither the gate nor the
