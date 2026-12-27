@@ -15,8 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Release drain gate before the migrator** (CORE #341, Core PR #356). `210`
   runs the new `scripts/ci/check_release_drained.sh` directly before both
   copies of `Run database migrations` (pre-apply and post-apply). It fails
-  closed unless no older `cna-web` revision still has traffic or replicas and
-  no `job-migrate-*` execution is still running; every read failure, including
+  closed unless every `cna-web` revision not running the serving image (read
+  from the revisions that carry traffic, not from the desired template) is
+  inactive with no traffic or replicas, and no `job-migrate-*` execution is
+  still running; every read failure, including
   an empty or multi-document `az` answer, stops the run. It does not drain the
   live web revision, which before the apply is still the previous release, so
   the #356 rollout needs a human-scheduled cutover (AZURE #191). Offline cases: `scripts/ci/test_check_release_drained.sh`, run by

@@ -2344,8 +2344,9 @@ jobs:
 
       # CORE #341 release boundary (Core PR #356). The migrator image carries
       # the break-glass revocation reconciler, which must not run while an
-      # older release can still act on the database: a superseded cna-web
-      # revision that still has traffic or replicas, or a migrator execution
+      # older release can still act on the database: a cna-web revision not
+      # running the serving image that is still active or has traffic or
+      # replicas, or a migrator execution
       # from an older run that is still going. Placed directly before each
       # copy of the migration so both the pre-apply and the post-apply
       # (greenfield / registry switch) paths are gated; fails closed on any

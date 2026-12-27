@@ -34,12 +34,15 @@ OLD=docker.io/ns/cna:web-sha-aaaaaaa
 revision() { # name active traffic replicas image
   printf '{"name":"%s","properties":{"active":%s,"trafficWeight":%s,"replicas":%s,"template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$@"
 }
+show() { # latest-ready-revision template-image
+  printf '{"name":"%s","properties":{"latestReadyRevisionName":"%s","template":{"containers":[{"name":"cna-web","image":"%s"}]}}}' "$WEB" "$@" > "$TMP/show-$WEB"
+}
 execution() { printf '{"name":"%s","properties":{"status":"%s"}}' "$@"; }
 
 reset() {
   rm -f "$TMP"/*.json "$TMP"/fail-* "$TMP"/apps "$TMP"/show-* "$TMP"/revisions-* "$TMP"/jobs "$TMP"/executions-*
   printf '[{"name":"%s"},{"name":"cna-dev-eus2-ca-api"}]' "$WEB" > "$TMP/apps"
-  printf '[{"name":"cna-web","image":"%s"}]' "$NEW" > "$TMP/show-$WEB"
+  show "$WEB--new" "$NEW"
   printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
   printf '[{"name":"job-migrate-100"},{"name":"job-aiprobe-100"}]' > "$TMP/jobs"
   printf '[%s]' "$(execution job-migrate-100-x Succeeded)" > "$TMP/executions-job-migrate-100"
@@ -81,6 +84,7 @@ fail "$WEB--old" "$RG" "$WEB"
 CASE="older revision still has traffic"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 50 1 "$NEW")" "$(revision "$WEB--old" true 50 0 "$OLD")" > "$TMP/revisions-$WEB"
 fail "$WEB--old" "$RG" "$WEB"
+grep -qF "no single live cna-web image" "$TMP/output"
 
 CASE="inactive revision of the live image still has replicas"; reset
 printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--prev" false 0 1 "$NEW")" > "$TMP/revisions-$WEB"
@@ -105,9 +109,33 @@ for status in Running Processing Unknown ""; do
   fail "job-migrate-90-b" "$RG" "$WEB"
 done
 
-CASE="ambiguous live web image"; reset
-printf '[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]' "$NEW" "$OLD" > "$TMP/show-$WEB"
-fail "exactly one cna-web" "$RG" "$WEB"
+CASE="older revision is active with no traffic and no replicas (a label could reach it)"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--old" true 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+fail "$WEB--old" "$RG" "$WEB"
+
+CASE="failed rollout: live image is the serving one, not the template's"; reset
+show "$WEB--old" "$NEW"
+printf '[%s,%s]' "$(revision "$WEB--old" true 100 1 "$OLD")" "$(revision "$WEB--new" true 0 0 "$NEW")" > "$TMP/revisions-$WEB"
+fail "$WEB--new" "$RG" "$WEB"
+grep -qF "live (serving) image $OLD" "$TMP/output"
+if grep -q "revision $WEB--old " "$TMP/output"; then
+  echo "The serving revision must never be named for deactivation: $CASE" >&2; exit 1
+fi
+
+CASE="failed rollout with the failed revision deactivated"; reset
+show "$WEB--old" "$NEW"
+printf '[%s,%s]' "$(revision "$WEB--old" true 100 1 "$OLD")" "$(revision "$WEB--new" false 0 0 "$NEW")" > "$TMP/revisions-$WEB"
+pass "$RG" "$WEB"
+
+CASE="no traffic anywhere: live image is the latest ready revision's"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 0 0 "$NEW")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+pass "$RG" "$WEB"
+show "" "$NEW"
+fail "no single live cna-web image" "$RG" "$WEB"
+
+CASE="serving revision with two cna-web containers"; reset
+printf '[{"name":"%s","properties":{"active":true,"trafficWeight":100,"replicas":1,"template":{"containers":[{"name":"cna-web","image":"%s"},{"name":"cna-web","image":"%s"}]}}}]' "$WEB--new" "$NEW" "$OLD" > "$TMP/revisions-$WEB"
+fail "no single live cna-web image" "$RG" "$WEB"
 
 for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
   CASE="az read failure: $key"; reset; : > "$TMP/fail-$key"
@@ -119,11 +147,13 @@ for key in apps "revisions-$WEB" jobs executions-job-migrate-100; do
   CASE="non-array answer: $key"; reset; printf '{"error":"x"}' > "$TMP/$key"
   fail "not the JSON array" "$RG" "$WEB"
 done
+CASE="non-object answer: show-$WEB"; reset; printf '[]' > "$TMP/show-$WEB"
+fail "not the JSON object" "$RG" "$WEB"
 
 for key in apps "show-$WEB" "revisions-$WEB" jobs executions-job-migrate-100; do
   for answer in "" "   " "[] []"; do
     CASE="blank or multi-document answer '$answer': $key"; reset; printf '%s\n' "$answer" > "$TMP/$key"
-    fail "not the JSON array" "$RG" "$WEB"
+    fail "not the JSON" "$RG" "$WEB"
   done
 done
 

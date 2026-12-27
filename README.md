@@ -1141,10 +1141,14 @@ remains on hold pending the owner's decision and an authorized dev rehearsal.
   carries the reconciler that keeps a revoked local-admin login revoked, and it must not run
   while an older release can still act on the database. Directly before each copy of
   `Run database migrations`, `210` runs `scripts/ci/check_release_drained.sh` against the
-  workload resource group and **fails closed** unless (a) in every `*-ca-web` Container App only
-  an active revision running the app's live `cna-web` image has traffic or replicas — a
-  superseded revision still draining, or one whose traffic or replica count is not reported,
-  blocks — and (b) no execution of any `job-migrate-*` job is in a state other than `Succeeded`,
+  workload resource group and **fails closed** unless (a) in every `*-ca-web` Container App
+  every revision that is not running the live `cna-web` image is explicitly inactive with zero
+  traffic and zero replicas (an active one could still be reached through a revision label),
+  and no inactive revision has traffic or replicas. The live image is the single image of
+  the revisions that carry traffic, or of the latest ready revision when none does; it is
+  never read from the desired template, so after a failed rollout the gate never names the
+  serving revision for deactivation, only the failed one. More than one serving image, or a
+  traffic or replica count that is not reported, blocks — and (b) no execution of any `job-migrate-*` job is in a state other than `Succeeded`,
   `Failed` or `Stopped`. The gate runs before this run creates its own job, so a still-running
   execution from an earlier attempt of the same run blocks too. It polls (30 × 10 s by default)
   so a normal drain is waited for; any `az` or JSON read failure stops the run with `::error::`
