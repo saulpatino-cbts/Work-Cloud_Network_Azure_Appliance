@@ -945,8 +945,9 @@ app template (`az containerapp show`) and every **active** revision (`az contain
 --all`), since a failed apply can leave the state and the catalog saying `saas` while BYO-capable
 replicas still serve. Any of them with `CNA_AI_MODE=byo-api` counts as leaving `byo-api`, and the
 refusal names the app or revision; inactive revisions are ignored. Apps that do not exist
-(`ResourceNotFound` or `ResourceGroupNotFound`, a greenfield) pass, and any other `az` failure or
-unparseable answer fails closed. An old `byo-api` revision that stays active after a confirmed exit
+(`ResourceNotFound` or `ResourceGroupNotFound`, a greenfield) pass, and any other `az` failure,
+unparseable answer, app that one read finds and the other does not, or `CNA_AI_MODE` read from a
+secret fails closed. An old `byo-api` revision that stays active after a confirmed exit
 keeps refusing later `saas` releases until it is deactivated, which is why step 5 below checks for
 a single active revision. The `apply` job runs the same check
 again after its own approval, before the pre-apply database migration and the workload apply. To revoke a confirmation during

@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CNA_AI_MODE=byo-api` counts as leaving `byo-api` and is refused unless
   `CNA_BYO_EXIT_CONFIRMED` is `true`, naming the app or revision; inactive
   revisions are ignored. `ResourceNotFound`/`ResourceGroupNotFound` is a
-  greenfield and passes; any other `az` failure, a missing read or unparseable
-  output fails closed, and no environment value other than the mode is ever
+  greenfield and passes only when both reads agree; any other `az` failure, a
+  missing read, unparseable output, an app one read finds and the other does
+  not, or a `CNA_AI_MODE` backed by a secret fails closed, and no environment value other than the mode is ever
   printed. `apply_platform` now installs the containerapp CLI extension (the
   `apply` job's step, shared by anchor) before the guard.
 - **`210` refuses leaving `byo-api` until the BYO credentials are confirmed
