@@ -1382,7 +1382,8 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
 - **Verification, per role, on the ACR copy** (`scripts/ci/image_registry.sh`; the same
   checks run on the Docker Hub image in Docker Hub mode):
   the manifest bytes ACR returns must hash to the pinned digest (compared, never
-  assumed); the image index must carry the BuildKit SPDX SBOM; and
+  assumed); every runnable platform in the image index must carry its own BuildKit SPDX SBOM,
+  and the payload must decode to an SPDX document for each of them; and
   `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
   `REQUIRE_SIGNED_IMAGE_ROLE` is `true` — the role annotation against the ACR
   reference itself, because the signatures are stored as registry-scoped OCI
@@ -1433,8 +1434,9 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
   `IMAGE_REGISTRY_FALLBACK` variable. Neither is ever automatic.
 - **Docker Hub mode is checked the same way.** The digest Docker Hub serves is compared
   and the SPDX SBOM is required before the signature, for the role images and the CLI.
-  Core has attached the SBOM since before every schema floor, so no rollback-reachable
-  image lacks one.
+  Core has attached the SBOM since 3c4ad7c (2026-07-23), before every schema floor, so no
+  rollback-reachable image lacks one. Unlike AWS (#174), Azure therefore requires the SBOM for
+  catalog-v1 rollback targets too, rather than exempting them.
 
 **Owner actions before setting `VENDOR_ACR_REPOSITORY`** (none of them is made
 by this repository unless noted):

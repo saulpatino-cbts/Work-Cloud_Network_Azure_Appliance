@@ -151,7 +151,9 @@ fetch_verified() {
 # registry serves is compared, the SPDX SBOM is required and the signature is
 # verified, on the reference that will be pulled -- the ACR copy, or the
 # canonical Docker Hub image. Core has attached the SBOM (`--sbom true`) since
-# before every schema floor, so no rollback-reachable image lacks one.
+# 3c4ad7c (2026-07-23), before every schema floor (cf4d389, 9aab3d5, 44003d0),
+# so every image that passes the floor carries one: unlike AWS (#174), Azure
+# needs no catalog-v1 exemption, and none is taken.
 verify() {
   local role="$1" canonical="$2" repository="$3" reference source digest index attestation where
   reference="$(effective_ref "$canonical" "$repository")"
@@ -165,25 +167,45 @@ verify() {
   echo "${role}: comparing the ${where}'s digest with ${digest}"
   fetch_verified "$reference" "$digest" "$work/index.json"
   index="$work/index.json"
+  # Every runnable platform in the index needs its own SPDX SBOM (AWS #174
+  # parity): BuildKit links each attestation manifest to its image through
+  # `vnd.docker.reference.digest`, so one platform's SBOM cannot stand in for
+  # another's. Core builds one platform today; this holds if that changes.
+  local platforms runnable spdx_of="" one target
+  runnable="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown") | .digest] | .[]' "$index")"
+  [ -n "$runnable" ] || fail "${role}: ${reference} lists no runnable image manifest."
   attestation="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest] | .[]' "$index")"
   [ -n "$attestation" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; one is required."
-  local found_sbom="" one
   while IFS= read -r one; do
     [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
     fetch_verified "${source}@${one}" "$one" "$work/attestation.json"
     if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
-      found_sbom=1
+      target="$(jq -r --arg d "$one" '.manifests[]? | select(.digest == $d) | .annotations["vnd.docker.reference.digest"] // empty' "$index")"
+      spdx_of="${spdx_of}${target}"$'\n'
     fi
   done <<< "$attestation"
-  [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); one is required."
+  while IFS= read -r one; do
+    grep -qxF -- "$one" <<< "$spdx_of" \
+      || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}) for its image manifest ${one}; one is required for every platform."
+  done <<< "$runnable"
   # The annotation alone proves nothing about the payload: buildx fetches the
   # SBOM blob itself (its content store refuses bytes that do not hash to the
-  # descriptor's digest) and the decoded statement must be an SPDX document.
+  # descriptor's digest) and the decoded statement must be an SPDX document,
+  # one per platform when the index has several (buildx keys them by platform).
   "$DOCKER_BIN" buildx imagetools inspect "$reference" --format '{{json .SBOM}}' > "$work/sbom.json" \
     || fail "${role}: could not read the SBOM payload of ${reference}."
-  jq -e 'any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
-    "$work/sbom.json" > /dev/null 2>&1 \
-    || fail "${role}: ${reference}'s SBOM attestation does not carry a readable SPDX document."
+  platforms="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | select((.platform.os // "") != "unknown") | .platform | select(. != null) | [.os, .architecture, .variant] | map(select(. != null and . != "")) | join("/")] | .[]' "$index")"
+  if [ "$(grep -c . <<< "$runnable")" -gt 1 ]; then
+    while IFS= read -r one; do
+      jq -e --arg p "$one" '.[$p] // null | any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
+        "$work/sbom.json" > /dev/null 2>&1 \
+        || fail "${role}: ${reference}'s SBOM payload has no readable SPDX document for platform ${one:-unknown}."
+    done <<< "${platforms:-?}"
+  else
+    jq -e 'any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
+      "$work/sbom.json" > /dev/null 2>&1 \
+      || fail "${role}: ${reference}'s SBOM attestation does not carry a readable SPDX document."
+  fi
   "$VERIFY_SIGNATURE_BIN" "$role" "$reference"
 }
 
