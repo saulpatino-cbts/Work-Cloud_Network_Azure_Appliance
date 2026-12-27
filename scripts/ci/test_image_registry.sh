@@ -183,12 +183,14 @@ MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3"}},"linux/arm
 MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$MULTI_ARMNOSBOM")" "" > /dev/null && bad "Docker Hub: a platform without an SBOM accepted" || pass "Docker Hub: a platform without an SBOM refused"
 for mode in "$REPO" ""; do
   label="${mode:+ACR}"; label="${label:-Docker Hub}"
-  for case in "$SAMELINK:two SBOMs linked to one image" "$ATTONLY:an attestation-only index" "$NOPLATFORM:a runnable image with no platform"; do
-    fixture="${case%%:*}" what="${case#*:}"
+  for case in "$SAMELINK|two SBOMs linked to one image" "$ATTONLY|an attestation-only index" "$NOPLATFORM|a runnable image with no platform"; do
+    fixture="${case%%|*}" what="${case#*|}"
     MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$fixture")" "$mode" > /dev/null \
       && bad "${label}: ${what} accepted" || pass "${label}: ${what} refused"
     grep -q '^verify ' "$MOCK_LOG" && bad "${label}: signature checked for ${what}" || pass "${label}: nothing verified for ${what}"
   done
+  MOCK_SBOM_PAYLOAD="$TWO_SPDX" run verify api "$(canonical api "$NOPLATFORM")" "$mode" > /dev/null || true
+  grep -q "with no platform" "$WORK/err" && pass "${label}: the unplatformed image is named as the reason" || bad "${label}: unplatformed image refused for another reason"
 done
 MOCK_SBOM_PAYLOAD=fail run verify api "$API" "$REPO" > /dev/null && bad "unreadable SBOM blob accepted" || pass "unreadable SBOM blob refused"
 MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":3}}}' run verify api "$API" "$REPO" > /dev/null && bad "non-SPDX payload accepted" || pass "non-SPDX payload refused"
