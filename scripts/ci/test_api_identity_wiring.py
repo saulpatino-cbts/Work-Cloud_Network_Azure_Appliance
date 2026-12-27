@@ -24,6 +24,7 @@ from test_container_apps_private_origin import (  # noqa: E402
     workload_roots,
 )
 from test_credential_keyring_wiring import (  # noqa: E402
+    ROOT,
     RUNTIME,
     compute_code,
     module_block,
@@ -84,6 +85,35 @@ class ApiIdentityTests(unittest.TestCase):
             body = block_body(root_code(RUNTIME), r'^\s*output\s+"%s"\s*\{' % output)
             self.assertIsNotNone(body, output)
             self.assertIn("depends_on = [time_sleep.api_identity_rbac_propagation]", squash(body))
+
+    def test_the_wait_restarts_when_any_grant_is_replaced(self):
+        body = block_body(
+            root_code(RUNTIME), r'^\s*resource\s+"time_sleep"\s+"api_identity_rbac_propagation"\s*\{'
+        )
+        self.assertIsNotNone(body)
+        text = squash(body)
+        self.assertIn("principal_id = azurerm_user_assigned_identity.api.principal_id", text)
+        for grant in (
+            "azurerm_role_assignment.api_key_vault_secrets_user :",
+            "azurerm_role_assignment.api_storage_blob_data_contributor.id",
+            "azurerm_role_assignment.api_foundry_user[*].id",
+            "azurerm_role_assignment.api_acr_pull[*].id",
+        ):
+            self.assertIn(grant, text, "the sleep must be triggered by %s" % grant)
+
+    def test_the_foundry_probe_runs_as_the_api_identity(self):
+        deploy = (ROOT / ".github" / "workflows" / "210-deploy.yml").read_text(encoding="utf-8")
+        step = deploy[deploy.index("- name: Verify the AI Foundry path from inside the environment"):]
+        step = step[: step.index("\n      - name: ")]
+        self.assertIn("IDENTITY_ID=$(terraform output -raw api_identity_id)", step)
+        self.assertIn("CLIENT_ID=$(terraform output -raw api_identity_client_id)", step)
+        self.assertNotIn("managed_identity_id", step)
+        self.assertNotIn("managed_identity_client_id", step)
+        for root in workload_roots():
+            with self.subTest(root=str(root)):
+                text = squash(root_code(root))
+                self.assertIn('output "api_identity_id" {', text)
+                self.assertIn("value = module.runtime.api_identity_client_id", text)
 
     def test_compute_api_uses_only_its_own_identity(self):
         api = squash(

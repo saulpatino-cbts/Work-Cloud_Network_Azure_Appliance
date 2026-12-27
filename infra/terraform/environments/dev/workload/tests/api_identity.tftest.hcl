@@ -164,6 +164,10 @@ run "api_runs_as_its_own_identity" {
     condition     = module.compute.api_azure_client_id == var.fixture_api_client_id
     error_message = "cna-api's AZURE_CLIENT_ID must pin DefaultAzureCredential to its own identity."
   }
+  assert {
+    condition     = output.api_identity_id == var.fixture_api_identity_id && output.api_identity_client_id == var.fixture_api_client_id
+    error_message = "The root must export cna-api's own identity, which 210's Foundry probe runs as."
+  }
 }
 
 run "web_keeps_the_shared_identity" {

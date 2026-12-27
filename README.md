@@ -1252,6 +1252,24 @@ for a 60-second RBAC propagation sleep, so the api revision that first uses the 
 after its grants exist. The condition the owner set for enabling `CNA_ENABLE_BYO_API` (#188) is
 therefore met; enabling it is still the owner's decision.
 
+**First rollout of #199: a maintenance window.** The apply that introduces the api identity
+detaches the shared identity from the api Container App as a whole, while the old api revision is
+still serving with the shared identity's `AZURE_CLIENT_ID`. Until the new revision is ready and
+takes traffic, the old revision's managed-identity token requests (Foundry inference, blob
+storage) can fail. Run that first `210` in an announced maintenance window, with no AI work
+expected, and confirm the new api revision is healthy before closing it (runbook #171, section
+J). The shared identity is deliberately not kept on the api during the swap, since that would undo
+the isolation. Later deployments do not change the api's identity and need no window.
+
+**First rollout of #199 with a vendor ACR but no `IMAGE_REGISTRY_SCOPE_ID`.** The api identity is
+created by the same apply that switches the api to pull as it, so the owner cannot grant it
+AcrPull beforehand. Use this order instead: (1) run `210` with `registry_fallback: dockerhub`, which
+creates the api identity and pulls from Docker Hub; (2) grant the new `<name_prefix>-id-api`
+AcrPull on the vendor registry; (3) wait for RBAC propagation (several minutes, and confirm with
+`az role assignment list --assignee <api identity principalId> --all`); (4) run `210` again from
+ACR. With `IMAGE_REGISTRY_SCOPE_ID` set, Terraform grants it in the same apply and no fallback is
+needed.
+
 An environment still running an api revision from before the #192 release, which referenced the
 cloud keyring from environment variables, must deploy a release from before #199 first: dropping
 the secrets in the same apply that drops their last reference breaks the old revision while it
@@ -1383,7 +1401,11 @@ arguments.
 - api still references, and so is granted, `nextauth-secret`, `entra-client-secret` and
   `local-admin-password`, which it may not use; dropping them is a follow-up.
 - With `VENDOR_ACR_REPOSITORY` set and `IMAGE_REGISTRY_SCOPE_ID` unset, the owner must grant
-  AcrPull to the api identity as well as the shared one before the apply, or api cannot pull.
+  AcrPull to the api identity as well as the shared one, or api cannot pull. On the first #199
+  rollout that grant can only follow a Docker Hub fallback release (see "First rollout of #199
+  with a vendor ACR" above).
+- The first #199 apply can fail api managed-identity token requests until the new api revision
+  serves; run it in a maintenance window (see "First rollout of #199: a maintenance window").
 - The BYO plan-check rules cover promotion staging and the env-before-secret order. They do not
   prove that `--byo --apply` and `--verify` ran before step 4; that is the owner's evidence.
 - `220-fast-redeploy` bypasses the `--check-keyrings` step, like the rest of `210`'s gates.
@@ -1737,7 +1759,10 @@ by this repository unless noted):
    ideally conditioned to AcrPull, or the apply fails with
    `AuthorizationFailed`. A registry in another Microsoft Entra tenant cannot be
    pulled by a managed identity at all; agree a same-tenant mirror with the
-   vendor. A registry in ABAC repository-permissions mode does not honour
+   vendor. The api identity does not exist before the first #199 apply; on an
+   environment already pulling from ACR without `IMAGE_REGISTRY_SCOPE_ID`, follow
+   "First rollout of #199 with a vendor ACR" (a Docker Hub fallback release,
+   then the grant, then ACR again). A registry in ABAC repository-permissions mode does not honour
    AcrPull; it needs Container Registry Repository Reader instead, which this
    repository does not assign.
 2. **`AcrPull` for the deploy identity** (`AZURE_CLIENT_ID`) on the same scope:

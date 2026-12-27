@@ -97,9 +97,10 @@ resource "azurerm_role_assignment" "api_acr_pull" {
 
 # Azure RBAC is eventually consistent: a Container App revision that resolves
 # its Key Vault references or pulls its image before the new assignments
-# propagate fails to start. Same pattern as modules/identity. The triggers
-# replace the sleep, and so wait again, whenever the set of grants changes on
-# an environment where it already exists (a new BYO secret, an ACR scope).
+# propagate fails to start. Same pattern as modules/identity. The triggers are
+# the principal and every assignment ID, so the sleep is replaced, and waits
+# again, whenever any grant is created or replaced: a new secret, an ACR scope,
+# a recreated identity or a new Foundry account.
 resource "time_sleep" "api_identity_rbac_propagation" {
   depends_on = [
     azurerm_role_assignment.api_key_vault_secrets_user,
@@ -109,9 +110,13 @@ resource "time_sleep" "api_identity_rbac_propagation" {
   ]
 
   triggers = {
-    key_vault_secrets = join(",", sort(tolist(var.api_key_vault_secret_refs)))
-    foundry           = tostring(var.foundry_grant_enabled)
-    acr_pull_scope    = var.image_registry_scope_id
+    principal_id = azurerm_user_assigned_identity.api.principal_id
+    role_assignments = join(",", sort(concat(
+      [for assignment in azurerm_role_assignment.api_key_vault_secrets_user : assignment.id],
+      [azurerm_role_assignment.api_storage_blob_data_contributor.id],
+      azurerm_role_assignment.api_foundry_user[*].id,
+      azurerm_role_assignment.api_acr_pull[*].id,
+    )))
   }
 
   create_duration = "60s"

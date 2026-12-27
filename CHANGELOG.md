@@ -32,7 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keyring"). Tested offline by `tests/api_identity.tftest.hcl` and new
   `image_registry` runs in both workload roots, and by
   `scripts/ci/test_api_identity_wiring.py`; live RBAC propagation is not
-  tested.
+  tested. `210`'s Foundry inference probe now runs as the api identity (new
+  workload outputs `api_identity_id`/`api_identity_client_id`), so its verdict
+  proves the grant the api actually uses. The propagation sleep is triggered by
+  the identity's principal and every assignment ID, so a recreated grant waits
+  again. The README and runbook #171 J require a maintenance window for the
+  first rollout and give a Docker Hub fallback sequence for a vendor ACR
+  without `IMAGE_REGISTRY_SCOPE_ID`.
 - **The `210` BYO exit guard also reads the live Container Apps (#201,
   mirroring
   [AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)).**
