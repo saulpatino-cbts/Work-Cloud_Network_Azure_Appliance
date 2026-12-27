@@ -70,6 +70,18 @@ jobs:
       ENVIRONMENT: ${{ inputs.environment }}
 
     steps:
+      # The bundle is the engagement's client deliverables, and an Actions
+      # artifact is readable by anyone in a public repository; refuse first,
+      # as 320 does for its link (mirror of AWS #226).
+      - name: Require a private repository
+        env:
+          REPOSITORY_IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$REPOSITORY_IS_PRIVATE" != "true" ]; then
+            echo "::error::310 uploads engagement deliverables as a run artifact, so it runs only in a private repository."
+            exit 1
+          fi
+
       - name: Validate producer inputs
         id: inputs
         env:
@@ -165,17 +177,21 @@ jobs:
             exit 1
           fi
           # Reproducible created_at (core #353): the commit this run built from.
+          # The source is mounted where `cna report generate` wrote it from:
+          # the CLI's working directory is /app and the records name their
+          # files as written, engagements/<engagement_id>/..., so any other
+          # mount point leaves every recorded path unresolvable (AWS #226).
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           docker pull "$CLI_IMAGE" > /dev/null
           create_status=0
           docker run --rm --log-driver=none --network=none \
               --user="$(id -u):$(id -g)" \
               -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
-              -v "$source_dir:/source:ro" \
+              -v "$source_dir:/app/engagements:ro" \
               -v "$output_dir:/out:rw" \
               "$CLI_IMAGE" \
               bundle create --engagement-id "$ENGAGEMENT_ID" --environment "$ENVIRONMENT" \
-              --data-dir /source --output-dir /out > "$RUNNER_TEMP/cna-bundle-create.json" || create_status=$?
+              --data-dir /app/engagements --output-dir /out > "$RUNNER_TEMP/cna-bundle-create.json" || create_status=$?
           if [ "$create_status" != 0 ]; then
             echo "::error::cna bundle create refused the engagement (exit ${create_status}); no bundle was produced."
             exit "$create_status"
