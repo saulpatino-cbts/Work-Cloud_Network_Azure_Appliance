@@ -54,23 +54,22 @@ locals {
   )
   # Container App secrets are attached per app, not just mapped to env vars:
   # cna-api never gets a cloud keyring env var (Core #346 removed its cloud-key
-  # fallback). In saas the current key's reference stays on api, unused,
-  # exactly as before #140, so a saas plan is unchanged. In byo-api the
-  # references are removed in a second, separate apply: the first removes the
-  # env vars while api keeps the secrets, because a Container App update that
-  # deletes a secret still referenced by the running revision's template fails
-  # (README BYO keyring runbook). api_cloud_keyring_secrets_retired, set only
-  # after that first apply has rolled out, is the second.
-  api_excluded_kv_secret_names = local.ai_saas ? (local.credential_keys_previous_configured ? ["credential-encryption-keys-previous"] : []) : (var.api_cloud_keyring_secrets_retired ? keys(local.credential_keyring_kv_secrets) : [])
+  # fallback), and since AZURE #199 it never gets a cloud keyring Key Vault
+  # reference either, in any mode: it runs as its own identity, which is
+  # granted only the secrets it references, so it cannot read these. The
+  # running api revision references neither secret from any env var (saas never
+  # did; byo-api stopped with the #192 release), so dropping them deletes
+  # nothing a template still uses. api_cloud_keyring_secrets_retired, the
+  # second step of the #192 byo-api runbook, no longer changes anything.
+  api_excluded_kv_secret_names = keys(local.credential_keyring_kv_secrets)
 
   # ── Independent BYO provider keyring (CORE #346, AZURE #188) ────────────────
   # byo-api only; every map is empty in saas, so a saas plan is unchanged.
   # cna-web and cna-api both get it. cna-api gets ONLY this ring: since Core
-  # #346 it has no cloud-key fallback, so in byo-api it carries no cloud keyring
-  # env var and, once api_cloud_keyring_secrets_retired, no cloud Key Vault
-  # reference (api_excluded_kv_secret_names above). Its user-assigned identity is shared with cna-web and holds Key Vault
-  # Secrets User on the whole vault, so this removes the references, not the
-  # identity's ability to read the cloud secrets (README, residual risk).
+  # #346 it has no cloud-key fallback, so it carries no cloud keyring env var
+  # and no cloud Key Vault reference (api_excluded_kv_secret_names above). Its
+  # user-assigned identity is its own (AZURE #199) and holds Key Vault Secrets
+  # User only on the secrets it references, so it cannot read the cloud ring.
   byo_keys_previous_configured = !local.ai_saas && nonsensitive(var.byo_key_encryption_keys_previous != "")
   byo_keyring_secret_env_vars = local.ai_saas ? {} : merge(
     { CNA_BYO_KEY_ENCRYPTION_KEY = "byo-key-encryption-key" },
@@ -88,6 +87,27 @@ locals {
     { "byo-key-encryption-key" = module.runtime.byo_key_encryption_key_secret_id },
     local.byo_keys_previous_configured ? { "byo-key-encryption-keys-previous" = module.runtime.byo_key_encryption_keys_previous_secret_id } : {},
   )
+
+  # ── Key Vault secret references (every Container App) ───────────────────────
+  # The keyrings above are pinned to versions; everything else is a versionless
+  # URI, which Azure refreshes within 30 minutes of a new secret version.
+  # cna-web and the re-encryption jobs attach all of them; cna-api attaches all
+  # but api_excluded_kv_secret_names.
+  container_app_kv_secrets = merge(
+    {
+      "database-url"        = "${module.identity.key_vault_uri}secrets/cna-database-url"
+      "nextauth-secret"     = "${module.identity.key_vault_uri}secrets/cna-nextauth-secret"
+      "entra-client-secret" = "${module.identity.key_vault_uri}secrets/cna-entra-client-secret"
+      "api-token"           = "${module.identity.key_vault_uri}secrets/cna-api-token"
+    },
+    local.credential_keyring_kv_secrets,
+    local.byo_keyring_kv_secrets,
+    nonsensitive(var.local_admin_password != null) ? { "local-admin-password" = "${module.identity.key_vault_uri}secrets/cna-local-admin-password" } : {}
+  )
+  # Exactly the references cna-api attaches. module.runtime grants its
+  # identity Key Vault Secrets User on each of these secrets and on nothing
+  # else in the vault (AZURE #199).
+  api_kv_secret_names = setsubtract(keys(local.container_app_kv_secrets), local.api_excluded_kv_secret_names)
 
   # ── AI mode ─────────────────────────────────────────────────────────────────
   ai_saas               = var.ai_mode == "saas"

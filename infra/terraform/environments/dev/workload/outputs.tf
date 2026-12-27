@@ -27,6 +27,16 @@ output "managed_identity_id" {
   value       = module.identity.managed_identity_id
 }
 
+output "api_identity_id" {
+  description = "Resource ID of cna-api's dedicated user-assigned identity (AZURE #199). 210's Foundry probe runs as it, so the inference verdict tests the identity the api actually uses."
+  value       = module.runtime.api_identity_id
+}
+
+output "api_identity_client_id" {
+  description = "Client ID of cna-api's dedicated user-assigned identity (AZURE #199)."
+  value       = module.runtime.api_identity_client_id
+}
+
 output "container_app_environment_id" {
   value = module.compute.container_app_environment_id
 }

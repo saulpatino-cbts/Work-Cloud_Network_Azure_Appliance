@@ -3373,8 +3373,10 @@ jobs:
           PE_PREFIX="${PRIVATE_ENDPOINT_SUBNET_PREFIX}"
           WEB_APP="${WEB_CONTAINER_APP_NAME}"
           API_APP="${WEB_APP/-ca-web/-ca-api}"
-          IDENTITY_ID=$(terraform output -raw managed_identity_id)
-          CLIENT_ID=$(terraform output -raw managed_identity_client_id)
+          # AZURE #199: cna-api runs as its own identity, so the probe does too;
+          # the shared identity's Foundry grant would not prove the api's.
+          IDENTITY_ID=$(terraform output -raw api_identity_id)
+          CLIENT_ID=$(terraform output -raw api_identity_client_id)
           DNS="failed"
           INFER="failed"
           record() {

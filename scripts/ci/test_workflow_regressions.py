@@ -8455,12 +8455,15 @@ class RegistryCatalogV2Tests(_ApprovedPlanShellTestCase):
         compute = Path(__file__).resolve().parents[2] / "infra" / "terraform" / "modules" / "compute"
         main = (compute / "main.tf").read_text(encoding="utf-8")
         self.assertEqual(main.count("server               = local.registry_server"), 3)
-        self.assertEqual(main.count("identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity"), 3)
+        # web and the job pull as the shared identity; cna-api pulls as its own (AZURE #199).
+        self.assertEqual(main.count("identity             = local.pull_with_registry_credentials ? null : local.registry_pull_identity"), 2)
+        self.assertEqual(main.count("identity             = local.pull_with_registry_credentials ? null : local.api_registry_pull_identity"), 1)
         self.assertNotIn("image  = var.api_image", main)
         self.assertNotIn("= var.web_image", main)
         locals_tf = (compute / "locals.tf").read_text(encoding="utf-8")
         self.assertRegex(locals_tf, r'pull_with_registry_credentials\s*=\s*var\.image_repository == "" && local\.use_registry_credentials')
         self.assertRegex(locals_tf, r'registry_pull_identity\s*=\s*var\.image_repository == "" \? "system" : var\.key_vault_reference_identity_id')
+        self.assertRegex(locals_tf, r'api_registry_pull_identity\s*=\s*var\.image_repository == "" \? "system" : local\.api_uai_id')
 
 
 BYO_EXIT_GUARD_SCRIPT = "scripts/ci/refuse_byo_api_exit.py"

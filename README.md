@@ -315,9 +315,12 @@ a new producer or registry needs a separately reviewed signing/provenance contra
    `scripts/ci/test_least_privilege_rbac.py` fails the build if the condition and the Terraform
    drift apart — network-watcher operations as required by the platform root, backend
    blob data access/locking, and Key Vault data access for Terraform-managed secrets. Runtime
-   managed identities are distinct from CI identities. The shared runtime identity now receives
-   Key Vault Secrets User only, not Secrets Officer; Terraform retains Secrets Officer on the
-   deploy principal. Review/revoke any independently assigned runtime write grants during client
+   managed identities are distinct from CI identities. The shared runtime identity (web and the
+   re-encryption jobs) now receives Key Vault Secrets User only, not Secrets Officer; Terraform
+   retains Secrets Officer on the deploy principal. Since #199 api runs as its own user-assigned
+   identity (`<name_prefix>-id-api`), which holds Key Vault Secrets User only through one
+   assignment per secret api references, never on the vault and never on the two cloud keyring
+   secrets (see "BYO provider keyring"). Review/revoke any independently assigned runtime write grants during client
    rollout: removing a Terraform assignment is not evidence that all effective permissions are
    read-only. Backend creation and deletion, provider
    registration and soft-deleted AI purge need separate explicit grants at the appropriate scope.
@@ -1033,8 +1036,8 @@ BYO AI keys; since then those have their own keyring, see "BYO provider keyring"
 Since CORE #165 the app also reads `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`: retired keys it
 decrypts with but never encrypts with. Here both travel GitHub Secret → `TF_VAR_*` → Key Vault →
 Container Apps secret, to web only. Before #188 api received them too in `byo-api`; since CORE
-#346 api has no cloud-key fallback and carries neither variable (its Container Apps secret entries
-go in a later apply, see `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED`), so the `+<API revision name>`
+#346 api has no cloud-key fallback and carries neither variable, and since #199 no Container Apps
+secret entry for either, in any mode, so the `+<API revision name>`
 suffix below applies only while an API revision from before #188 is still deployed. The previous-keys Key Vault secret
 exists only while `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` is non-empty, so the app sees the
 variable unset otherwise. Both apps reference the two keyring secrets by Key Vault **version**,
@@ -1231,24 +1234,54 @@ and the optional `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` travel GitHub Secret →
 Vault (`cna-byo-key-encryption-key`, `cna-byo-key-encryption-keys-previous`) → Container Apps
 secret, to **both** web and api under the same names, referenced by Key Vault version, with
 `CNA_BYO_KEYRING_VERSION` restarting both tiers together. api no longer receives the
-`CREDENTIAL_ENCRYPTION_KEY` or `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` environment variables. Its
-Container Apps secret entries for the two cloud Key Vault secrets are removed in a **second,
-later** apply: set the environment variable `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED=true` only after
-every api revision that still referenced them is deactivated. Removing a secret in the same apply
-that drops its last reference would break the old revision while it drains, and the plan check
-refuses it. In `saas` none of this exists and the plan is unchanged (the workload `terraform test`
-proves it).
+`CREDENTIAL_ENCRYPTION_KEY` or `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` environment variables, and
+since #199 no Container Apps secret entry for the two cloud Key Vault secrets either, in any mode.
+In `saas` the BYO ring does not exist (the workload `terraform test` proves it).
 
-**Keep `CNA_ENABLE_BYO_API` unset until api has its own identity.** web, api and the jobs share
-one user-assigned identity with Key Vault Secrets User on the whole vault (see "Residual risks"),
-so in `byo-api` api can still read the cloud keyring from Key Vault even though nothing
-references it. The owner's decision for #188 is to keep `byo-api` disabled in every environment
-until a dedicated api identity with per-secret grants lands; this change only prepares the wiring.
+**api has its own identity (#199).** web and the re-encryption jobs share one user-assigned
+identity with Key Vault Secrets User on the whole vault. api runs as a dedicated user-assigned
+identity, `<name_prefix>-id-api`, created by `modules/runtime` (`api_identity.tf`). Its only Key
+Vault grants are Key Vault Secrets User assignments scoped to single secrets, one for each Key
+Vault secret api's Container App references (`local.api_kv_secret_names` in each workload root),
+so it cannot read `cna-credential-encryption-key` or `cna-credential-encryption-keys-previous`:
+the runtime module has no grant entry for them and refuses them as input. Its `AZURE_CLIENT_ID`
+is that identity's client ID, and it also holds Storage Blob Data Contributor on the workload
+storage account, Cognitive Services User on the Foundry account in `saas`, and AcrPull when
+`IMAGE_REGISTRY_SCOPE_ID` is set: the same data roles the shared identity held for it. Its
+system-assigned identity and that identity's grants are unchanged. The api identity outputs wait
+for a 60-second RBAC propagation sleep, so the api revision that first uses the identity starts
+after its grants exist. The condition the owner set for enabling `CNA_ENABLE_BYO_API` (#188) is
+therefore met; enabling it is still the owner's decision.
+
+**First rollout of #199: a maintenance window.** The apply that introduces the api identity
+detaches the shared identity from the api Container App as a whole, while the old api revision is
+still serving with the shared identity's `AZURE_CLIENT_ID`. Until the new revision is ready and
+takes traffic, the old revision's managed-identity token requests (Foundry inference, blob
+storage) can fail. Run that first `210` in an announced maintenance window, with no AI work
+expected, and confirm the new api revision is healthy before closing it (runbook #171, section
+J). The shared identity is deliberately not kept on the api during the swap, since that would undo
+the isolation. Later deployments do not change the api's identity and need no window.
+
+**First rollout of #199 with a vendor ACR but no `IMAGE_REGISTRY_SCOPE_ID`.** The api identity is
+created by the same apply that switches the api to pull as it, so the owner cannot grant it
+AcrPull beforehand. Use this order instead: (1) run `210` with `registry_fallback: dockerhub`, which
+creates the api identity and pulls from Docker Hub; (2) grant the new `<name_prefix>-id-api`
+AcrPull on the vendor registry; (3) wait for RBAC propagation (several minutes, and confirm with
+`az role assignment list --assignee <api identity principalId> --all`); (4) run `210` again from
+ACR. With `IMAGE_REGISTRY_SCOPE_ID` set, Terraform grants it in the same apply and no fallback is
+needed.
+
+An environment still running an api revision from before the #192 release, which referenced the
+cloud keyring from environment variables, must deploy a release from before #199 first: dropping
+the secrets in the same apply that drops their last reference breaks the old revision while it
+drains, and the plan check refuses it. `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED`, that runbook's
+second step, no longer changes anything.
 
 Owner decisions recorded for #188: `byo-api` stays opt-in behind `CNA_ENABLE_BYO_API`; the ring is
 supplied as GitHub Secrets like the cloud keyring, never through a dispatch input; and the
 migration, re-encryption and `--verify` steps below are owner runbook steps, not workflow steps;
-`api_cloud_keyring_secrets_retired` and `byo_keyring_previous_detached` default to `false`.
+`api_cloud_keyring_secrets_retired` (inert since #199) and `byo_keyring_previous_detached` default
+to `false`.
 
 **Where the BYO secrets live.** Only on the environment that consumes them: `dev`, or `hub` for
 prod. Never at repository or organization scope: every `210` job runs under an environment, and a
@@ -1363,10 +1396,17 @@ arguments.
 
 **Residual risks.**
 
-- web and api share one user-assigned identity holding Key Vault Secrets User on the whole vault,
-  so per-secret RBAC cannot stop api from *reading* the cloud keyring secrets; #188 removes api's
-  references and environment variables, not the identity's right. A dedicated api identity is a
-  follow-up, and `byo-api` stays disabled until it lands.
+- web and the re-encryption jobs still share one user-assigned identity holding Key Vault Secrets
+  User on the whole vault. api no longer does (#199), but grants made outside Terraform are not
+  covered: check the api identity with `az role assignment list --assignee <principalId> --all`.
+- api still references, and so is granted, `nextauth-secret`, `entra-client-secret` and
+  `local-admin-password`, which it may not use; dropping them is a follow-up.
+- With `VENDOR_ACR_REPOSITORY` set and `IMAGE_REGISTRY_SCOPE_ID` unset, the owner must grant
+  AcrPull to the api identity as well as the shared one, or api cannot pull. On the first #199
+  rollout that grant can only follow a Docker Hub fallback release (see "First rollout of #199
+  with a vendor ACR" above).
+- The first #199 apply can fail api managed-identity token requests until the new api revision
+  serves; run it in a maintenance window (see "First rollout of #199: a maintenance window").
 - The BYO plan-check rules cover promotion staging and the env-before-secret order. They do not
   prove that `--byo --apply` and `--verify` ran before step 4; that is the owner's evidence.
 - `220-fast-redeploy` bypasses the `--check-keyrings` step, like the rest of `210`'s gates.
@@ -1559,7 +1599,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `VENDOR_ACR_REPOSITORY` | Optional. The vendor Azure Container Registry repository the core mirrors every digest into (catalog v2 `registries.acr`, core #355, AZURE #134), `<name>.azurecr.io/<repository>` or, for a registry with a domain name label, `<name>-<hash>.azurecr.io/<repository>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `IMAGE_REGISTRY_FALLBACK` | Optional, standing. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ACR_REPOSITORY` is set. Unset is off; any other value fails the run. Prefer the per-run `registry_fallback` input, which wins when it is `dockerhub` |
-| Variable | `IMAGE_REGISTRY_SCOPE_ID` | Optional. Resource ID of the vendor ACR (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>`, or a narrower scope within it). Set, Terraform grants the workload's user-assigned identity `AcrPull` there (`image_registry_scope_id`); unset, that grant is an owner action. See [Image registry](#image-registry-catalog-v2) |
+| Variable | `IMAGE_REGISTRY_SCOPE_ID` | Optional. Resource ID of the vendor ACR (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>`, or a narrower scope within it). Set, Terraform grants the workload's shared user-assigned identity and the api identity (#199) `AcrPull` there (`image_registry_scope_id`); unset, those grants are owner actions. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `VENDOR_ACR_DATA_ENDPOINTS` | Optional. Comma-separated dedicated data endpoints of the vendor ACR (`<name>.<region>.data.azurecr.io`, one per region or geo-replica). Only used while `VENDOR_ACR_REPOSITORY` is set: the platform's egress firewall then allows them next to the login server (`image_registry_data_endpoints`). Each must belong to that registry. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: maximum requested lifetime of `320`'s direct Blob SAS, whole hours 1–168, default 1. Invalid values stop the run before publishing. The job summary reports the effective expiry, which can be earlier. |
 | Variable | `MIGRATION_DRAIN_TIMEOUT_SECONDS` | Optional; whole seconds 0–1800, default 600. How long `210`'s release-drain gate waits for older web revisions and migrator executions to settle before it refuses to run the migrator (CORE #341) |
@@ -1580,7 +1620,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional: retired, decrypt-only credential keys (`CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, CORE #165) for web only (and api before #188, in `byo-api`). Unset means none. Used only during a key rotation; see "Rotating the credential encryption key" |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms an environment's re-encryption finished before `210` may detach or retire a previous key (#140). See "Rotating the credential encryption key" |
 | Variable | `CNA_CREDENTIAL_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped: confirms the staged `CNA_CREDENTIAL_KEYRING_VERSION` and latest web revision name, plus the latest API revision name while a pre-#188 `byo-api` API revision is deployed, after older revisions drain (#140) |
-| Variable | `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED` | Optional, environment-scoped, `byo-api` only: removes the cloud keyring Container Apps secret entries from api, in an apply after the one that removed its environment variables and after older api revisions are deactivated (#188). Ignored in `saas` |
+| Variable | `CNA_API_CLOUD_KEYRING_SECRETS_RETIRED` | Optional, environment-scoped. No effect since #199: api never carries a cloud keyring Container Apps secret entry. Kept so environments and the rollback workflows that pass it still plan (#188) |
 | Variable | `CNA_BYO_KEYRING_STAGE_CONFIRMED_VERSION` | Optional, environment-scoped, `byo-api` only: confirms the staged `CNA_BYO_KEYRING_VERSION` and the latest web and api revision names before a BYO key promotion (#188). See "BYO provider keyring" |
 | Variable | `CNA_BYO_KEYRING_SAAS_SWITCH_CONFIRMED` | Optional, environment-scoped: the latest web and api revision names that still reference the BYO keys, plus `+jobs-drained` when the re-encrypt jobs do, confirming a `byo-api` → `saas` switch (#188). See "BYO provider keyring" |
 | Variable | `CNA_BYO_KEYRING_PREVIOUS_DRAINED_CONFIRMED` | Optional, environment-scoped, `byo-api` only: `<latest web revision>+<latest api revision>+jobs-drained`, confirming older revisions and re-encrypt job executions are drained before the retired BYO keys are deleted (#188) |
@@ -1659,7 +1699,7 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
   `docker login` on standard input only.
 - **Pull identity.** With a repository set (`image_repository`), the Container
   Apps and the re-encryption jobs pull from the ACR login server as the
-  workload's user-assigned identity instead of with the Docker Hub token; the
+  workload's user-assigned identity (api as its own, #199) instead of with the Docker Hub token; the
   token stays a Container App secret only for the web tier's image-update check.
   The migration and connectivity-probe jobs `210` creates pull the same way.
 - **Egress.** The Container Apps pull through the platform root's Azure
@@ -1708,7 +1748,8 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
 **Owner actions before setting `VENDOR_ACR_REPOSITORY`** (none of them is made
 by this repository unless noted):
 
-1. **`AcrPull` for each environment's workload user-assigned identity** on the
+1. **`AcrPull` for each environment's workload user-assigned identity, and for
+   its api identity (`<name_prefix>-id-api`, #199),** on the
    vendor registry (or the repository's scope). The registry is in the vendor's
    subscription, which this repository cannot reference, so either the owner
    grants it or `IMAGE_REGISTRY_SCOPE_ID` is set and Terraform creates the
@@ -1719,7 +1760,10 @@ by this repository unless noted):
    ideally conditioned to AcrPull, or the apply fails with
    `AuthorizationFailed`. A registry in another Microsoft Entra tenant cannot be
    pulled by a managed identity at all; agree a same-tenant mirror with the
-   vendor. A registry in ABAC repository-permissions mode does not honour
+   vendor. The api identity does not exist before the first #199 apply; on an
+   environment already pulling from ACR without `IMAGE_REGISTRY_SCOPE_ID`, follow
+   "First rollout of #199 with a vendor ACR" (a Docker Hub fallback release,
+   then the grant, then ACR again). A registry in ABAC repository-permissions mode does not honour
    AcrPull; it needs Container Registry Repository Reader instead, which this
    repository does not assign.
 2. **`AcrPull` for the deploy identity** (`AZURE_CLIENT_ID`) on the same scope:

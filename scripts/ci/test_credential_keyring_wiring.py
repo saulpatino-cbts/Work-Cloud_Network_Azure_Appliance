@@ -219,12 +219,10 @@ class WorkloadRootTests(unittest.TestCase):
             with self.subTest(root=str(root)):
                 text = squash(root_code(root))
                 self.assertIn(
-                    "api_excluded_kv_secret_names = local.ai_saas ? (local.credential_keys_previous_configured "
-                    '? ["credential-encryption-keys-previous"] : []) : (var.api_cloud_keyring_secrets_retired '
-                    "? keys(local.credential_keyring_kv_secrets) : [])",
+                    "api_excluded_kv_secret_names = keys(local.credential_keyring_kv_secrets)",
                     text,
-                    "saas keeps its pre-#346 api references; byo-api api drops its cloud-key secret "
-                    "entries only in the later, retired apply",
+                    "since AZURE #199 cna-api never references a cloud keyring secret, in any mode: "
+                    "its own identity holds no grant on them",
                 )
                 compute = squash(module_block(root_code(root), "compute"))
                 self.assertIn(

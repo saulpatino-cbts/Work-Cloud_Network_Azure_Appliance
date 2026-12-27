@@ -101,6 +101,45 @@ run "acr_mode_pulls_the_same_digest_as_the_identity" {
   }
 }
 
+# AZURE #199: with the dedicated api identity wired in, cna-api pulls, and
+# resolves its Key Vault references, as that identity; cna-web and the jobs
+# keep the shared one.
+run "acr_mode_api_pulls_as_its_own_identity" {
+  command = plan
+  module {
+    source = "../../../modules/compute"
+  }
+  variables {
+    image_repository = "cnavendor-abc123.azurecr.io/cna"
+    api_identity_id  = "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-cna-prod-weu/providers/Microsoft.ManagedIdentity/userAssignedIdentities/cna-prod-weu-id-api"
+  }
+  assert {
+    condition     = azurerm_container_app.api.registry[0].identity == var.api_identity_id && azurerm_container_app.api.identity[0].identity_ids == toset([var.api_identity_id])
+    error_message = "cna-api must pull its image as its own identity, the only user-assigned identity it carries."
+  }
+  assert {
+    condition     = nonsensitive(alltrue([for s in azurerm_container_app.api.secret : s.identity == var.api_identity_id if s.identity != null]))
+    error_message = "cna-api must resolve every Key Vault reference with its own identity."
+  }
+  assert {
+    condition = alltrue([
+      for r in concat([azurerm_container_app.web.registry[0]], [for j in azurerm_container_app_job.credential_reencrypt : j.registry[0]]) :
+      r.identity == var.key_vault_reference_identity_id
+    ]) && azurerm_container_app.web.identity[0].identity_ids == toset([var.key_vault_reference_identity_id])
+    error_message = "cna-web and the re-encryption jobs must keep the shared identity."
+  }
+}
+
+run "api_identity_must_not_be_the_shared_identity" {
+  command = plan
+  module {
+    source = "../../../modules/compute"
+  }
+  variables {
+    api_identity_id = var.key_vault_reference_identity_id
+  }
+  expect_failures = [var.api_identity_id]
+}
 run "an_ecr_repository_is_refused" {
   command = plan
   module {
