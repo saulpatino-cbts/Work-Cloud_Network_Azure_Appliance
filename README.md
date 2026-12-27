@@ -1253,7 +1253,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, unset by default. `true` makes `210`, `220` and `320` also require the signed cosign annotation `role=<role>` the core adds since core #207, proving each image's role cryptographically rather than by its tag; any value other than `true`/`false` is refused. **Do not set it** until the oldest digest this environment can still roll back to carries the annotation — older digests then fail verification, rollback included ([#86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)) |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `VENDOR_ACR_REPOSITORY` | Optional. The vendor Azure Container Registry repository the core mirrors every digest into (catalog v2 `registries.acr`, core #355, AZURE #134), `<name>.azurecr.io/<repository>` or, for a registry with a domain name label, `<name>-<hash>.azurecr.io/<repository>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
-| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ACR_REPOSITORY` is set — the contract's bounded, explicit fallback. Unset is off; any other value fails the run |
+| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional, standing. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ACR_REPOSITORY` is set. Unset is off; any other value fails the run. Prefer the per-run `registry_fallback` input, which wins when it is `dockerhub` |
 | Variable | `IMAGE_REGISTRY_SCOPE_ID` | Optional. Resource ID of the vendor ACR (`/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.ContainerRegistry/registries/<name>`, or a narrower scope within it). Set, Terraform grants the workload's user-assigned identity `AcrPull` there (`image_registry_scope_id`); unset, that grant is an owner action. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `VENDOR_ACR_DATA_ENDPOINTS` | Optional. Comma-separated dedicated data endpoints of the vendor ACR (`<name>.<region>.data.azurecr.io`, one per region or geo-replica). Only used while `VENDOR_ACR_REPOSITORY` is set: the platform's egress firewall then allows them next to the login server (`image_registry_data_endpoints`). Each must belong to that registry. See [Image registry](#image-registry-catalog-v2) |
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: maximum requested lifetime of `320`'s direct Blob SAS, whole hours 1–168, default 1. Invalid values stop the run before publishing. The job summary reports the effective expiry, which can be earlier. |
@@ -1333,7 +1333,8 @@ every registry, so the appliance keeps the canonical Docker Hub reference
 Terraform, and pulls `<VENDOR_ACR_REPOSITORY>:<role>-sha-<7>@sha256:<64>` when the
 variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
 
-- **Verification, per role, on the ACR copy** (`scripts/ci/image_registry.sh`):
+- **Verification, per role, on the ACR copy** (`scripts/ci/image_registry.sh`; the same
+  checks run on the Docker Hub image in Docker Hub mode):
   the manifest bytes ACR returns must hash to the pinned digest (compared, never
   assumed); the image index must carry the BuildKit SPDX SBOM; and
   `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
@@ -1375,9 +1376,19 @@ variable is set (AZURE #134; the AWS sibling does the same with ECR, AWS #174).
   with the recorded repository.
 - **`220`** swaps an image only within the registry the live Container App
   already pulls from; changing registries is a `210` release.
-- **`320`** takes the CLI as a pinned Docker Hub input and has no ACR pull yet,
-  so it requires `IMAGE_REGISTRY_FALLBACK=dockerhub` while
-  `VENDOR_ACR_REPOSITORY` is set.
+- **`320`** takes the CLI as the canonical pinned Docker Hub input and runs it from
+  the same registry: in ACR mode a short Azure session (the deploy identity,
+  owner action 2) exchanges the ACR token, the copy is verified like the role images
+  and pulled, and the session and registry credential are ended before the bundle is
+  extracted (AZURE #167); the publish logs in again afterwards.
+- **Per-run fallback.** `210`, `220` and `320` take a `registry_fallback` input
+  (`none` by default, `dockerhub`), shared with the AWS appliance: `dockerhub` uses
+  Docker Hub for that run only. `none` defers to the standing
+  `IMAGE_REGISTRY_FALLBACK` variable. Neither is ever automatic.
+- **Docker Hub mode is checked the same way.** The digest Docker Hub serves is compared
+  and the SPDX SBOM is required before the signature, for the role images and the CLI.
+  Core has attached the SBOM since before every schema floor, so no rollback-reachable
+  image lacks one.
 
 **Owner actions before setting `VENDOR_ACR_REPOSITORY`** (none of them is made
 by this repository unless noted):
@@ -1414,6 +1425,8 @@ by this repository unless noted):
    revoked key makes every pull fail closed.
 
 Until these are in place the ACR path fails closed at login or verification.
+The live steps (grants, data endpoints, first ACR deploy and `320` run) are tracked
+in the owner runbook, issue #171, section I.
 
 ---
 

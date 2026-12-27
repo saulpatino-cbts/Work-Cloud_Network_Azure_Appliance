@@ -62,6 +62,17 @@ if [ "$1 $2 $3 $4" = "buildx imagetools inspect --raw" ]; then
   [ "${MOCK_NEWLINE:-0}" = 1 ] && echo
   exit 0
 fi
+# `--format '{{json .SBOM}}'`: the decoded SBOM; MOCK_SBOM_PAYLOAD replaces it
+# (a blob that is missing, unreadable or not SPDX).
+if [ "$1 $2 $3" = "buildx imagetools inspect" ] && [ "${5:-}" = "--format" ]; then
+  if [ -n "${MOCK_SBOM_PAYLOAD:-}" ]; then
+    [ "$MOCK_SBOM_PAYLOAD" = fail ] && exit 1
+    printf '%s\n' "$MOCK_SBOM_PAYLOAD"
+  else
+    printf '%s\n' '{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT"}}}'
+  fi
+  exit 0
+fi
 [ "$1" = login ] && { cat > "$MOCK_STDIN"; exit 0; }
 exit 9
 MOCK
@@ -85,7 +96,7 @@ chmod +x "$WORK/bin/"*
 
 export DOCKER_BIN="$WORK/bin/docker" AZ_BIN="$WORK/bin/az" VERIFY_SIGNATURE_BIN="$WORK/bin/verify"
 export MOCK_REGISTRY="$WORK/registry" MOCK_LOG="$WORK/log" MOCK_STDIN="$WORK/stdin" MOCK_TOKEN="acr-token-not-on-argv"
-unset VENDOR_ACR_REPOSITORY IMAGE_REGISTRY_FALLBACK DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE MOCK_LOGIN_SERVER
+unset VENDOR_ACR_REPOSITORY IMAGE_REGISTRY_FALLBACK REGISTRY_FALLBACK_INPUT DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE MOCK_LOGIN_SERVER MOCK_SBOM_PAYLOAD
 
 canonical() { echo "docker.io/acme/cna:$1-sha-abc1234@$2"; }
 run() { : > "$MOCK_LOG"; : > "$MOCK_STDIN"; bash "$SUT" "$@" 2> "$WORK/err"; }
@@ -96,6 +107,13 @@ run() { : > "$MOCK_LOG"; : > "$MOCK_STDIN"; bash "$SUT" "$@" 2> "$WORK/err"; }
 [ "$(VENDOR_ACR_REPOSITORY="$DNL_REPO" run resolve-repository)" = "$DNL_REPO" ] && pass "domain-name-label login server accepted" || bad "domain-name-label login server"
 [ "$(VENDOR_ACR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "explicit fallback selects Docker Hub" || bad "explicit fallback"
 VENDOR_ACR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=true run resolve-repository > /dev/null && bad "unknown fallback value accepted" || pass "unknown fallback value refused"
+[ "$(VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=dockerhub run resolve-repository)" = "" ] && pass "per-run fallback input selects Docker Hub" || bad "per-run fallback input"
+[ "$(VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=none run resolve-repository)" = "$REPO" ] && pass "per-run input none keeps ACR" || bad "per-run input none"
+[ "$(VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=none IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "per-run none defers to the standing variable" || bad "per-run none defers"
+VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=acr run resolve-repository > /dev/null && bad "unknown per-run fallback accepted" || pass "unknown per-run fallback refused"
+VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=acr IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository > /dev/null && bad "unknown per-run fallback masked by the variable" || pass "unknown per-run fallback refused even with the variable set"
+[ "$(VENDOR_ACR_REPOSITORY="docker.io/acme/cna" REGISTRY_FALLBACK_INPUT=dockerhub run resolve-repository)" = "" ] && pass "per-run fallback works while the ACR variable is malformed" || bad "per-run fallback with a malformed ACR variable"
+VENDOR_ACR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=dockerhub IMAGE_REGISTRY_FALLBACK=true run resolve-repository > /dev/null && bad "invalid standing fallback accepted under the per-run input" || pass "invalid standing fallback refused even with the per-run input"
 VENDOR_ACR_REPOSITORY="docker.io/acme/cna" run resolve-repository > /dev/null && bad "Docker Hub repository accepted as ACR" || pass "non-ACR repository refused"
 VENDOR_ACR_REPOSITORY="123456789012.dkr.ecr.us-east-1.amazonaws.com/cna" run resolve-repository > /dev/null && bad "ECR repository accepted as ACR" || pass "ECR repository refused"
 VENDOR_ACR_REPOSITORY="cnavendor.azurecr.io" run resolve-repository > /dev/null && bad "login server without a repository accepted" || pass "login server without a repository refused"
@@ -124,11 +142,24 @@ MOCK_NEWLINE=1 run verify api "$API" "$REPO" > /dev/null && pass "one trailing n
 MOCK_SERVE_AS="$NOSBOM" run verify api "$API" "$REPO" > /dev/null && bad "digest mismatch accepted" || pass "digest mismatch refused"
 grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after digest mismatch" || pass "nothing verified after a digest mismatch"
 run verify api "$(canonical api "$NOSBOM")" "$REPO" > /dev/null && bad "missing SBOM accepted" || pass "missing SBOM refused"
+MOCK_SBOM_PAYLOAD='{"linux/amd64":{}}' run verify api "$API" "$REPO" > /dev/null && bad "annotated SBOM with no SPDX payload accepted" || pass "annotated SBOM with no SPDX payload refused"
+grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after an empty SBOM payload" || pass "nothing verified after an empty SBOM payload"
+MOCK_SBOM_PAYLOAD=fail run verify api "$API" "$REPO" > /dev/null && bad "unreadable SBOM blob accepted" || pass "unreadable SBOM blob refused"
+MOCK_SBOM_PAYLOAD='{"linux/amd64":{"SPDX":{"spdxVersion":3}}}' run verify api "$API" "$REPO" > /dev/null && bad "non-SPDX payload accepted" || pass "non-SPDX payload refused"
+run verify api "$API" "$REPO" > /dev/null && grep -qx "buildx imagetools inspect $REPO:api-sha-abc1234@$GOOD --format {{json .SBOM}}" "$MOCK_LOG" \
+  && pass "SBOM payload read from the ACR copy" || bad "SBOM payload read from the ACR copy"
 run verify api "$(canonical api "$NOATT")" "$REPO" > /dev/null && bad "missing attestation accepted" || pass "missing attestation refused"
 run verify api "$(canonical api "sha256:$(printf '%064d' 7)")" "$REPO" > /dev/null && bad "unreachable digest accepted" || pass "unreachable digest refused, no Docker Hub retry"
 grep -q 'docker.io' "$MOCK_LOG" && bad "Docker Hub contacted in ACR mode" || pass "Docker Hub never contacted in ACR mode"
-run verify api "$API" "" > /dev/null && [ "$(cat "$MOCK_LOG")" = "verify api $API" ] \
-  && pass "Docker Hub mode goes straight to the signature verifier" || bad "verify Docker Hub mode"
+run verify api "$API" "" > /dev/null && grep -qx "verify api $API" "$MOCK_LOG" \
+  && grep -qx "buildx imagetools inspect --raw $API" "$MOCK_LOG" \
+  && grep -qx "buildx imagetools inspect --raw docker.io/acme/cna@$ATT_SBOM" "$MOCK_LOG" \
+  && pass "Docker Hub mode compares the digest and reads the SBOM before the signature" || bad "verify Docker Hub mode"
+run verify api "$(canonical api "$NOSBOM")" "" > /dev/null && bad "missing SBOM accepted in Docker Hub mode" || pass "missing SBOM refused in Docker Hub mode"
+MOCK_SERVE_AS="$NOSBOM" run verify api "$API" "" > /dev/null && bad "Docker Hub digest mismatch accepted" || pass "Docker Hub digest mismatch refused"
+grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after a Docker Hub digest mismatch" || pass "nothing verified after a Docker Hub digest mismatch"
+run verify cli "docker.io/acme/cna:sha-abc1234@$GOOD" "$REPO" > /dev/null && grep -qx "verify cli $REPO:sha-abc1234@$GOOD" "$MOCK_LOG" \
+  && pass "the CLI (no role prefix) is verified in ACR" || bad "verify CLI in ACR"
 
 # --- login ---
 run login "$REPO" > /dev/null && grep -qx "az acr login --name cnavendor.azurecr.io --expose-token --output json --only-show-errors" "$MOCK_LOG" \
