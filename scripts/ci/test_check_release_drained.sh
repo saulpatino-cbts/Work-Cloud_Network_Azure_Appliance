@@ -174,13 +174,16 @@ grep -qF "confirmed drained only after the 1s deadline" "$TMP/output"
 export MIGRATION_DRAIN_TIMEOUT_SECONDS=0
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/sleep"
 
-for bad in 1801 abc -1 "1.5" " "; do
+for bad in 1801 abc -1 "1.5" " " 18446744073709551616 18446744073709551621; do
   CASE="drain timeout '${bad}' is rejected"; reset
   MIGRATION_DRAIN_TIMEOUT_SECONDS="$bad" fail "from 0 to 1800" "$RG" "$WEB"
   [[ ! -s "$TMP/calls" ]]
 done
 CASE="drain poll 'x' is rejected"; reset
 MIGRATION_DRAIN_POLL_SECONDS=x fail "from 0 to 1800" "$RG" "$WEB"
+CASE="drain poll that would overflow is rejected"; reset
+MIGRATION_DRAIN_POLL_SECONDS=18446744073709551616 fail "from 0 to 9999" "$RG" "$WEB"
+[[ ! -s "$TMP/calls" ]]
 CASE="unset drain timeout defaults to 600 and passes a drained environment"; reset
 env -u MIGRATION_DRAIN_TIMEOUT_SECONDS bash "$GATE" "$RG" "$WEB" > "$TMP/output" 2>&1
 CASE="maximum drain timeout 1800 is accepted"; reset
@@ -195,6 +198,26 @@ for state in Provisioning Failed ""; do
   CASE="active revision in provisioningState '${state}'"; reset
   printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW" "$state")" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
   fail "not on a single completed revision" "$RG" "$WEB"
+done
+
+CASE="extra active Failed revision with no traffic or replicas is named as safe to deactivate"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$(revision "$WEB--cfg" true 0 0 "$NEW" Failed)" > "$TMP/revisions-$WEB"
+fail "Confirmed non-serving failed revision(s) $WEB--cfg" "$RG" "$WEB"
+grep -qF "or as confirmed non-serving failed (active, Failed" "$TMP/output"
+
+CASE="a lone active Failed revision is not named as safe to deactivate"; reset
+printf '[%s,%s]' "$(revision "$WEB--new" true 0 0 "$NEW" Failed)" "$(revision "$WEB--old" false 0 0 "$OLD")" > "$TMP/revisions-$WEB"
+fail "not on a single completed revision" "$RG" "$WEB"
+if grep -qF "Confirmed non-serving failed revision(s)" "$TMP/output"; then echo "FAIL: $CASE" >&2; exit 1; fi
+
+for list in jobs apps; do
+  CASE="an unnamed entry in the ${list} list fails closed"; reset
+  if [[ "$list" == jobs ]]; then
+    printf '[{"name":"job-migrate-100"},{"name":""}]' > "$TMP/jobs"; want="named jobs"
+  else
+    printf '[{"name":"%s"},{"id":"x"}]' "$WEB" > "$TMP/apps"; want="named apps"
+  fi
+  fail "$want" "$RG" "$WEB"
 done
 
 CASE="an inactive revision need not be Provisioned"; reset

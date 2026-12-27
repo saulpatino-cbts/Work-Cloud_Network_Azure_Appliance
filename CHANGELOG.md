@@ -22,8 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the revisions that carry traffic, not from the desired template) is
   inactive with no traffic or replicas. It waits up to the
   `MIGRATION_DRAIN_TIMEOUT_SECONDS` repository variable (whole seconds 0–1800,
-  default 600, polled every 15 s); every read failure, including
-  an empty or multi-document `az` answer, stops the run. It does not drain the
+  default 600, polled every 15 s; an out-of-range or overflowing value fails);
+  every read failure, including an empty or multi-document `az` answer or an
+  app or job without a name, stops the run. An extra active `Failed` revision
+  with no traffic or replicas is named as safe to deactivate. It does not drain the
   live web revision, which before the apply is still the previous release, so
   the #356 rollout needs a human-scheduled cutover (AZURE #191); README asks
   for `AUTO_UPDATE_DEV=false` until then, because `230` would otherwise roll

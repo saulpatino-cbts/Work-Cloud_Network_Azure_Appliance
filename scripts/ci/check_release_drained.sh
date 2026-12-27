@@ -49,9 +49,11 @@ if [[ -z "$RG" ]]; then
   echo "::error::check_release_drained.sh: no resource group given, so the release boundary cannot be checked (CORE #341)."
   exit 1
 fi
-if [[ ! "$MIGRATION_DRAIN_TIMEOUT_SECONDS" =~ ^[0-9]+$ || ! "$MIGRATION_DRAIN_POLL_SECONDS" =~ ^[0-9]+$ ]] ||
+# At most four significant digits, checked on the string before any bash
+# arithmetic: a longer decimal would wrap around 2^64 into a small value.
+if [[ ! "$MIGRATION_DRAIN_TIMEOUT_SECONDS" =~ ^0*[0-9]{1,4}$ || ! "$MIGRATION_DRAIN_POLL_SECONDS" =~ ^0*[0-9]{1,4}$ ]] ||
    (( 10#$MIGRATION_DRAIN_TIMEOUT_SECONDS > 1800 )); then
-  echo "::error::MIGRATION_DRAIN_TIMEOUT_SECONDS must be whole seconds from 0 to 1800 and MIGRATION_DRAIN_POLL_SECONDS whole seconds."
+  echo "::error::MIGRATION_DRAIN_TIMEOUT_SECONDS must be whole seconds from 0 to 1800 and MIGRATION_DRAIN_POLL_SECONDS whole seconds from 0 to 9999."
   exit 1
 fi
 MIGRATION_DRAIN_TIMEOUT_SECONDS=$((10#$MIGRATION_DRAIN_TIMEOUT_SECONDS))
@@ -61,9 +63,14 @@ BLOCKERS=()
 
 # True only for exactly one JSON document that is an array. An empty or
 # whitespace-only answer from a successful `az` would otherwise reach jq as
-# no input at all, which jq accepts without evaluating a filter.
+# no input at all, which jq accepts without evaluating a filter. Every entry
+# must carry a non-empty string name: a nameless app or job would otherwise
+# drop out of discovery and its revisions or executions go unchecked.
 is_one_array() {
   jq -se 'length == 1 and (.[0] | type) == "array"' > /dev/null 2>&1 <<< "$1"
+}
+all_named() {
+  jq -e 'all(.[]; (.name | type) == "string" and .name != "")' > /dev/null 2>&1 <<< "$1"
 }
 
 # Each check appends what still blocks to BLOCKERS and returns 0 when
@@ -74,8 +81,8 @@ check_prior_migrators() {
     echo "::error::az containerapp job list failed for ${RG}; older migrator jobs cannot be ruled out (CORE #341)."
     return 2
   fi
-  if ! is_one_array "$jobs" || ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
-    echo "::error::The job list for ${RG} is not the JSON array az returns (CORE #341)."
+  if ! is_one_array "$jobs" || ! all_named "$jobs" || ! jobs=$(jq -r --arg p "$MIGRATOR_JOB_PREFIX" 'if type != "array" then error("not an array") else . end | [.[].name | select(startswith($p))] | .[]' <<< "$jobs"); then
+    echo "::error::The job list for ${RG} is not the JSON array of named jobs az returns (CORE #341)."
     return 2
   fi
   for job in $jobs; do
@@ -99,15 +106,15 @@ check_prior_migrators() {
 }
 
 check_web_drained() {
-  local apps webs app shown ready live serving revisions bad single
+  local apps webs app shown ready live serving revisions bad single failed
   if ! apps=$(az containerapp list --resource-group "$RG" --output json); then
     echo "::error::az containerapp list failed for ${RG}; the live cna-web revisions cannot be read (CORE #341)."
     return 2
   fi
-  if ! is_one_array "$apps" || ! webs=$(jq -r --arg want "$WEB_APP_NAME" \
+  if ! is_one_array "$apps" || ! all_named "$apps" || ! webs=$(jq -r --arg want "$WEB_APP_NAME" \
     'if type != "array" then error("not an array") else . end
      | [.[].name | select(endswith("-ca-web") or . == $want)] | unique | .[]' <<< "$apps"); then
-    echo "::error::The container app list for ${RG} is not the JSON array az returns (CORE #341)."
+    echo "::error::The container app list for ${RG} is not the JSON array of named apps az returns (CORE #341)."
     return 2
   fi
 
@@ -185,7 +192,24 @@ check_web_drained() {
       echo "::error::The revision list for ${app} could not be evaluated (CORE #341)."
       return 2
     fi
-    [[ -z "$single" ]] || BLOCKERS+=("web ${app}: not on a single completed revision; ${single}. Let the rollout finish, or deactivate a revision only once it is named as superseded and not drained")
+    # A rollout that failed can leave an extra active revision in `Failed`
+    # with no traffic and no replicas. While another active revision remains,
+    # that one is confirmed non-serving and is named as safe to deactivate.
+    failed=""
+    if [[ -n "$single" ]] && ! failed=$(jq -r '
+        [.[] | select(.properties.active == true)] as $active
+        | [$active[] | select(.properties.provisioningState == "Failed"
+            and .properties.trafficWeight == 0 and .properties.replicas == 0)] as $f
+        | if ($f | length) > 0 and ($f | length) < ($active | length)
+          then $f | map(.name // "<unnamed>") | join(", ") else "" end' <<< "$revisions"); then
+      echo "::error::The revision list for ${app} could not be evaluated (CORE #341)."
+      return 2
+    fi
+    if [[ -n "$single" && -n "$failed" ]]; then
+      BLOCKERS+=("web ${app}: not on a single completed revision; ${single}. Confirmed non-serving failed revision(s) ${failed} (active, Failed, no traffic, no replicas) may be deactivated; otherwise let the rollout finish, or deactivate a revision only once it is named as superseded and not drained")
+    elif [[ -n "$single" ]]; then
+      BLOCKERS+=("web ${app}: not on a single completed revision; ${single}. Let the rollout finish, or deactivate a revision only once it is named as superseded and not drained or as confirmed non-serving failed")
+    fi
   done
 
   return 0
@@ -238,5 +262,5 @@ fi
 for blocker in "${BLOCKERS[@]}"; do
   echo "::error::${blocker}."
 done
-echo "::error::Older releases are not drained in ${RG} after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; where a revision reports unknown or malformed state, establish its real state and never deactivate it on that basis alone; then deactivate only revisions named as superseded and not drained, which are never an active revision of the live image, or stop the listed executions; then run a fresh 210 (220 does not help: it neither runs this gate nor the migrator), or raise MIGRATION_DRAIN_TIMEOUT_SECONDS if the release was only slow to settle."
+echo "::error::Older releases are not drained in ${RG} after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; where a revision reports unknown or malformed state, establish its real state and never deactivate it on that basis alone; then deactivate only revisions named as superseded and not drained (never an active revision of the live image) or as confirmed non-serving failed (active, Failed, no traffic, no replicas, beside another active revision), or stop the listed executions; then run a fresh 210 (220 does not help: it neither runs this gate nor the migrator), or raise MIGRATION_DRAIN_TIMEOUT_SECONDS if the release was only slow to settle."
 exit 1
