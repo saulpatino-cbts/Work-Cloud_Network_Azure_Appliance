@@ -102,7 +102,9 @@ grep -qF "revisions with traffic: $WEB--old" "$TMP/output"
 
 CASE="serving revision with an unreported replica count"; reset
 printf '[%s]' "$(revision "$WEB--new" true 100 null "$NEW")" > "$TMP/revisions-$WEB"
-fail "$WEB--new" "$RG" "$WEB"
+fail "revision $WEB--new (active=true, traffic=100, replicas=null" "$RG" "$WEB"
+grep -qF "unknown or malformed state" "$TMP/output"
+if grep -qF "image=$NEW) is superseded" "$TMP/output"; then echo "FAIL: $CASE: serving revision called superseded"; exit 1; fi
 
 CASE="inactive drained revision without a cna-web container"; reset
 printf '[%s,{"name":"%s","properties":{"active":false,"trafficWeight":0,"replicas":0,"template":{"containers":[]}}}]' "$(revision "$WEB--new" true 100 1 "$NEW")" "$WEB--old" > "$TMP/revisions-$WEB"

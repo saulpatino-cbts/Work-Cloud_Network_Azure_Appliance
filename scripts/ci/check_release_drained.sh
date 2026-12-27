@@ -110,28 +110,29 @@ check_once() {
         map(
           . as $r
           | ([$r.properties.template.containers[]? | select(.name == $c) | .image]) as $images
-          | select(
-              (($images | length) != 1 or ($images[0] | type) != "string" or $images[0] == "")
+          | ((($images | length) != 1 or ($images[0] | type) != "string" or $images[0] == "")
               or (($r.properties.trafficWeight | type) != "number")
               or (($r.properties.replicas | type) != "number")
-              or (($r.properties.active | type) != "boolean")
+              or (($r.properties.active | type) != "boolean")) as $malformed
+          | select(
+              $malformed
               or (($images != [$live]) and ($r.properties.active != false))
               or (
                 ((($r.properties.active == true) and ($images == [$live])) | not)
-                and (
-                  (($r.properties.trafficWeight | type) != "number" or $r.properties.trafficWeight > 0)
-                  or (($r.properties.replicas | type) != "number" or $r.properties.replicas > 0)
-                )
+                and ($r.properties.trafficWeight > 0 or $r.properties.replicas > 0)
               )
             )
-          | "\($r.name // "<unnamed>") (active=\($r.properties.active), traffic=\($r.properties.trafficWeight), replicas=\($r.properties.replicas), image=\($images | join(",")))"
+          | "\(if $malformed then "M" else "S" end)|\($r.name // "<unnamed>") (active=\($r.properties.active), traffic=\($r.properties.trafficWeight), replicas=\($r.properties.replicas), image=\($images | join(",")))"
         )
         | .[]' <<< "$revisions"); then
       echo "::error::The revision list for ${app} could not be evaluated (CORE #341)."
       return 2
     fi
     while IFS= read -r line; do
-      [[ -n "$line" ]] && BLOCKERS+=("web ${app}: revision ${line} is not drained; only an active revision running the live (serving) image ${live} may be active or have traffic or replicas")
+      case "$line" in
+        M\|*) BLOCKERS+=("web ${app}: revision ${line#M|} reports unknown or malformed state, so whether it serves cannot be decided. Do not deactivate it on this basis: it may be the serving revision; correct or re-read its state first") ;;
+        S\|*) BLOCKERS+=("web ${app}: revision ${line#S|} is superseded and not drained; only an active revision running the live (serving) image ${live} may be active or have traffic or replicas") ;;
+      esac
     done <<< "$bad"
   done
 
@@ -183,5 +184,5 @@ done
 for blocker in "${BLOCKERS[@]}"; do
   echo "::error::${blocker}."
 done
-echo "::error::Older releases are not drained in ${RG}; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; then deactivate only revisions named as not drained, which are confirmed superseded and never an active revision of the live image, or stop the listed executions, and rerun."
+echo "::error::Older releases are not drained in ${RG}; the migrator (CORE #341 break-glass revocation reconciler) is not run while one can still act on the database. Where no single live image was found, first move all traffic to the intended release; where a revision reports unknown or malformed state, establish its real state and never deactivate it on that basis alone; then deactivate only revisions named as superseded and not drained, which are never an active revision of the live image, or stop the listed executions, and rerun."
 exit 1
