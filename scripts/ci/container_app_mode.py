@@ -34,7 +34,10 @@ def container_runs_byo(container, where: str) -> bool:
     env = [] if env is None else env
     if not isinstance(env, list) or not all(isinstance(entry, dict) for entry in env):
         raise Refusal(f"{where} has a template container whose env is not the JSON array of objects az returns.")
-    values = {entry.get("value") for entry in env if entry.get("name") == MODE_VARIABLE}
+    entries = [entry for entry in env if entry.get("name") == MODE_VARIABLE]
+    if any(entry.get("secretRef") for entry in entries):
+        raise Refusal(f"{where} reads {MODE_VARIABLE} from a secret, so its mode cannot be read.")
+    values = {entry.get("value") for entry in entries}
     if not values <= {SAAS, BYO}:
         raise Refusal(f"{where} sets {MODE_VARIABLE} to something other than `{SAAS}` or `{BYO}`.")
     return BYO in values
@@ -92,12 +95,14 @@ def app_byo_sources(directory: Path, app: str) -> list:
         raise Refusal(f"`{app}` is not a Container App name.")
     sources = []
     shown = read_live(directory, app, "show")
+    revisions = read_live(directory, app, "revisions")
+    if (shown is None) != (revisions is None):
+        raise Refusal(f"`{app}` is found by one live read and not found by the other, so a live byo-api cannot be ruled out.")
     if shown is not None:
         if not isinstance(shown, dict) or not isinstance(shown.get("properties"), dict):
             raise Refusal(f"the live Container App `{app}` is not the JSON object az returns.")
         if template_runs_byo(shown["properties"].get("template"), f"the live Container App `{app}`"):
             sources.append(f"live Container App `{app}`")
-    revisions = read_live(directory, app, "revisions")
     if revisions is None:
         return sources
     if not isinstance(revisions, list):
